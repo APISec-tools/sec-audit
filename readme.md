@@ -1,3 +1,7 @@
+> [!CAUTION]
+>
+> This tool is under active development and in early stages. 
+
 # TLS Auditing and Reporting
 
 tlsscan is a simple SSL Labs-style auditing tool for TLS servers. It reports which protocol versions a server accepts, which cipher suites it accepts for each version, whether it offers post-quantum (ML-KEM) key exchange, and whether its HTTP response headers give away the server software. 
