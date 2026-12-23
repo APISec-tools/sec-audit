@@ -37,5 +37,25 @@ class TestsOptionTests(unittest.TestCase):
         self.assertIn("choose from versions, ciphers, pqc, http or all", err.getvalue())
 
 
+class ExitCodeTests(unittest.TestCase):
+    """0, 1 and 2 are verdicts: a usage error or a crash must exit 3, never look like one."""
+
+    def test_usage_error_exits_3(self):
+        from tlsscan.cli import EXIT_ERROR, main
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                main(["example.test", "--no-such-option"])
+        self.assertEqual(cm.exception.code, EXIT_ERROR)
+
+    def test_internal_error_exits_3(self):
+        from unittest import mock
+
+        from tlsscan import cli
+        with mock.patch.object(cli, "_main", side_effect=ValueError("boom")), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cli.main(["example.test"]), cli.EXIT_ERROR)
+        self.assertIn("internal error", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

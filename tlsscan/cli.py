@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+import traceback
 from pathlib import Path
 
 from . import __version__
@@ -59,8 +60,16 @@ def parse_target(target: str, port: int | None) -> tuple[str, int]:
     return host, port or parsed_port or 443
 
 
+class _Parser(argparse.ArgumentParser):
+    """argparse exits with status 2 on a usage error, which tlsscan uses for "red"."""
+
+    def error(self, message: str):
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_ERROR, f"{self.prog}: error: {message}\n")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
+    ap = _Parser(
         prog="tlsscan",
         description="Scan a TLS server: protocol versions, cipher suites, "
                     "post-quantum key exchange and server-identifying HTTP headers, "
@@ -141,6 +150,22 @@ def check_kb(kb: KnowledgeBase) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run tlsscan. Exit codes 0, 1 and 2 are verdicts, so every failure exits 3.
+
+    An uncaught exception would make Python exit 1, which reads as "orange".
+    """
+    try:
+        return _main(argv)
+    except KeyboardInterrupt:
+        print("\ntlsscan: interrupted", file=sys.stderr)
+        return 130
+    except Exception:  # noqa: BLE001 - any bug must not look like a verdict
+        traceback.print_exc()
+        print("tlsscan: internal error; no verdict (exit 3)", file=sys.stderr)
+        return EXIT_ERROR
+
+
+def _main(argv: list[str] | None) -> int:
     args = build_parser().parse_args(argv)
     if args.list_products or args.check_kb or args.product:
         kb = KnowledgeBase.load(args.kb)
@@ -219,7 +244,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.html:
         path = Path(args.html)
-        path.write_text(render_html(result, findings, selection, cmp), encoding="utf-8")
+        try:
+            path.write_text(render_html(result, findings, selection, cmp), encoding="utf-8")
+        except OSError as e:
+            print(f"tlsscan: cannot write HTML report: {e}", file=sys.stderr)
+            return EXIT_ERROR
         if not args.json:
             print(f"\nHTML report written to {path.resolve()}")
 

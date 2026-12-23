@@ -34,6 +34,48 @@ SECTIONS = ("versions", "ciphers", "groups", "http")
 # Only these are kept: cookies and other headers never enter the report.
 LEAKY_HEADERS = ("server", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version")
 _MAX_HEAD = 64 * 1024
+_MAX_VALUE = 200      # characters kept of a header value or status line, after escaping
+_MAX_HEADERS = 16     # leaky header lines kept from one response
+
+
+def clean_server_text(s: str, limit: int = _MAX_VALUE) -> str:
+    """Make text the server sent safe to print and to hand to other tools.
+
+    The response head is decoded as ISO-8859-1, so every byte becomes one character.
+    Non-printable ones (C0 and C1 controls such as ESC and the single-byte CSI 0x9B,
+    DEL, no-break space, soft hyphen) become visible \\xNN escapes, so a server cannot
+    send terminal escape sequences into the report. A backslash becomes \\\\ so that
+    the escapes stay unambiguous. The result is cut to `limit` characters.
+    """
+    out = []
+    for ch in s:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch.isprintable():
+            out.append(ch)
+        else:
+            out.append(f"\\x{ord(ch):02x}" if ord(ch) < 0x100 else f"\\u{ord(ch):04x}")
+    text = "".join(out)
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def parse_response_head(data: bytes) -> HttpInfo:
+    """Status line and leaky headers from the bytes of an HTTP response.
+
+    Everything here came from the server, so it is cleaned before any report or
+    tool sees it.
+    """
+    head = data.split(b"\r\n\r\n", 1)[0].decode("iso-8859-1")
+    lines = head.split("\r\n")
+    if not lines[0].startswith("HTTP/"):
+        return HttpInfo(error="no HTTP response to GET / (the port may not serve HTTPS)")
+    headers = []
+    for line in lines[1:]:
+        k, sep, v = line.partition(":")
+        if sep and k.strip().lower() in LEAKY_HEADERS and len(headers) < _MAX_HEADERS:
+            # The name matched LEAKY_HEADERS, so it is plain ASCII; only the value needs cleaning.
+            headers.append((k.strip(), clean_server_text(v.strip())))
+    return HttpInfo(status=clean_server_text(lines[0].strip()), headers=headers)
 
 
 class ScanError(Exception):
@@ -50,7 +92,9 @@ class HttpInfo:
     @property
     def code(self) -> int | None:
         parts = self.status.split()
-        return int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+        # isascii(): str.isdigit() also accepts superscripts such as '²', which int() rejects.
+        ok = len(parts) > 1 and parts[1].isascii() and parts[1].isdigit()
+        return int(parts[1]) if ok else None
 
 
 @dataclass
@@ -228,16 +272,7 @@ class Scanner:
         except (OSError, ValueError) as e:  # ssl.SSLError is an OSError
             if not data:
                 return HttpInfo(error=f"HTTPS request failed: {e}")
-        head = data.split(b"\r\n\r\n", 1)[0].decode("iso-8859-1")
-        lines = head.split("\r\n")
-        if not lines[0].startswith("HTTP/"):
-            return HttpInfo(error="no HTTP response to GET / (the port may not serve HTTPS)")
-        headers = []
-        for line in lines[1:]:
-            k, sep, v = line.partition(":")
-            if sep and k.strip().lower() in LEAKY_HEADERS:
-                headers.append((k.strip(), v.strip()))
-        return HttpInfo(status=lines[0].strip(), headers=headers)
+        return parse_response_head(data)
 
     # --- orchestration --------------------------------------------------
 
