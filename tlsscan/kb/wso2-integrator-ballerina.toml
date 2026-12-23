@@ -1,0 +1,59 @@
+# The ballerina/http package ships netty-tcnative-boringssl-static (see the
+# package's platform libraries on Ballerina Central), so its TLS does not run on
+# the JDK provider and this file does not extend java-jsse.
+
+[product]
+id = "wso2-integrator-ballerina"
+name = "WSO2 Integrator / BI (Ballerina HTTP listener)"
+versions = "Ballerina Swan Lake 2201.x, ballerina/http 2.x"
+reviewed = "2026-12-23"
+docs = [
+  "https://ballerina.io/learn/by-example/http-service-ssl-tls/",
+  "https://central.ballerina.io/ballerina/http/latest",
+]
+
+[[fixes]]
+id = "bal-listener-tls"
+findings = ["legacy-protocols", "tls12", "tls13", "insecure-ciphers", "3des",
+            "forward-secrecy", "cbc", "server-order", "dh-params", "mozilla-intermediate"]
+title = "Set protocol versions and an AEAD-only cipher list on the http:Listener"
+file = "The .bal file that declares the listener"
+steps = "Add `protocol` and `ciphers` to the listener's secureSocket (type http:ListenerSecureSocket), then rebuild and redeploy. Keep your existing key/cert settings."
+snippet = '''
+listener http:Listener securedEP = new (9443, secureSocket = {
+    key: {certFile: "resources/cert.pem", keyFile: "resources/key.pem"},
+    protocol: {name: http:TLS, versions: ["TLSv1.2", "TLSv1.3"]},
+    ciphers: [
+        "TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256",
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+        "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
+    ]
+});
+'''
+lang = "ballerina"
+source = "https://github.com/ballerina-platform/module-ballerina-http/blob/master/ballerina/http_service_endpoint.bal"
+notes = "Why the default needs changing: in ballerina/http 2.18 the default `ciphers` list starts with CBC suites (TLS_ECDHE_*_WITH_AES_128_CBC_SHA256, ..._CBC_SHA) and the listener honours its own order, so TLS 1.2 clients get CBC. Verified on Ballerina 2201.14 with http 2.18.3: the default listener rates orange for CBC; this configuration rates all green. The default list also contains DHE_RSA suites; this list has none. The list is Mozilla Server Side TLS 6.0 Intermediate, in Mozilla's order (https://docs.tlsref.org/server-side-tls.html)."
+
+[[fixes]]
+id = "bal-pqc"
+findings = ["pqc"]
+title = "Keep TLS 1.3 enabled: the listener then offers X25519MLKEM768"
+steps = "In our tests the Ballerina HTTP listener offered X25519MLKEM768 on TLS 1.3 without extra configuration (see the note). If a scan shows no post-quantum key exchange: make sure TLSv1.3 is in protocol.versions, update the ballerina/http package, and check whether a proxy or load balancer in front terminates TLS instead of the listener."
+source = "https://github.com/ballerina-platform/module-ballerina-http"
+notes = "Observed behaviour, not documented: verified by scanning a Ballerina 2201.14 / http 2.18.3 listener, with and without the hardened configuration. Both offered X25519MLKEM768."
+
+[[fixes]]
+id = "bal-server-header"
+findings = ["server-header"]
+title = "Set a generic server name on the http:Listener"
+file = "The .bal file that declares the listener"
+steps = "Pass `server` when creating the listener (it is a field of http:ListenerConfiguration), then rebuild and redeploy. It goes in the same `new (...)` call as secureSocket."
+snippet = '''
+listener http:Listener securedEP = new (9443, server = "webserver", secureSocket = {
+    key: {certFile: "resources/cert.pem", keyFile: "resources/key.pem"}
+});
+'''
+lang = "ballerina"
+source = "https://github.com/ballerina-platform/module-ballerina-http/blob/master/ballerina/http_service_endpoint.bal"
+notes = "Verified on Ballerina 2201.14 with http 2.18.3: a default listener sends \"server: ballerina\"; with server = \"webserver\" the check is green."

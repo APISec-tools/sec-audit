@@ -1,0 +1,202 @@
+# Python programs that terminate TLS themselves through the standard library's
+# ssl module (OpenSSL underneath): http.server, asyncio/socket servers, and
+# frameworks that build an ssl.SSLContext, such as uvicorn and gunicorn.
+# If a proxy or load balancer terminates TLS in front of the program, use that
+# product's entry instead: the scan sees the proxy, not Python.
+
+[product]
+id = "python"
+name = "Python programs (ssl module: http.server, uvicorn, gunicorn and others)"
+versions = "Python 3.10+, OpenSSL 3.x"
+reviewed = "2026-12-23"
+description = "Settings follow Mozilla Server Side TLS 6.0, Intermediate profile."
+docs = [
+  "https://docs.python.org/3/library/ssl.html",
+  "https://docs.python.org/3/library/http.server.html",
+  "https://www.uvicorn.org/settings/",
+  "https://github.com/benoitc/gunicorn/blob/master/gunicorn/config.py",
+  "https://docs.tlsref.org/server-side-tls.html",
+]
+
+# No ports: Python servers listen anywhere. Pick one with --product python:<id>;
+# without it the report shows the fixes for all three.
+[[components]]
+id = "stdlib"
+name = "Standard library (http.server, or code that creates its own SSLContext)"
+
+[[components]]
+id = "uvicorn"
+name = "uvicorn (ASGI server)"
+
+[[components]]
+id = "gunicorn"
+name = "gunicorn (WSGI server)"
+
+[[fixes]]
+id = "py-ssl-context"
+component = "stdlib"
+findings = ["legacy-protocols", "tls12", "insecure-ciphers", "3des", "forward-secrecy",
+            "cbc", "server-order", "dh-params", "mozilla-intermediate"]
+title = "Configure the SSLContext with Mozilla's Intermediate settings"
+applies_to = "Code that creates its own ssl.SSLContext"
+file = "The module that creates the server's SSLContext"
+steps = "Create the context as below before loading the certificate. set_ciphers() controls TLS 1.2 only. The TLS 1.3 suites stay at OpenSSL's default, which is Mozilla's three. Clearing OP_CIPHER_SERVER_PREFERENCE follows Mozilla's advice to let the client choose, once every suite left is strong. Restart the program."
+snippet = '''
+import ssl
+
+MOZILLA_TLS12 = (
+    "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+    "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+    "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305"
+)
+
+ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+ctx.set_ciphers(MOZILLA_TLS12)
+ctx.options &= ~ssl.OP_CIPHER_SERVER_PREFERENCE  # let the client choose (Mozilla)
+ctx.load_cert_chain("cert.pem", "key.pem")
+'''
+lang = "python"
+source = "https://docs.python.org/3/library/ssl.html#ssl.SSLContext.set_ciphers"
+notes = "Python docs: since 3.10, PROTOCOL_TLS_SERVER contexts use TLS 1.2 as the minimum, and ciphers without forward secrecy are disabled by default (https://docs.python.org/3/whatsnew/3.10.html#ssl). SSLContext sets OP_CIPHER_SERVER_PREFERENCE by default (ssl docs, SSLContext, changed in 3.6). The docs say TLS 1.3 suites cannot be disabled with set_ciphers(); OpenSSL's TLS 1.3 defaults are already the three Mozilla suites. OpenSSL's TLS 1.3 default: https://docs.openssl.org/3.0/man3/SSL_CTX_set_cipher_list/ . Tested locally with Python 3.11.18 and OpenSSL 3.5.10: the default server context also offered TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384 and _AES_128_CBC_SHA256; with this snippet TLS 1.2 offered only the three ECDHE_RSA AES-GCM / ChaCha20 suites (RSA certificate), in client order."
+
+[[fixes]]
+id = "py-groups-openssl-conf"
+findings = ["mozilla-intermediate", "pqc"]
+title = "Set Mozilla's key exchange groups with an OpenSSL config file"
+applies_to = "Python 3.10 and later"
+file = "A new OpenSSL config file kept in the repository, e.g. openssl-tls.cnf, plus the tracked file that defines how the program starts"
+steps = "The ssl module can set only one ECDH curve (set_ecdh_curve), not a group list, so the group list goes in an OpenSSL config file. OpenSSL applies a system_default section whenever an SSL_CTX is created, so put Mozilla's group list there and start the program with OPENSSL_CONF pointing at the file. Commit the file, and set OPENSSL_CONF where the start command is defined under version control, so every deployment gets it: a Dockerfile (`ENV OPENSSL_CONF=/app/openssl-tls.cnf`), the compose file's `environment:`, a systemd unit's `Environment=`, or a launcher script (`OPENSSL_CONF=\"$(cd \"$(dirname \"$0\")\" && pwd)/openssl-tls.cnf\" exec python serve.py`, which gives an absolute path wherever the script is run from). Do not put it in a gitignored .env: that file is for secrets, and a fresh checkout would start without the setting. This drops x448, secp521r1 and the ffdhe groups, and keeps X25519MLKEM768 first. Do not call set_ecdh_curve(): it limits the server to that single curve, which removes X25519MLKEM768."
+snippet = '''
+openssl_conf = openssl_init
+
+[openssl_init]
+ssl_conf = ssl_module
+
+[ssl_module]
+system_default = tls_defaults
+
+[tls_defaults]
+Groups = X25519MLKEM768:X25519:prime256v1:secp384r1
+'''
+lang = "ini"
+source = "https://docs.openssl.org/3.5/man5/config/"
+notes = "OpenSSL config(5): \"If it exists, it is applied whenever an SSL_CTX object is created.\" Pointing OPENSSL_CONF at this file replaces the default openssl.cnf for the process. X25519MLKEM768 needs OpenSSL 3.5 or later: drop it from the list with an older OpenSSL (check ssl.OPENSSL_VERSION). Tested locally with Python 3.11.18 and OpenSSL 3.5.10: by default the server offered X25519MLKEM768, x25519, x448, secp256r1, secp384r1, secp521r1, ffdhe2048 and ffdhe3072; with this file, exactly X25519MLKEM768, x25519, secp256r1 and secp384r1. With set_ecdh_curve(\"prime256v1\") it offered only secp256r1."
+
+[[fixes]]
+id = "py-pqc-openssl"
+findings = ["pqc"]
+title = "Post-quantum key exchange comes from the OpenSSL that Python is linked against"
+steps = "Check the version with `python -c \"import ssl; print(ssl.OPENSSL_VERSION)\"`. OpenSSL 3.5 and later offer X25519MLKEM768 by default. With an older OpenSSL, use a Python build linked against OpenSSL 3.5+ or terminate TLS at a proxy that offers it. If the version is 3.5+ and the scan still shows no PQC, look for a set_ecdh_curve() call or an OpenSSL config that sets Groups without X25519MLKEM768."
+source = "https://github.com/openssl/openssl/blob/openssl-3.5/NEWS.md"
+notes = "OpenSSL 3.5 NEWS: \"The default TLS keyshares have been changed to offer X25519MLKEM768 and and X25519.\" Tested locally: Python 3.11.18 with OpenSSL 3.5.10 offered X25519MLKEM768 with a default server context."
+
+[[fixes]]
+id = "py-tls13"
+findings = ["tls13"]
+title = "Keep TLS 1.3 enabled"
+steps = "TLS 1.3 needs an OpenSSL with TLS 1.3 support: `ssl.HAS_TLSv1_3` must be True. If it is True and the scan shows no TLS 1.3, look for code that sets SSLContext.maximum_version below TLSv1_3, or sets OP_NO_TLSv1_3."
+source = "https://docs.python.org/3/library/ssl.html#ssl.HAS_TLSv1_3"
+
+[[fixes]]
+id = "py-http-server-header"
+component = "stdlib"
+findings = ["server-header"]
+title = "http.server: replace the default \"BaseHTTP/x Python/x.y.z\" Server header"
+applies_to = "http.server.BaseHTTPRequestHandler and its subclasses"
+file = "The module that defines the request handler"
+steps = "BaseHTTPRequestHandler sends version_string() as the Server header, which is server_version plus sys_version, i.e. the http.server and Python versions. Override version_string() in your handler to return a generic value."
+snippet = '''
+class Handler(http.server.BaseHTTPRequestHandler):
+    def version_string(self):
+        return "webserver"
+'''
+lang = "python"
+source = "https://docs.python.org/3/library/http.server.html#http.server.BaseHTTPRequestHandler.version_string"
+notes = "CPython source: server_version = \"BaseHTTP/\" + __version__ and sys_version = \"Python/\" + sys.version.split()[0] (https://github.com/python/cpython/blob/3.13/Lib/http/server.py). Tested locally with Python 3.11.18: the default header was \"Server: BaseHTTP/0.6 Python/3.11.18\" (red); with this override, \"Server: webserver\" (green)."
+
+[[fixes]]
+id = "uvicorn-tls"
+component = "uvicorn"
+findings = ["legacy-protocols", "insecure-ciphers", "3des", "forward-secrecy", "cbc",
+            "server-order", "dh-params", "mozilla-intermediate", "server-header"]
+title = "uvicorn: start the server from Python with an ssl_context_factory"
+applies_to = "uvicorn 0.47.0+"
+file = "A launcher script, e.g. serve.py (run it with `python serve.py` instead of the uvicorn command)"
+steps = "uvicorn calls ssl_context_factory with its config and a default factory. The default factory builds the context from the ssl_* settings and loads ssl_certfile / ssl_keyfile. Adjust that context and return it. server_header=False stops uvicorn adding \"server: uvicorn\". For key exchange groups, start the script with OPENSSL_CONF (see the OpenSSL config file fix). The factory must be a top-level function: uvicorn calls it inside each worker process, so with --reload or several workers it has to be picklable."
+snippet = '''
+import ssl
+from collections.abc import Callable
+
+import uvicorn
+from uvicorn.config import Config
+
+MOZILLA_TLS12 = (
+    "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+    "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+    "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305"
+)
+
+
+def ssl_context_factory(config: Config,
+                        default_ssl_context_factory: Callable[[], ssl.SSLContext]) -> ssl.SSLContext:
+    context = default_ssl_context_factory()  # loads ssl_certfile / ssl_keyfile
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.set_ciphers(MOZILLA_TLS12)
+    context.options &= ~ssl.OP_CIPHER_SERVER_PREFERENCE  # let the client choose (Mozilla)
+    # Key exchange groups: start with OPENSSL_CONF (see the OpenSSL config file fix)
+    return context
+
+
+if __name__ == "__main__":
+    uvicorn.run(
+        "main:app",
+        host="0.0.0.0",
+        port=8443,
+        ssl_certfile="cert.pem",
+        ssl_keyfile="key.pem",
+        ssl_context_factory=ssl_context_factory,
+        server_header=False,
+    )
+'''
+lang = "python"
+source = "https://uvicorn.dev/deployment/#customizing-the-ssl-context"
+notes = "From the uvicorn deployment docs: the factory receives a Config and default_ssl_context_factory and returns an ssl.SSLContext; the ssl_* settings are only used if the factory calls the default factory; the factory is called in each worker and must be picklable. Added in uvicorn 0.47.0 (release notes: \"Add `ssl_context_factory` for custom `SSLContext` configuration\", https://github.com/Kludex/uvicorn/releases). The server_header and ssl_context_factory parameters of uvicorn.run() are in uvicorn/main.py and uvicorn/config.py (https://github.com/Kludex/uvicorn/blob/main/uvicorn/config.py). Before 0.47.0, the closest command-line equivalent is --ssl-ciphers with the same list plus --no-server-header (https://uvicorn.dev/settings/); it cannot clear OP_CIPHER_SERVER_PREFERENCE. Tested 2026-12-23 on a user's uvicorn application after upgrading from 0.42.0 to 0.47, together with the OpenSSL config file fix: tlsscan went from 3 orange findings (TLS 1.2 CBC suites, ffdhe2048/ffdhe3072 in TLS 1.3, \"server: uvicorn\") to all green. TLS 1.2 offered only the three ECDHE_RSA AES-GCM / ChaCha20 suites (RSA certificate) in client order, TLS 1.3 the three Mozilla suites, the groups were exactly X25519MLKEM768, x25519, secp256r1 and secp384r1, and the response had no Server header."
+
+[[fixes]]
+id = "gunicorn-tls"
+component = "gunicorn"
+findings = ["legacy-protocols", "insecure-ciphers", "3des", "forward-secrecy", "cbc",
+            "server-order", "dh-params", "mozilla-intermediate"]
+title = "gunicorn: set Mozilla's cipher list and the TLS 1.2 minimum in the config file"
+applies_to = "gunicorn 21.0+ (ssl_context hook)"
+file = "gunicorn.conf.py"
+steps = "gunicorn builds its context with ssl.create_default_context(ssl.Purpose.CLIENT_AUTH) and applies `ciphers` when set. The ssl_context hook (gunicorn 21.0+) lets you adjust the context it built. The old ssl_version option is deprecated and ignored. Start gunicorn with `-c gunicorn.conf.py`."
+snippet = '''
+import ssl
+
+certfile = "cert.pem"
+keyfile = "key.pem"
+ciphers = ("ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+           "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+           "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305")
+
+def ssl_context(conf, default_ssl_context_factory):
+    context = default_ssl_context_factory()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.options &= ~ssl.OP_CIPHER_SERVER_PREFERENCE  # let the client choose (Mozilla)
+    return context
+'''
+lang = "python"
+source = "https://github.com/benoitc/gunicorn/blob/master/gunicorn/config.py"
+notes = "From gunicorn's source: the ciphers and ssl_context settings and the ssl_version deprecation are in gunicorn/config.py; the context creation is in gunicorn/sock.py (https://github.com/benoitc/gunicorn/blob/master/gunicorn/sock.py). The config.py ssl_context example sets minimum_version the same way. For key exchange groups, use the OpenSSL config file fix. Not tested here: gunicorn was not installed."
+
+[[fixes]]
+id = "gunicorn-server-header"
+component = "gunicorn"
+findings = ["server-header"]
+title = "gunicorn: remove the \"Server: gunicorn\" header at the reverse proxy"
+applies_to = "gunicorn"
+steps = "gunicorn sends \"Server: gunicorn\" (no version) on every response, and its settings have no option to change it. If gunicorn sits behind nginx, nginx does not pass the upstream Server header by default; apply the nginx entry's Server-header fix for nginx's own header. With HAProxy in front, use http-response del-header Server."
+source = "https://github.com/benoitc/gunicorn/blob/master/gunicorn/http/wsgi.py"
+notes = "From gunicorn's source (27.0.1): SERVER = \"gunicorn\" in gunicorn/__init__.py, and the response writes \"Server: %s\" with it in gunicorn/http/wsgi.py. No setting for it in gunicorn/config.py. nginx: https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_hide_header . HAProxy: https://www.haproxy.com/documentation/haproxy-configuration-tutorials/proxying-essentials/http-rewrites/"

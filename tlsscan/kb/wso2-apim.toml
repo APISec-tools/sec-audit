@@ -1,0 +1,108 @@
+[product]
+id = "wso2-apim"
+name = "WSO2 API Manager"
+versions = "4.x"
+extends = ["java-jsse"]
+reviewed = "2026-12-23"
+docs = [
+  "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-transport-level-security/",
+  "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/",
+]
+
+[[components]]
+id = "management"
+name = "Publisher, DevPortal, Admin and Carbon console (Tomcat HTTPS transport)"
+ports = [9443]
+
+[[components]]
+id = "gateway"
+name = "API Gateway (PassThrough HTTPS transport)"
+ports = [8243]
+
+[[fixes]]
+id = "apim-tomcat-tls"
+component = "management"
+findings = ["legacy-protocols", "tls12", "tls13", "insecure-ciphers", "3des",
+            "forward-secrecy", "cbc", "server-order", "mozilla-intermediate"]
+title = "Allow only TLS 1.2/1.3 and AEAD cipher suites on the Tomcat transport"
+file = "<APIM_HOME>/repository/conf/deployment.toml"
+steps = "Back up deployment.toml and stop the server. Add the block below (replace any existing sslProtocol = \"TLS\" line in that table), then start the server."
+snippet = '''
+[transport.https.sslHostConfig.properties]
+protocols = "+TLSv1.2,+TLSv1.3"
+ciphers = "TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384,TLS_CHACHA20_POLY1305_SHA256,TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
+'''
+lang = "toml"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-transport-level-security/"
+notes = "The docs give the format ciphers = \"<cipher>,<cipher>\" (comma-separated, no spaces) and protocols = \"+<protocol>,+<protocol>\". The cipher list is the docs' recommendation applied: ECDHE with GCM or ChaCha20 only, plus the three TLS 1.3 suites, which must stay in the list or TLS 1.3 stops working. Leaving ciphers empty enables every JSSE cipher, including weak ones. Removing weak suites also settles cipher order: whichever suite is picked is strong. The cipher list is Mozilla Server Side TLS 6.0 Intermediate, in Mozilla's order (https://docs.tlsref.org/server-side-tls.html). Key exchange groups are set JVM-wide: see the Java runtime named-groups fix, which removes the ffdhe groups SunJSSE offers in TLS 1.3 by default."
+
+[[fixes]]
+id = "apim-passthru-tls"
+component = "gateway"
+findings = ["legacy-protocols", "tls12", "tls13", "insecure-ciphers", "3des",
+            "forward-secrecy", "cbc", "server-order", "mozilla-intermediate"]
+title = "Allow only TLS 1.2/1.3 and AEAD cipher suites on the API Gateway (PassThrough)"
+file = "<APIM_HOME>/repository/conf/deployment.toml"
+steps = "Add both parameters under the PassThrough HTTPS listener and restart the gateway."
+snippet = '''
+[transport.passthru_https.listener.parameters]
+HttpsProtocols = "TLSv1.2,TLSv1.3"
+PreferredCiphers = "TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384,TLS_CHACHA20_POLY1305_SHA256,TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
+'''
+lang = "toml"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-transport-level-security/"
+notes = "Parameter names and table are from the docs (example: HttpsProtocols = \"TLSv1.2,TLSv1.3\"). The docs' PreferredCiphers example lists only two CBC suites; this list swaps in AEAD suites, following the production security guidelines (prefer GCM over CBC, forward secrecy only). If you also disable plain-HTTP PassThrough, the docs say to remove http_endpoint from [[apim.gateway.environment]] first. The cipher list is Mozilla Server Side TLS 6.0 Intermediate, in Mozilla's order (https://docs.tlsref.org/server-side-tls.html). Key exchange groups are set JVM-wide: see the Java runtime named-groups fix, which removes the ffdhe groups SunJSSE offers in TLS 1.3 by default."
+
+[[fixes]]
+id = "apim-dh-size"
+findings = ["dh-params"]
+title = "If DHE stays enabled: raise the ephemeral Diffie-Hellman key size to 2048 bits"
+file = "<APIM_HOME>/bin/api-manager.sh (api-manager.bat on Windows)"
+steps = "Before starting the server, add this line to the startup script together with the other Java properties."
+snippet = '''
+-Djdk.tls.ephemeralDHKeySize=2048 \
+'''
+lang = "shell"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/"
+notes = "Dropping DHE suites altogether is the better fix and removes this finding: the cipher lists above contain none, and Mozilla Intermediate 6.0 no longer includes DHE."
+
+[[fixes]]
+id = "apim-pqc"
+findings = ["pqc"]
+title = "Post-quantum TLS: run on a JDK with X25519MLKEM768, or terminate TLS in front"
+steps = "The API Manager docs describe no post-quantum TLS option (checked 2026-12-23). If API Manager runs on a JDK whose TLS provider offers X25519MLKEM768 by default (see the Java runtime post-quantum fix for which releases), rescan both ports. Otherwise, terminate TLS on a load balancer or ingress that offers X25519MLKEM768, for example nginx or Apache httpd with OpenSSL 3.5 or later (see their entries), and forward to API Manager over a separate TLS connection."
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/"
+notes = "Not from the API Manager docs: the JDK releases come from the OpenJDK repositories (see the Java runtime fix). Only run API Manager on a JDK that WSO2 supports for your version. OpenSSL 3.5 makes X25519MLKEM768 a default key share: https://github.com/openssl/openssl/blob/openssl-3.5/NEWS.md . WSO2 Identity Server documents a post-quantum option; API Manager does not."
+
+[[fixes]]
+id = "apim-server-header"
+component = "management"
+findings = ["server-header"]
+title = "Replace the default \"WSO2 Carbon Server\" Server header on the Tomcat transport"
+file = "<APIM_HOME>/repository/conf/deployment.toml"
+steps = "Set a generic server name on both Tomcat connectors and restart. Any value that does not name the product will do."
+snippet = '''
+[transport.https.properties]
+server = "webserver"
+
+[transport.http.properties]
+server = "webserver"
+'''
+lang = "toml"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-transport-level-security/"
+notes = "The docs say all WSO2 products send \"WSO2 Carbon Server\" by default, and their example sets the key to that same default value: use a generic value instead. If deployment.toml already has a [transport.https.properties] or [transport.http.properties] table, add the key there, because a table may appear only once."
+
+[[fixes]]
+id = "apim-gateway-server-header"
+component = "gateway"
+findings = ["server-header"]
+title = "API Gateway: remove the Server header at the load balancer"
+steps = "The API Manager docs describe a Server-header setting only for the Tomcat connectors, not for the Gateway's PassThrough transport (checked 2026-12-23). Remove or replace the header on the load balancer or ingress in front of the Gateway, then rescan."
+snippet = '''
+# HAProxy, in the frontend or backend that serves the Gateway
+http-response del-header Server
+http-response del-header X-Powered-By
+'''
+lang = "haproxy"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-transport-level-security/"
+notes = "Not from the API Manager docs. HAProxy documents http-response del-header for removing response headers: https://www.haproxy.com/documentation/haproxy-configuration-tutorials/proxying-essentials/http-rewrites/ . With nginx in front: nginx does not pass the upstream Server header by default (https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_hide_header) but sends its own, so apply the nginx entry's Server-header fix."

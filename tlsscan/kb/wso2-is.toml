@@ -1,0 +1,87 @@
+[product]
+id = "wso2-is"
+name = "WSO2 Identity Server"
+versions = "7.x"
+extends = ["java-jsse"]
+reviewed = "2026-12-23"
+docs = [
+  "https://is.docs.wso2.com/en/latest/deploy/security/configure-transport-level-security/",
+  "https://is.docs.wso2.com/en/latest/deploy/security/configure-post-quantum-tls/",
+]
+
+[[components]]
+id = "https"
+name = "Console, My Account and authentication endpoints (Tomcat HTTPS transport)"
+ports = [9443]
+
+[[fixes]]
+id = "is-tomcat-tls"
+component = "https"
+findings = ["legacy-protocols", "tls12", "tls13", "insecure-ciphers", "3des",
+            "forward-secrecy", "cbc", "server-order", "mozilla-intermediate"]
+title = "Allow only TLS 1.2/1.3 and AEAD cipher suites on the HTTPS transport"
+file = "<IS_HOME>/repository/conf/deployment.toml"
+steps = "Add the block below and restart the server. Protocols are separated by '+', ciphers by commas."
+snippet = '''
+[transport.https.sslHostConfig.properties]
+protocols = "TLSv1.2+TLSv1.3"
+ciphers = "TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384,TLS_CHACHA20_POLY1305_SHA256,TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
+'''
+lang = "toml"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/configure-transport-level-security/"
+notes = "The docs list the 7.x default cipher suites: the ones above plus three DHE_RSA suites. This list leaves the DHE_RSA suites out, as Mozilla Intermediate 6.0 does. If a scan shows CBC or TLS_RSA suites, an older setting or the JDK defaults are in effect. Setting the list explicitly fixes that. ThriftAuthenticationService has separate settings (SSLEnabledProtocols and Ciphers in repository/conf/identity/thrift-authentication.xml). The cipher list is Mozilla Server Side TLS 6.0 Intermediate, in Mozilla's order (https://docs.tlsref.org/server-side-tls.html). Key exchange groups are set JVM-wide: see the Java runtime named-groups fix, which removes the ffdhe groups SunJSSE offers in TLS 1.3 by default."
+
+[[fixes]]
+id = "is-pqc-7.2"
+findings = ["pqc"]
+title = "Enable post-quantum TLS (X25519MLKEM768) with the Bouncy Castle provider"
+applies_to = "Identity Server 7.2 and later"
+file = "<IS_HOME>/repository/conf/deployment.toml"
+steps = "Shut down the server, add the block below and restart. Post-quantum key exchange only works over TLS 1.3."
+snippet = '''
+[transport.https.client]
+provider_name = "BC"
+
+[transport.https.sslHostConfig.properties]
+protocols = "TLSv1.2+TLSv1.3"
+'''
+lang = "toml"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/configure-post-quantum-tls/"
+notes = "From the docs: with the BC provider some outbound connections may omit SNI; if a remote server rejects them, start with -Dorg.bouncycastle.jsse.client.assumeOriginalHostName=true (the docs warn this can expose connections to MITM if name resolution is not trustworthy). Merge the protocols line with your cipher settings: the [transport.https.sslHostConfig.properties] table may appear only once in the file."
+
+[[fixes]]
+id = "is-pqc-7.1"
+findings = ["pqc"]
+title = "Enable post-quantum TLS (X25519MLKEM768) with the OpenSSL native transport"
+applies_to = "Identity Server 7.1 (Linux and macOS only)"
+file = "<IS_HOME>/repository/conf/deployment.toml"
+steps = "1) Install the build dependencies listed in the docs (OpenSSL 3.0+, APR, make, cmake, gcc). 2) Shut down the server and run `sh <IS_HOME>/bin/openssl-tls.sh --build_pqclib` (add --build_openssl to bundle OpenSSL instead of using the system one). 3) Add the block below and restart."
+snippet = '''
+[transport.https.openssl]
+enabled = true
+named_groups = "X25519MLKEM768:x25519:prime256v1:secp384r1"
+
+[transport.https.sslHostConfig.properties]
+protocols = "TLSv1.2+TLSv1.3"
+'''
+lang = "toml"
+source = "https://is.docs.wso2.com/en/7.1.0/deploy/security/configure-post-quantum-tls/"
+notes = "The docs' example sets protocols=\"TLSv1+TLSv1.1+TLSv1.2+TLSv1.3\" and named_groups=\"X25519MLKEM768:x25519\". This snippet drops TLS 1.0 and 1.1, and uses Mozilla's group list (Server Side TLS 6.0), which adds prime256v1 and secp384r1 so clients without x25519 can still connect. Re-run openssl-tls.sh if the IS folder moves. Identity Server 7.0 used the same mechanism with the pre-standard X25519+Kyber draft group, which current browsers no longer offer; upgrade to 7.1 or later for X25519MLKEM768. With the OpenSSL transport, JDK java.security settings do not govern the HTTPS port: rescan after enabling it."
+
+[[fixes]]
+id = "is-server-header"
+component = "https"
+findings = ["server-header"]
+title = "Replace the default \"WSO2 IS server\" Server header"
+file = "<IS_HOME>/repository/conf/deployment.toml"
+steps = "Set a generic server name on both Tomcat connectors and restart. Any value that does not name the product will do."
+snippet = '''
+[transport.https.properties]
+server = "webserver"
+
+[transport.http.properties]
+server = "webserver"
+'''
+lang = "toml"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/configure-transport-level-security/"
+notes = "The docs say Identity Server sends \"WSO2 IS server\" by default, and their example sets the key to that same default value: use a generic value instead. If deployment.toml already has a [transport.https.properties] or [transport.http.properties] table, add the key there, because a table may appear only once."

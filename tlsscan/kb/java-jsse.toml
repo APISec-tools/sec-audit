@@ -1,0 +1,92 @@
+# Shared settings for anything whose TLS runs on the JDK's own provider (SunJSSE).
+# Product files extend this with:  extends = ["java-jsse"]
+#
+# Release facts below were checked on 2026-12-23 against the OpenJDK repositories
+# (openjdk/jdk, openjdk/jdk25u, openjdk/jdk21u: commits and -ga release tags).
+
+[product]
+id = "java-jsse"
+name = "Java runtime (SunJSSE)"
+kind = "stack"
+versions = "JDK 21, 25, 27"
+reviewed = "2026-12-23"
+description = "JDK-wide TLS settings. They apply to every server in the JVM that uses the JDK's TLS provider, and they override what the application enables. The target is Mozilla Server Side TLS 6.0 Intermediate."
+docs = [
+  "https://docs.oracle.com/en/java/javase/21/security/java-secure-socket-extension-jsse-reference-guide.html",
+  "https://github.com/openjdk/jdk25u/blob/master/src/java.base/share/conf/security/java.security",
+  "https://github.com/openjdk/jdk25u/blob/master/src/java.base/share/classes/sun/security/ssl/NamedGroup.java",
+  "https://docs.tlsref.org/server-side-tls.html",
+]
+
+[[fixes]]
+id = "jsse-disabled-algorithms"
+findings = ["legacy-protocols", "insecure-ciphers", "3des", "forward-secrecy", "cbc",
+            "dh-params", "mozilla-intermediate"]
+title = "Restrict the JVM to Mozilla Intermediate cipher suites (JDK 21.0.10+, 25, 27)"
+applies_to = "JDK 21.0.10 and later, JDK 25, JDK 27"
+file = "<JAVA_HOME>/conf/security/java.security"
+steps = "Set jdk.tls.disabledAlgorithms as below. It is the default value from the java.security file of JDK 21.0.10+, 25 and 27, plus DHE, AES_128_CBC and AES_256_CBC, with the DH minimum raised from 1024 to 2048 bits. What is left for TLS 1.2 is Mozilla's Intermediate list: ECDHE with AES-GCM or ChaCha20-Poly1305. Algorithms listed here are refused even when the application enables them explicitly. Restart the JVM."
+snippet = '''
+jdk.tls.disabledAlgorithms=SSLv3, TLSv1, TLSv1.1, DTLSv1.0, RC4, DES, \
+    MD5withRSA, DH keySize < 2048, EC keySize < 224, 3DES_EDE_CBC, anon, NULL, \
+    ECDH, TLS_RSA_*, DHE, AES_128_CBC, AES_256_CBC, \
+    rsa_pkcs1_sha1 usage HandshakeSignature, \
+    ecdsa_sha1 usage HandshakeSignature, dsa_sha1 usage HandshakeSignature
+'''
+lang = "properties"
+source = "https://github.com/openjdk/jdk25u/blob/master/src/java.base/share/conf/security/java.security"
+notes = "To keep the JDK file untouched, put the line in a separate file and start the JVM with -Djava.security.properties=<file>. This setting also applies to outbound connections the product makes: a backend that offers only DHE or CBC suites will no longer connect. Drop DHE or the CBC entries if you must keep such a backend. TLS_RSA_* became part of the JDK 21 default in 21.0.10 (JDK-8245545, https://github.com/openjdk/jdk21u/commit/97084b10039b54e521f9d5ee3d8f469a53d54196). Verified on JDK 27.0.1: with this setting TLS 1.2 is left with the ECDHE AES-GCM and ChaCha20 suites only. DHE in TLS 1.3 (ffdhe groups) is controlled by jdk.tls.namedGroups: see the named-groups fix."
+
+[[fixes]]
+id = "jsse-disabled-algorithms-jdk21-early"
+findings = ["legacy-protocols", "insecure-ciphers", "3des", "forward-secrecy", "cbc",
+            "dh-params", "mozilla-intermediate"]
+title = "Restrict the JVM to Mozilla Intermediate cipher suites (JDK 21 before 21.0.10)"
+applies_to = "JDK 21.0.0 to 21.0.9"
+file = "<JAVA_HOME>/conf/security/java.security"
+steps = "Before 21.0.10 the JDK 21 default does not disable the TLS_RSA_* suites (no forward secrecy), and it allows DH keys down to 1024 bits. This value lists the RSA key-exchange suites by name and adds DHE and CBC, which leaves Mozilla's Intermediate list for TLS 1.2. Updating to 21.0.10 or later and using the other fix is simpler. Restart the JVM."
+snippet = '''
+jdk.tls.disabledAlgorithms=SSLv3, TLSv1, TLSv1.1, DTLSv1.0, RC4, DES, \
+    MD5withRSA, DH keySize < 2048, EC keySize < 224, 3DES_EDE_CBC, anon, NULL, \
+    ECDH, TLS_RSA_WITH_AES_256_GCM_SHA384, TLS_RSA_WITH_AES_128_GCM_SHA256, \
+    TLS_RSA_WITH_AES_256_CBC_SHA256, TLS_RSA_WITH_AES_128_CBC_SHA256, \
+    TLS_RSA_WITH_AES_256_CBC_SHA, TLS_RSA_WITH_AES_128_CBC_SHA, \
+    DHE, AES_128_CBC, AES_256_CBC
+'''
+lang = "properties"
+source = "https://github.com/openjdk/jdk21u/commit/97084b10039b54e521f9d5ee3d8f469a53d54196"
+notes = "The source is the commit that added TLS_RSA_* to the JDK 21 default; it is included from the jdk-21.0.10-ga tag onward, not in jdk-21.0.9-ga. Tested locally: on JDK 21.0.5 the named TLS_RSA entries removed those suites; on JDK 21.0.13 this value left only the ECDHE AES-GCM and ChaCha20 suites. This also applies to outbound connections: a backend that offers only DHE or CBC suites will no longer connect."
+
+[[fixes]]
+id = "jsse-named-groups"
+findings = ["mozilla-intermediate"]
+title = "Limit key exchange groups to Mozilla's list (JDKs without X25519MLKEM768)"
+applies_to = "JDK 21 up to at least 21.0.13.1, JDK 25 before 25.0.5"
+file = "The product's startup script (Java options)"
+steps = "SunJSSE's default group list also contains secp521r1, x448 and ffdhe2048 to ffdhe8192, so TLS 1.3 can use finite-field Diffie-Hellman. Set the group list to Mozilla's, without X25519MLKEM768, which these releases lack, and restart. On a JDK that has X25519MLKEM768, use the post-quantum fix instead."
+snippet = '''
+-Djdk.tls.namedGroups="x25519,secp256r1,secp384r1"
+'''
+lang = "shell"
+source = "https://github.com/openjdk/jdk21u/blob/master/src/java.base/share/classes/sun/security/ssl/NamedGroup.java"
+notes = "The default list is in NamedGroup.java (the groups array used when jdk.tls.namedGroups is not set). Tested locally on JDK 21.0.13: with this property the server offers only x25519, secp256r1 and secp384r1; without it, it also offers x448, secp521r1 and ffdhe2048/3072/4096 (the three ffdhe groups tlsscan probes). The property applies to outbound connections too."
+
+[[fixes]]
+id = "jsse-pqc"
+findings = ["pqc", "mozilla-intermediate"]
+title = "Post-quantum key exchange needs JDK 27, or JDK 25.0.5 or later"
+applies_to = "JDK 25.0.5+, JDK 27+"
+steps = "JEP 527 (JDK-8314323, TLS 1.3 hybrid key exchange) adds X25519MLKEM768 to SunJSSE and puts it first in the default group list. It is in JDK 27 and was backported to OpenJDK 25.0.5. For JDK 21 it was committed to the update repository on 2026-11-13 but is in no release up to 21.0.13.1 (checked 2026-12-23): watch the 21.0.x release notes. On a JDK that has it, X25519MLKEM768 is offered by default; if the scan shows no PQC, check that jdk.tls.namedGroups is not set to a list without it. The value below is Mozilla's group list: it keeps X25519MLKEM768 first and drops secp521r1, x448 and the ffdhe groups that the JDK offers by default. Restart after changing it."
+snippet = '''
+-Djdk.tls.namedGroups="X25519MLKEM768,x25519,secp256r1,secp384r1"
+'''
+lang = "shell"
+source = "https://github.com/openjdk/jdk25u/commit/83e90e7d76e9ca804384d47a4d529e91f79d8981"
+notes = "Sources: JDK 27, https://github.com/openjdk/jdk/commit/21dc41f744edd138e77970d4e25e3a7eda41621f (in jdk-27-ga, not jdk-26-ga); JDK 25, the commit above (in jdk-25.0.5-ga and later, not 25.0.4); JDK 21, https://github.com/openjdk/jdk21u/commit/198fb990321e2ab8be9c4f3715812f805cf44556 (not in jdk-21.0.13.1-ga). These are OpenJDK releases: check your JDK vendor's release notes for its build. Tested locally on JDK 27.0.1: by default the server offers X25519MLKEM768 plus x448, secp521r1 and ffdhe2048/3072/4096; with this property it offers exactly X25519MLKEM768, x25519, secp256r1 and secp384r1. Only change the product's JDK to one the vendor supports."
+
+[[fixes]]
+id = "jsse-tls13"
+findings = ["tls13"]
+title = "TLS 1.3 is built into Java 11 and later"
+steps = "SunJSSE supports TLS 1.3 from JDK 11 (JEP 332). If it is missing, the application or jdk.tls.server.protocols restricts the protocol list: add TLSv1.3 there, or remove the restriction."
+source = "https://openjdk.org/jeps/332"

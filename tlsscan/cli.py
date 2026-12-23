@@ -1,0 +1,231 @@
+"""Command line entry point."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+from . import __version__
+from .compare import CompareError, compare, load_baseline
+from .findings import Severity, evaluate, unknowns, verdict
+from .kb import KBError, KnowledgeBase, annotate
+from .report import render_html, render_text, to_json
+from .scanner import SECTIONS, ScanError, Scanner
+
+EXIT_OK, EXIT_COULD, EXIT_MUST, EXIT_ERROR = 0, 1, 2, 3
+
+# --tests names -> scanner sections they need.
+TESTS = {
+    "versions": {"versions"},
+    "ciphers": {"versions", "ciphers"},
+    "pqc": {"groups"},
+    "http": {"http"},
+}
+
+
+def parse_tests(value: str) -> set[str]:
+    """'pqc,versions' (commas and/or spaces; 'all' for everything) -> test names."""
+    names = {t.strip().lower() for t in value.replace(" ", ",").split(",") if t.strip()}
+    if "all" in names:
+        return set(TESTS)
+    unknown = names - TESTS.keys()
+    if unknown or not names:
+        bad = f"unknown test(s) {', '.join(sorted(unknown))}; " if unknown else ""
+        raise argparse.ArgumentTypeError(f"{bad}choose from {', '.join(TESTS)} or all")
+    return names
+
+
+def sections_for(tests: set[str]) -> set[str]:
+    return set().union(*(TESTS[t] for t in tests))
+
+
+def parse_target(target: str, port: int | None) -> tuple[str, int]:
+    """Accept host, host:port, [v6]:port or an https:// URL."""
+    t = target.strip()
+    if "://" in t:
+        t = t.split("://", 1)[1]
+    t = t.split("/", 1)[0]
+    host, parsed_port = t, None
+    if t.startswith("["):  # [IPv6]:port
+        host, _, rest = t[1:].partition("]")
+        if rest.startswith(":"):
+            parsed_port = int(rest[1:])
+    elif t.count(":") == 1:
+        host, p = t.split(":")
+        parsed_port = int(p)
+    return host, port or parsed_port or 443
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="tlsscan",
+        description="Scan a TLS server: protocol versions, cipher suites, "
+                    "post-quantum key exchange and server-identifying HTTP headers, "
+                    "with a red/orange/green report.",
+        epilog="Exit codes: 0 all green, 1 some orange, 2 some red, 3 scan failed.",
+    )
+    ap.add_argument("target", nargs="?", help="host, host:port or https:// URL")
+    ap.add_argument("-p", "--port", type=int, help="port (default 443)")
+    ap.add_argument("--sni", help="server name to send (default: the host; '' to send none)")
+    ap.add_argument("--timeout", type=float, default=5.0, help="seconds per connection (default 5)")
+    ap.add_argument("--workers", type=int, default=4,
+                    help="parallel connections (default 4; lower it for fragile servers)")
+    ap.add_argument("--tests", type=parse_tests, metavar="LIST",
+                    help="comma-separated tests to run: versions, ciphers, pqc, http "
+                         "(default: all), e.g. --tests pqc,versions")
+    ap.add_argument("--no-ciphers", action="store_true", help="skip cipher enumeration")
+    ap.add_argument("--no-http", action="store_true",
+                    help="skip the HTTP request that checks Server / X-Powered-By headers "
+                         "(use for ports that do not serve HTTPS)")
+    ap.add_argument("--product", metavar="ID[:COMPONENT]",
+                    help="add product-specific fixes from the knowledge base, e.g. wso2-apim "
+                         "or wso2-apim:gateway (see --list-products)")
+    ap.add_argument("--kb", metavar="DIR", action="append", default=[],
+                    help="extra knowledge-base directory (repeatable; also $TLSSCAN_KB). "
+                         "Later directories override earlier ones by product id")
+    ap.add_argument("--list-products", action="store_true",
+                    help="list knowledge-base products and exit")
+    ap.add_argument("--check-kb", action="store_true",
+                    help="validate the knowledge-base files and exit (1 on errors)")
+    ap.add_argument("--compare", metavar="BASELINE",
+                    help="compare with an earlier --json report of the same target: "
+                         "shows what was fixed, what got worse and what is unchanged")
+    ap.add_argument("--html", metavar="FILE", help="also write a standalone HTML report")
+    ap.add_argument("--json", action="store_true", help="print JSON instead of text")
+    ap.add_argument("--brief", action="store_true", help="findings only, no detail tables")
+    ap.add_argument("--no-color", action="store_true", help="plain text output")
+    ap.add_argument("-q", "--quiet", action="store_true", help="no progress on stderr")
+    ap.add_argument("--version", action="version", version=f"tlsscan {__version__}")
+    return ap
+
+
+def list_products(kb: KnowledgeBase) -> int:
+    for p in sorted(kb.products.values(), key=lambda p: (p.kind != "product", p.id)):
+        kind = "  (shared stack)" if p.kind == "stack" else ""
+        print(f"{p.id}{kind}")
+        print(f"    {p.name}" + (f", {p.versions}" if p.versions else ""))
+        for c in p.components:
+            ports = ", ".join(map(str, c.ports)) or "any port"
+            print(f"    component {p.id}:{c.id}  ports {ports}  {c.name}")
+        if p.extends:
+            print(f"    extends {', '.join(p.extends)}")
+        print(f"    {len(p.fixes)} fixes, reviewed {p.reviewed or 'n/a'}, file {p.path}")
+        for old in p.overrides:
+            print(f"    overrides {old}")
+    for e in kb.errors:
+        print(f"warning: {e}", file=sys.stderr)
+    return 0
+
+
+def check_kb(kb: KnowledgeBase) -> int:
+    print("Knowledge-base directories, in load order:")
+    for d in kb.dirs:
+        print(f"  {'✓' if d.is_dir() else '·'} {d}")
+    print()
+    for p in sorted(kb.products.values(), key=lambda p: p.id):
+        gaps = sorted(kb.coverage_gaps(p.id)) if p.kind == "product" else []
+        status = f"{len(p.fixes)} fixes"
+        if gaps:
+            status += f"; no fix yet for: {', '.join(gaps)}"
+        print(f"  {p.id:<30} {status}")
+    if kb.errors:
+        print(f"\n{len(kb.errors)} error(s):")
+        for e in kb.errors:
+            print(f"  {e}")
+        return 1
+    print("\nNo errors.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.list_products or args.check_kb or args.product:
+        kb = KnowledgeBase.load(args.kb)
+        if args.check_kb:
+            return check_kb(kb)
+        if args.list_products:
+            return list_products(kb)
+        if kb.errors:
+            for e in kb.errors:
+                print(f"tlsscan: knowledge base: {e}", file=sys.stderr)
+            print("tlsscan: fix these, or check them with --check-kb", file=sys.stderr)
+            return EXIT_ERROR
+    if not args.target:
+        build_parser().error("a target is required (or use --list-products / --check-kb)")
+    try:
+        host, port = parse_target(args.target, args.port)
+    except ValueError:
+        print(f"tlsscan: invalid target {args.target!r}", file=sys.stderr)
+        return EXIT_ERROR
+
+    sections = sections_for(args.tests) if args.tests else set(SECTIONS)
+    if args.no_ciphers:
+        sections.discard("ciphers")
+    if args.no_http:
+        sections.discard("http")
+
+    baseline = None
+    if args.compare:
+        try:
+            baseline = load_baseline(args.compare)
+        except CompareError as e:
+            print(f"tlsscan: --compare: {e}", file=sys.stderr)
+            return EXIT_ERROR
+
+    selection = None
+    if args.product:
+        try:
+            selection = kb.select(args.product, port)
+        except KBError as e:
+            print(f"tlsscan: {e}", file=sys.stderr)
+            return EXIT_ERROR
+
+    show_progress = not args.quiet and sys.stderr.isatty()
+
+    def progress(msg: str) -> None:
+        if show_progress:
+            print(f"\r\033[K  scanning {host}: {msg}…", end="", file=sys.stderr, flush=True)
+
+    try:
+        scanner = Scanner(host, port, sni=args.sni, timeout=args.timeout,
+                          workers=args.workers, progress=progress)
+        result = scanner.scan(sorted(sections))
+    except ScanError as e:
+        if show_progress:
+            print("\r\033[K", end="", file=sys.stderr)
+        print(f"tlsscan: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    except KeyboardInterrupt:
+        print("\ntlsscan: interrupted", file=sys.stderr)
+        return 130
+    if show_progress:
+        print("\r\033[K", end="", file=sys.stderr, flush=True)
+
+    findings = evaluate(result)
+    if selection is not None:
+        annotate(findings, kb, selection)
+
+    cmp = compare(baseline, args.compare, result, findings) if baseline is not None else None
+
+    if args.json:
+        print(json.dumps(to_json(result, findings, selection, cmp), indent=2))
+    else:
+        colour = not args.no_color and sys.stdout.isatty() and "NO_COLOR" not in os.environ
+        print(render_text(result, findings, colour=colour, brief=args.brief, sel=selection,
+                          cmp=cmp))
+
+    if args.html:
+        path = Path(args.html)
+        path.write_text(render_html(result, findings, selection, cmp), encoding="utf-8")
+        if not args.json:
+            print(f"\nHTML report written to {path.resolve()}")
+
+    if not any(result.protocols.values()):
+        return EXIT_ERROR
+    if not findings and unknowns(result):
+        return EXIT_ERROR  # nothing could be concluded
+    return {Severity.OK: EXIT_OK, Severity.COULD: EXIT_COULD,
+            Severity.MUST: EXIT_MUST}[verdict(findings)]

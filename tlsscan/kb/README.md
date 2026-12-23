@@ -1,0 +1,86 @@
+# tlsscan knowledge base
+
+This folder holds the product "encyclopedia": per-product instructions that `tlsscan --product <id>` adds to a report. Each red or orange finding links to the steps that fix it on that product, with a config snippet and the documentation page the steps come from.
+
+Built in: `wso2-apim`, `wso2-is`, `wso2-integrator-ballerina`, `nginx`, `apache-httpd`, and the shared stack `java-jsse`.
+
+## Adding a product
+
+1. Read the product's documentation on TLS: protocols, cipher suites, key exchange groups / post-quantum, DH parameters.
+2. Create `<product-id>.toml` (format below). Write one fix per config change, and list in `findings` every finding that change resolves.
+3. Run `tlsscan --kb <your-dir> --check-kb`. It reports format errors and which findings have no fix yet.
+4. Scan a real instance with `--product <id>`, apply the suggested snippet, and rescan. The findings it targets should turn green.
+
+### Where files can live
+
+Later locations override earlier ones by product id, so an organisation can correct or extend a built-in entry without forking it.
+
+1. `tlsscan/kb/` (built in)
+2. `~/.config/tlsscan/kb/`
+3. every directory in `$TLSSCAN_KB` (separated by `:` on macOS/Linux, `;` on Windows)
+4. every `--kb DIR` on the command line
+
+Subfolders are searched too. A shared internal repository works well: clone it anywhere and point `TLSSCAN_KB` at it.
+
+## File format
+
+```toml
+[product]
+id = "nexus"                       # lowercase, used with --product
+name = "Sonatype Nexus Repository"
+versions = "3.x"                   # free text, shown in reports
+extends = ["java-jsse"]            # optional: inherit fixes from other files
+reviewed = "2026-12-23"            # when you last checked the entries against the docs
+kind = "product"                   # or "stack" for shared runtime files like java-jsse
+docs = ["https://help.sonatype.com/..."]
+
+[[components]]                     # optional: parts of the product with their own TLS settings
+id = "ui"
+name = "Web UI and REST API (Jetty)"
+ports = [8443]                     # used to pick the component from the scanned port
+
+[[fixes]]
+id = "nexus-jetty-tls"             # unique within the file
+findings = ["legacy-protocols", "tls12", "tls13", "insecure-ciphers", "cbc"]
+title = "Allow only TLS 1.2/1.3 and AEAD suites in jetty-https.xml"
+component = "ui"                   # optional; omit if it applies to every component
+applies_to = "3.40 and later"      # optional version note
+file = "<NEXUS_HOME>/etc/jetty/jetty-https.xml"
+steps = "What to do, in plain words, including the restart."
+snippet = '''
+...the exact config to paste...
+'''
+lang = "xml"                       # hint for readers: toml, xml, properties, shell, nginx...
+source = "https://..."             # required: the doc page the fix comes from
+notes = "Caveats, version differences, anything not stated in the docs."
+```
+
+A fix needs `id`, `title`, `findings`, `source`, and at least one of `steps` or `snippet`. Unknown keys are reported as errors, so typos don't go unnoticed.
+
+### Finding ids
+
+| id | Raised when |
+|---|---|
+| `legacy-protocols` | SSL 3.0, TLS 1.0 or TLS 1.1 accepted |
+| `tls12` | neither TLS 1.2 nor TLS 1.3 accepted |
+| `tls13` | TLS 1.3 not supported |
+| `insecure-ciphers` | NULL, anonymous, EXPORT, RC4 or DES suites |
+| `3des` | 3DES suites (Sweet32) |
+| `forward-secrecy` | static RSA/DH key exchange suites |
+| `cbc` | CBC suites in TLS 1.2 |
+| `server-order` | a client can end up with a weak suite although a strong one is available |
+| `dh-params` | DHE prime under 2048 bits |
+| `mozilla-intermediate` | strong suites or groups that Mozilla Intermediate 6.0 leaves out: DHE suites, ffdhe groups in TLS 1.3, ARIA, Camellia, SEED, AES-CCM |
+| `pqc` | no post-quantum (ML-KEM) key exchange, or only the obsolete Kyber draft |
+| `server-header` | `Server`, `X-Powered-By` or `X-AspNet*` response header reveals the product name (orange) or version (red) |
+| `no-tls` | no TLS handshake at all (rarely product-specific) |
+
+### Writing good entries
+
+- **Cite the page you used.** Use `notes` for anything you inferred or tested yourself rather than read in the docs, and say so, e.g. "Observed behaviour, not documented".
+- **One fix per config block.** If a single block resolves several findings, list them all in `findings`. The report shows each fix once and links every finding to it, so readers never paste the same TOML table twice.
+- **Start from Mozilla's Intermediate profile** ([Server Side TLS 6.0](https://docs.tlsref.org/server-side-tls.html), [JSON](https://data.tlsref.org/guidelines/6.0.json)). Translate its cipher list (TLS 1.3: `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`; TLS 1.2: ECDHE-ECDSA/RSA with AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305, in that order) and its group list (X25519MLKEM768, x25519, secp256r1, secp384r1) into the product's syntax. Where the product's docs suggest something weaker, say so in `notes`.
+- **Keep TLS 1.3 suites in any cipher list you suggest.** Products that apply one list to both versions otherwise lose TLS 1.3.
+- **Be honest when the product cannot do something.** Post-quantum support is the usual case. Say so plainly and give the realistic alternative, such as terminating TLS at a capable proxy.
+- **Products on the JDK's own TLS provider** can `extends = ["java-jsse"]` to inherit JVM-wide fixes. Products that bring their own TLS library (BoringSSL, OpenSSL) should not.
+- **Non-HTTPS services** (PostgreSQL, SMTP, LDAP with StartTLS) can have entries, but tlsscan cannot scan them yet: it does not do STARTTLS-style negotiation.

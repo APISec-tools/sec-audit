@@ -1,0 +1,81 @@
+[product]
+id = "apache-httpd"
+name = "Apache HTTP Server (mod_ssl)"
+versions = "2.4 with OpenSSL 3.x"
+reviewed = "2026-12-23"
+description = "Settings follow Mozilla Server Side TLS 6.0, Intermediate profile."
+docs = [
+  "https://httpd.apache.org/docs/2.4/mod/mod_ssl.html",
+  "https://docs.tlsref.org/server-side-tls.html",
+]
+
+[[fixes]]
+id = "httpd-protocols"
+findings = ["legacy-protocols", "tls12", "tls13"]
+title = "Allow only TLS 1.2 and TLS 1.3"
+file = "ssl.conf or the VirtualHost"
+steps = "Set SSLProtocol, then run `apachectl configtest` and reload."
+snippet = '''
+SSLProtocol -all +TLSv1.2 +TLSv1.3
+'''
+lang = "apache"
+source = "https://httpd.apache.org/docs/2.4/mod/mod_ssl.html#sslprotocol"
+
+[[fixes]]
+id = "httpd-ciphers"
+findings = ["insecure-ciphers", "3des", "forward-secrecy", "cbc", "server-order",
+            "dh-params", "mozilla-intermediate"]
+title = "Use Mozilla's Intermediate cipher list and let the client choose"
+file = "ssl.conf or the VirtualHost"
+steps = "Set the TLS 1.2 cipher list below, then `apachectl configtest` and reload. OpenSSL's default TLS 1.3 suites are Mozilla's three (TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256), so they need no setting."
+snippet = '''
+SSLCipherSuite ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305
+SSLHonorCipherOrder off
+'''
+lang = "apache"
+source = "https://docs.tlsref.org/server-side-tls.html"
+notes = "Mozilla sets server_preferred_order to false: all suites in the list are strong, and the client knows whether it has hardware AES support. The list has no DHE suites. Directive reference: https://httpd.apache.org/docs/2.4/mod/mod_ssl.html#sslciphersuite . OpenSSL's TLS 1.3 default: https://docs.openssl.org/3.0/man3/SSL_CTX_set_cipher_list/"
+
+[[fixes]]
+id = "httpd-dh"
+findings = ["dh-params"]
+title = "If DHE must stay: use the ffdhe2048 group"
+file = "ssl.conf"
+steps = "The cipher list above has no DHE suites, which is the better fix. If you must keep DHE, load the RFC 7919 ffdhe2048 parameters (RFC 7919 Appendix A.1) rather than parameters generated with `openssl dhparam`."
+snippet = '''
+SSLOpenSSLConfCmd DHParameters "/etc/httpd/ffdhe2048.pem"
+'''
+lang = "apache"
+source = "https://docs.tlsref.org/server-side-tls.html"
+notes = "Mozilla guideline 5.8 switched from locally generated DH parameters to ffdhe2048, and 6.0 removes DHE from Intermediate. Directive reference: https://httpd.apache.org/docs/2.4/mod/mod_ssl.html#sslopensslconfcmd"
+
+[[fixes]]
+id = "httpd-groups"
+findings = ["pqc", "mozilla-intermediate"]
+title = "Use Mozilla's key exchange groups, X25519MLKEM768 first (needs OpenSSL 3.5+)"
+file = "ssl.conf"
+steps = "Set the group list below, which is Mozilla's: the post-quantum hybrid first, then X25519, P-256 and P-384, and no finite-field (ffdhe) groups. Then `apachectl configtest` and reload."
+snippet = '''
+SSLOpenSSLConfCmd Groups X25519MLKEM768:X25519:prime256v1:secp384r1
+'''
+lang = "apache"
+source = "https://docs.tlsref.org/server-side-tls.html"
+notes = "mod_ssl must be linked against OpenSSL 3.5 or later for X25519MLKEM768 (added in 3.5: https://github.com/openssl/openssl/blob/openssl-3.5/NEWS.md). With an older OpenSSL, remove it from the list: OpenSSL's documentation says an unknown group name makes the list fail to parse (https://docs.openssl.org/3.5/man3/SSL_CTX_set1_curves/). Directive reference: https://httpd.apache.org/docs/2.4/mod/mod_ssl.html#sslopensslconfcmd"
+
+[[fixes]]
+id = "httpd-server-header"
+findings = ["server-header"]
+title = "Hide the Apache version and OS, then the product name"
+file = "httpd.conf (server config)"
+steps = "`ServerTokens Prod` reduces the header to \"Server: Apache\", which drops the finding from red to orange. ServerTokens has no setting below Prod. ModSecurity's SecServerSignature can replace the value. The Header lines remove X-Powered-By. PHP adds its version to the response headers unless `expose_php = Off`. Then `apachectl configtest` and reload."
+snippet = '''
+ServerTokens Prod
+ServerSignature Off
+Header always unset X-Powered-By
+Header unset X-Powered-By
+# with mod_security only (it needs ServerTokens Full to overwrite the value):
+# SecServerSignature "webserver"
+'''
+lang = "apache"
+source = "https://httpd.apache.org/docs/2.4/mod/core.html#servertokens"
+notes = "Header unset needs mod_headers (https://httpd.apache.org/docs/2.4/mod/mod_headers.html). SecServerSignature, which needs ServerTokens Full: https://github.com/owasp-modsecurity/ModSecurity/wiki/Reference-Manual-(v2.x)#secserversignature . PHP: https://www.php.net/manual/en/ini.core.php#ini.expose-php . The httpd ServerTokens documentation itself says that disabling the Server header does nothing to make the server more secure."

@@ -1,0 +1,81 @@
+[product]
+id = "nginx"
+name = "nginx"
+versions = "1.25+ with OpenSSL 3.x"
+reviewed = "2026-12-23"
+description = "Settings follow Mozilla Server Side TLS 6.0, Intermediate profile."
+docs = [
+  "https://nginx.org/en/docs/http/ngx_http_ssl_module.html",
+  "https://docs.tlsref.org/server-side-tls.html",
+]
+
+[[fixes]]
+id = "nginx-protocols"
+findings = ["legacy-protocols", "tls12", "tls13"]
+title = "Allow only TLS 1.2 and TLS 1.3"
+file = "nginx.conf (http or server block)"
+steps = "Set ssl_protocols, then run `nginx -t` and reload."
+snippet = '''
+ssl_protocols TLSv1.2 TLSv1.3;
+'''
+lang = "nginx"
+source = "https://nginx.org/en/docs/http/ngx_http_ssl_module.html#ssl_protocols"
+
+[[fixes]]
+id = "nginx-ciphers"
+findings = ["insecure-ciphers", "3des", "forward-secrecy", "cbc", "server-order",
+            "dh-params", "mozilla-intermediate"]
+title = "Use Mozilla's Intermediate cipher list and let the client choose"
+file = "nginx.conf (http or server block)"
+steps = "Set the TLS 1.2 cipher list below, then `nginx -t` and reload. OpenSSL's default TLS 1.3 suites are Mozilla's three (TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256), so they need no setting. Remove any ssl_dhparam line: the list has no DHE suites."
+snippet = '''
+ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+ssl_prefer_server_ciphers off;
+'''
+lang = "nginx"
+source = "https://docs.tlsref.org/server-side-tls.html"
+notes = "Mozilla sets server_preferred_order to false: all suites in the list are strong, and the client knows whether it has hardware AES support. The ECDSA suites are only usable with an ECDSA certificate. OpenSSL's TLS 1.3 default: https://docs.openssl.org/3.0/man3/SSL_CTX_set_cipher_list/"
+
+[[fixes]]
+id = "nginx-dh"
+findings = ["dh-params"]
+title = "If DHE must stay: use the ffdhe2048 group"
+file = "nginx.conf"
+steps = "The cipher list above has no DHE suites, which is the better fix. If you must keep DHE, point ssl_dhparam at the RFC 7919 ffdhe2048 parameters (RFC 7919 Appendix A.1) rather than parameters generated with `openssl dhparam`."
+snippet = '''
+ssl_dhparam /etc/nginx/ffdhe2048.pem;
+'''
+lang = "nginx"
+source = "https://docs.tlsref.org/server-side-tls.html"
+notes = "Mozilla guideline 5.8 switched from locally generated DH parameters to ffdhe2048, and 6.0 removes DHE from Intermediate."
+
+[[fixes]]
+id = "nginx-groups"
+findings = ["pqc", "mozilla-intermediate"]
+title = "Use Mozilla's key exchange groups, X25519MLKEM768 first (needs OpenSSL 3.5+)"
+file = "nginx.conf (http or server block)"
+steps = "Check the OpenSSL version with `nginx -V`. Set the group list below, which is Mozilla's: the post-quantum hybrid first, then X25519, P-256 and P-384, and no finite-field (ffdhe) groups. Then `nginx -t` and reload."
+snippet = '''
+ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1:secp384r1;
+'''
+lang = "nginx"
+source = "https://docs.tlsref.org/server-side-tls.html"
+notes = "With OpenSSL older than 3.5, remove X25519MLKEM768 from the list (or upgrade): OpenSSL added it in 3.5 (https://github.com/openssl/openssl/blob/openssl-3.5/NEWS.md), and its documentation says an unknown group name makes the list fail to parse (https://docs.openssl.org/3.5/man3/SSL_CTX_set1_curves/). Directive reference: https://nginx.org/en/docs/http/ngx_http_ssl_module.html#ssl_ecdh_curve"
+
+[[fixes]]
+id = "nginx-server-header"
+findings = ["server-header"]
+title = "Hide the nginx version, then the product name"
+file = "nginx.conf (http block)"
+steps = "`server_tokens off` removes the version (\"Server: nginx\" remains, so the finding drops from red to orange). The nginx docs offer a custom value, or an empty string that removes the header, only with the commercial subscription. With open-source nginx, the third-party headers-more module can reset or clear the Server header. `proxy_hide_header` stops the listed headers from proxied servers being passed on. Then `nginx -t` and reload."
+snippet = '''
+server_tokens off;
+proxy_hide_header X-Powered-By;
+proxy_hide_header X-AspNet-Version;
+proxy_hide_header X-AspNetMvc-Version;
+# with the headers-more module only:
+# more_clear_headers Server;
+'''
+lang = "nginx"
+source = "https://nginx.org/en/docs/http/ngx_http_core_module.html#server_tokens"
+notes = "headers-more: https://github.com/openresty/headers-more-nginx-module (its README covers resetting or clearing the builtin Server header). nginx does not pass the upstream Server header by default: https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_hide_header"
