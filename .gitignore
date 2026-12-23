@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Virtual environment
+.venv/
+
+# Backups made by the tls-hardening skill (may hold secrets)
+.tlsscan-backup/
+
+# macOS
+.DS_Store
