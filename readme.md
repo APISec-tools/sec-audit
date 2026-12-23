@@ -52,7 +52,21 @@ tlsscan --list-products                                    # what the knowledge 
 tlsscan --check-kb --kb ~/company-tls-kb                   # validate your own entries
 ```
 
-Built-in products: WSO2 API Manager 4.x (`wso2-apim`), WSO2 Identity Server 7.x (`wso2-is`), WSO2 Integrator / BI on Ballerina (`wso2-integrator-ballerina`), Python programs using the `ssl` module (`python`, with components `python:stdlib`, `python:uvicorn` and `python:gunicorn`), `nginx`, `apache-httpd`. The JVM-wide settings shared by the Java products live in `java-jsse`.
+Built-in products: 
+
+- WSO2 API Manager 4.x (`wso2-apim`)
+
+- WSO2 Identity Server 7.x (`wso2-is`)
+
+- WSO2 Integrator / BI on Ballerina (`wso2-integrator-ballerina`)
+
+- Python programs using the `ssl` module (`python`, with components `python:stdlib`, `python:uvicorn` and `python:gunicorn`), 
+
+- `nginx`, 
+
+- `apache-httpd`
+
+   The JVM-wide settings shared by the WSO2 Java-based  products live in `java-jsse`.
 
 The fixes come from a pluggable knowledge base of TOML files, one per product, written from the product's documentation. To add products such as Nexus, or to keep an internal encyclopedia, drop files in `~/.config/tlsscan/kb/`, in a directory listed in `$TLSSCAN_KB`, or pass `--kb DIR`. A file with the same product id overrides the built-in one. See [tlsscan/kb/README.md](tlsscan/kb/README.md) for the format.
 
@@ -103,18 +117,29 @@ The rules live in `tlsscan/findings.py`, one small function each, so thresholds 
 ## How it works
 
 - **Protocols**: one ClientHello per version, offering every known suite; a version counts as supported only if the server answers with that exact version.
+
 - **Cipher suites**: offer all remaining suites, note the one the server picks, remove it and repeat until the server refuses. If a big hello is refused, the list is retried in chunks of 64, so a server that refuses large hellos is not mistaken for one that accepts none. Hellos between 256 and 511 bytes are padded to 512 with the padding extension, because at least one TLS implementation hangs on a ClientHello of that size ([RFC 7685, section 4](https://www.rfc-editor.org/rfc/rfc7685#section-4); OpenSSL added the same workaround in 1.0.1g for what its [changelog](https://raw.githubusercontent.com/openssl/openssl/OpenSSL_1_0_1-stable/CHANGES) calls the "TLS hang bug").
+
 - **Cipher choice**: the accepted suites are offered once as found and once weakest-first. This shows whether the server imposes its own order, and whether a client can be steered to a weak suite.
+
 - **Key exchange groups and PQC**: TLS 1.3 hellos offering a single group and no key share. A server that supports the group answers with a HelloRetryRequest naming it, so no ML-KEM key is ever generated. Tested: X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, pure MLKEM512/768/1024, the obsolete X25519Kyber768Draft00, x25519, x448, secp256r1/384r1/521r1 and ffdhe2048/3072/4096.
+
 - **DH size**: when DHE suites are accepted, the handshake is read up to the ServerKeyExchange to measure the prime.
-- **Response headers**: one HTTPS `GET /` (certificate not verified, redirects not followed). Only the response head is read, and only the four headers above are kept, so cookies and page content never reach the report. Header values and the status line come from the server, so before any report sees them, non-printable characters become visible `\xNN` escapes and each value is cut to 200 characters (at most 16 such headers are kept). This stops a hostile server or proxy from sending terminal escape sequences that retitle the terminal or overwrite report lines. Removing the `Server` header and setting it to a generic value are both green. A 502, 503 or 504 response is a gateway error (RFC 9110): a proxy answered because the application did not, so a missing or generic header proves nothing and the result is reported as unknown, in a separate section that does not change the verdict. A product name or version on such a response is still reported. If the HTTPS request fails, or the port does not answer HTTP, the result is also unknown. CDN values such as `cloudflare` are not product names in this sense and stay green. The list of recognised products is `_PRODUCT_RE` in `tlsscan/findings.py`.
 
-## Limits
+- **Response headers**: one HTTPS `GET /` (certificate not verified, redirects not followed). Only the response head is read, and only the four headers above are kept, so cookies and page content never reach the report. Header values and the status line come from the server, so before any report sees them, non-printable characters become visible `\xNN` escapes and each value is cut to 200 characters (at most 16 such headers are kept). 
 
-- No certificate checks (chain, expiry, hostname, key type and size, lifetime), and no HSTS or OCSP stapling checks, though Mozilla's profile covers those. It only tests what is negotiated.
+  This stops a hostile server or proxy from sending terminal escape sequences that retitle the terminal or overwrite report lines. Removing the `Server` header and setting it to a generic value are both green. A 502, 503 or 504 response is a gateway error (RFC 9110): a proxy answered because the application did not, so a missing or generic header proves nothing and the result is reported as unknown, in a separate section that does not change the verdict. A product name or version on such a response is still reported. If the HTTPS request fails, or the port does not answer HTTP, the result is also unknown. CDN values such as `cloudflare` are not product names in this sense and stay green. The list of recognised products is `_PRODUCT_RE` in `tlsscan/findings.py`.
+
+  > [!TIP]
+  >
+  > If you choose to keep the Server header, set it to a true value (say Apache) when the server is Nginx for example. Just to confuse automated scanners a bit :-) Be smart about this and use credible values depending on the hosting platform (no IIS server on Linux!)
+
+## Limitations
+
+- (Coming soon) No certificate checks (chain, expiry, hostname, key type and size, lifetime), and no HSTS or OCSP stapling checks, though Mozilla's profile covers those. It only tests what is negotiated.
 - The server's preferred order of key exchange groups is not measured; each group is probed on its own.
 - The header check sees only the response to `GET /` on the scanned port. Behind a load balancer or CDN, that is the front end's header; error pages, other paths and the backend are not checked.
-- No SSLv2, STARTTLS (SMTP/IMAP/etc.), or vulnerability probes such as Heartbleed or ROBOT.
+- No SSLv2, STARTTLS (SMTP/IMAP/etc.), or vulnerability probes such as Heartbleed or ROBOT. You can use [testssh](https://testssl.sh) for that.
 - PSK, SRP and Kerberos suites (which need client credentials or tickets) and GOST suites (which need GOST server keys) are not tested.
 - Results reflect one IP address from one vantage point. Behind a load balancer, other backends may be configured differently.
 - Only scan servers you own or are authorised to test.
