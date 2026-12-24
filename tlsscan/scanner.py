@@ -1,8 +1,12 @@
 """Scan orchestration: protocol versions, cipher suites, key-exchange groups,
-and the HTTP response headers that reveal the server software."""
+the HTTP response headers that reveal the server software, and the server
+certificate."""
 
 from __future__ import annotations
 
+import hashlib
+import os
+import re
 import socket
 import ssl
 import time
@@ -25,38 +29,42 @@ from .constants import (
 )
 from .hello import build_client_hello
 from .probe import Alert, Failure, Reply, ServerHello, probe
+from .text import clean_server_text  # noqa: F401 - also imported from here
+from .x509 import CertInfo, X509Error, parse_certificate
 
 CHUNK = 64  # cipher-list size used when a server rejects big hellos
 
-SECTIONS = ("versions", "ciphers", "groups", "http")
+SECTIONS = ("versions", "ciphers", "groups", "http", "certs")
+
+# OpenSSL verify codes (X509_V_ERR_*) that the trust finding interprets.
+V_ERR_CERT_NOT_YET_VALID = 9
+V_ERR_CERT_HAS_EXPIRED = 10
+V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT = 18
+
+
+def trust_from_verify_error(code: int, leaf: CertInfo, now: datetime,
+                            store_empty: bool) -> bool | None:
+    """Whether a failed chain verification still means the chain is trusted.
+
+    OpenSSL checks validity dates only after it has built and trusted the chain,
+    and reports an expired leaf and an expired CA certificate with the same code.
+    So a date error with the server's own certificate within its dates is about a
+    CA certificate: untrusted. With the leaf out of its dates, the chain counts as
+    trusted and the cert-expiry finding reports the dates. A self-signed leaf is
+    untrusted whatever the CA store holds; other errors from an empty store prove
+    nothing (None).
+    """
+    if code in (V_ERR_CERT_NOT_YET_VALID, V_ERR_CERT_HAS_EXPIRED):
+        return not (leaf.not_before <= now <= leaf.not_after)
+    if code == V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT:
+        return False
+    return None if store_empty else False
 
 # Response headers that name or version the server software (lower case).
 # Only these are kept: cookies and other headers never enter the report.
 LEAKY_HEADERS = ("server", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version")
 _MAX_HEAD = 64 * 1024
-_MAX_VALUE = 200      # characters kept of a header value or status line, after escaping
 _MAX_HEADERS = 16     # leaky header lines kept from one response
-
-
-def clean_server_text(s: str, limit: int = _MAX_VALUE) -> str:
-    """Make text the server sent safe to print and to hand to other tools.
-
-    The response head is decoded as ISO-8859-1, so every byte becomes one character.
-    Non-printable ones (C0 and C1 controls such as ESC and the single-byte CSI 0x9B,
-    DEL, no-break space, soft hyphen) become visible \\xNN escapes, so a server cannot
-    send terminal escape sequences into the report. A backslash becomes \\\\ so that
-    the escapes stay unambiguous. The result is cut to `limit` characters.
-    """
-    out = []
-    for ch in s:
-        if ch == "\\":
-            out.append("\\\\")
-        elif ch.isprintable():
-            out.append(ch)
-        else:
-            out.append(f"\\x{ord(ch):02x}" if ord(ch) < 0x100 else f"\\u{ord(ch):04x}")
-    text = "".join(out)
-    return text if len(text) <= limit else text[:limit] + "…"
 
 
 def parse_response_head(data: bytes) -> HttpInfo:
@@ -82,6 +90,81 @@ class ScanError(Exception):
     """The target could not be scanned at all (DNS, connection refused...)."""
 
 
+# SSL_OP_LEGACY_SERVER_CONNECT: Python exposes it from 3.12; the value is OpenSSL's.
+OP_LEGACY_SERVER_CONNECT = getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+
+
+def _permissive_context() -> ssl.SSLContext:
+    """A client context that reaches legacy-only servers and verifies nothing.
+
+    Anonymous and NULL-authentication suites are left out: with them the server
+    sends no certificate, and a handshake that "verifies" would have verified
+    nothing. OP_LEGACY_SERVER_CONNECT lets OpenSSL 3 connect to old servers
+    without secure renegotiation (RFC 5746), which it otherwise refuses.
+    """
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
+    ctx.options |= OP_LEGACY_SERVER_CONNECT
+    try:
+        # Security level 0 also lets the chain check accept weak keys and SHA-1
+        # signatures: those are reported by their own findings, not as "untrusted".
+        ctx.set_ciphers("ALL:!aNULL:!eNULL:@SECLEVEL=0")
+    except ssl.SSLError:
+        pass
+    return ctx
+
+
+# File names OpenSSL looks up in a CA directory: <subject hash>.<n> (c_rehash).
+# Others, such as Homebrew's .keepme, hold no CA certificate.
+_HASHED_CA_NAME = re.compile(r"[0-9a-f]{8}\.\d+")
+
+
+def _no_system_cas(ctx: ssl.SSLContext) -> bool:
+    """True when the default CA store is empty (python.org macOS builds before
+    "Install Certificates.command", minimal containers). A CA directory is read
+    lazily, so it counts as present when it holds a file named as OpenSSL looks
+    certificates up."""
+    if ctx.cert_store_stats().get("x509_ca", 0):
+        return False
+    capath = ssl.get_default_verify_paths().capath or ""
+    for directory in filter(None, capath.split(os.pathsep)):
+        try:
+            with os.scandir(directory) as entries:
+                if any(_HASHED_CA_NAME.fullmatch(e.name) for e in entries):
+                    return False
+        except OSError:
+            continue
+    return True
+
+
+# TLS <= 1.2 suites whose server sends a Certificate message: not anonymous, and
+# not authenticated by a pre-shared key, SRP or Kerberos instead.
+CERTIFICATE_SUITES = [c for c in LEGACY_CIPHERS if not c.anonymous
+                      and not any(k in c.kex for k in ("PSK", "SRP", "KRB5"))]
+
+# Alerts a server sends when it requires a client certificate and gets none
+# (RFC 9846 6.2, RFC 5246 7.4.6). Python's SSLError.reason ends with one of these.
+_CLIENT_CERT_ALERTS = ("HANDSHAKE_FAILURE", "CERTIFICATE_REQUIRED", "BAD_CERTIFICATE",
+                       "CERTIFICATE_UNKNOWN", "UNSUPPORTED_CERTIFICATE", "ACCESS_DENIED")
+
+
+def _refuses_without_cert(e: Exception) -> bool:
+    """Whether a failed handshake ended with an alert that a server requiring a
+    client certificate sends. A timeout, a reset or a protocol error is a different
+    failure, even from a server that asks for an optional client certificate."""
+    reason = getattr(e, "reason", None) or ""
+    return isinstance(e, ssl.SSLError) and reason.endswith(
+        tuple("ALERT_" + a for a in _CLIENT_CERT_ALERTS))
+
+
+def _fingerprint(der: bytes | None) -> str:
+    if not der:
+        return "none"
+    return "SHA-256 " + hashlib.sha256(der).hexdigest().upper()[:16] + "…"
+
+
 @dataclass
 class HttpInfo:
     """First response to `GET /`: status line and the LEAKY_HEADERS present."""
@@ -98,6 +181,21 @@ class HttpInfo:
 
 
 @dataclass
+class CertCheck:
+    """The certificate the server sent, and whether its chain verifies."""
+    info: CertInfo | None = None
+    error: str | None = None            # certificate not retrieved or not readable
+    trusted: bool | None = None         # None: trust not determined (see trust_error)
+    verify_code: int | None = None      # OpenSSL X509_V_ERR_* code when verification failed
+    verify_message: str = ""
+    trust_store: str = "system CA store"
+    trust_error: str | None = None
+    # trust_error comes from the CA store (empty, or unreadable), not from the server
+    store_problem: bool = False
+    client_cert_required: bool = False  # the handshake failed after a CertificateRequest
+
+
+@dataclass
 class ScanResult:
     host: str
     port: int
@@ -106,6 +204,7 @@ class ScanResult:
     sections: set[str]
     started: datetime
     finished: datetime | None = None
+    scheme: str = "https"  # the protocol on the port, as given in the target
     # version -> supported? (only versions that were tested appear)
     protocols: dict[int, bool] = field(default_factory=dict)
     # version -> accepted ciphers, in server preference order when it has one
@@ -118,6 +217,7 @@ class ScanResult:
     groups: dict[int, bool] = field(default_factory=dict)
     dh_bits: int | None = None
     http: HttpInfo | None = None
+    cert: CertCheck | None = None
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -137,10 +237,14 @@ class Scanner:
         timeout: float = 5.0,
         workers: int = 4,
         progress: ProgressFn | None = None,
+        cafile: str | None = None,
+        scheme: str = "https",
     ):
         self.host = host
+        self.scheme = scheme
         self.port = port
         self.sni = sni if sni is not None else host
+        self.cafile = cafile
         self.timeout = timeout
         self.workers = max(1, workers)
         self.progress = progress or (lambda _msg: None)
@@ -158,12 +262,14 @@ class Scanner:
     # --- low level ------------------------------------------------------
 
     def _send(self, version: int, ciphers: Sequence[int], *, groups=None,
-              key_share_groups=None, want_key_exchange=None) -> Reply:
+              key_share_groups=None, want_key_exchange=None, want_certificate=False) -> Reply:
         hello = build_client_hello(version, ciphers, self.sni, groups, key_share_groups)
-        reply = probe(self.ip, self.port, hello, self.timeout, want_key_exchange)
+        reply = probe(self.ip, self.port, hello, self.timeout, want_key_exchange,
+                      want_certificate)
         if isinstance(reply, Failure) and reply.reason.startswith("connect"):
             time.sleep(1.0)  # one retry: a busy server or a rate limiter
-            reply = probe(self.ip, self.port, hello, self.timeout, want_key_exchange)
+            reply = probe(self.ip, self.port, hello, self.timeout, want_key_exchange,
+                      want_certificate)
         return reply
 
     def _accepts(self, version: int, offered: Sequence[int], reply: Reply) -> ServerHello | None:
@@ -244,14 +350,7 @@ class Scanner:
         Certificates are not verified: this looks at headers, not at trust.
         """
         self.progress("HTTP headers")
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        ctx.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
-        try:
-            ctx.set_ciphers("ALL:@SECLEVEL=0")  # reach legacy-only servers too
-        except ssl.SSLError:
-            pass
+        ctx = _permissive_context()
         ctx.set_alpn_protocols(["http/1.1"])
         name = self.sni or self.host
         if ":" in name:  # IPv6 literal
@@ -271,14 +370,123 @@ class Scanner:
                     data += chunk
         except (OSError, ValueError) as e:  # ssl.SSLError is an OSError
             if not data:
-                return HttpInfo(error=f"HTTPS request failed: {e}")
+                # OpenSSL messages quote what the server sent (alert text, names)
+                return HttpInfo(error=f"HTTPS request failed: {clean_server_text(str(e))}")
         return parse_response_head(data)
+
+    def _handshake(self, ctx: ssl.SSLContext) -> bytes | None:
+        """Complete a handshake with `ctx`; return the server's certificate (DER).
+
+        One retry after a reset or timeout: after the protocol probes, a busy server or
+        a rate limiter may drop the connection.
+        """
+        for attempt in (1, 2):
+            try:
+                with socket.create_connection((self.ip, self.port), timeout=self.timeout) as raw, \
+                        ctx.wrap_socket(raw, server_hostname=self.sni or None) as tls:
+                    return tls.getpeercert(binary_form=True)
+            except (ConnectionError, TimeoutError):
+                if attempt == 2:
+                    raise
+                time.sleep(1.0)
+        return None  # not reached
+
+    def _raw_certificate(self, version: int) -> ServerHello | None:
+        """The TLS <= 1.2 handshake read without completing it: certificates and
+        CertificateRequest, which are not encrypted before TLS 1.3.
+
+        Only suites that authenticate with a certificate are offered, in chunks
+        if the server refuses the whole list, as for the protocol probes."""
+        return self._try(version, CERTIFICATE_SUITES, want_certificate=True)
+
+    def check_certificate(self, legacy_version: int | None = None) -> CertCheck:
+        """Read the server certificate, then check that its chain verifies.
+
+        The first handshake verifies nothing and only fetches the certificate. The
+        second uses the same protocol and cipher settings, so that a legacy-only
+        server is not mistaken for an untrusted one, and verifies the chain against
+        the system CA store or --cafile. Host names are not checked there: the
+        cert-hostname finding does that against the name tlsscan was given.
+
+        If that first handshake fails and the server speaks `legacy_version` (TLS 1.2
+        or older), the certificate is read from the raw handshake messages instead.
+        When the server asked for a client certificate there and refused the
+        handshake with a certificate alert, it requires one: no handshake can
+        complete, and trust stays undetermined.
+
+        The certificate the second handshake verified must be the one the first
+        returned. Otherwise (a load balancer with different certificates, a
+        certificate replaced between the two), trust stays undetermined too.
+        """
+        self.progress("certificate")
+        out = CertCheck(trust_store=self.cafile or "system CA store")
+        failure = None
+        try:
+            der = self._handshake(_permissive_context())
+        except (OSError, ValueError) as e:
+            der, failure = None, f"the TLS handshake failed: {clean_server_text(str(e))}"
+            hello = self._raw_certificate(legacy_version) if legacy_version else None
+            if hello is not None:
+                out.client_cert_required = hello.cert_request and _refuses_without_cert(e)
+                der = hello.certificates[0] if hello.certificates else None
+        if not der:
+            out.error = failure or "the server sent no certificate"
+            if out.client_cert_required:
+                out.error += ". The server asks for a client certificate, which tlsscan does not have"
+            return out
+        try:
+            out.info = parse_certificate(der)
+        except X509Error as e:
+            out.error = f"the certificate could not be read: {e}"
+            return out
+        if out.client_cert_required:
+            out.trust_error = (f"the server asks for a client certificate and {failure}, so no "
+                               "handshake could complete to verify the chain")
+            return out
+
+        ctx = _permissive_context()
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        try:
+            if self.cafile:
+                ctx.load_verify_locations(cafile=self.cafile)
+                # Also accept an internal intermediate CA as the trust anchor.
+                ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+            else:
+                ctx.load_default_certs()
+        except (OSError, ssl.SSLError) as e:
+            out.trust_error = f"cannot load {out.trust_store}: {e}"
+            out.store_problem = True
+            return out
+        try:
+            verified = self._handshake(ctx)
+            if verified == der:
+                out.trusted = True
+            else:
+                out.trust_error = (
+                    "the verifying handshake got a different certificate "
+                    f"({_fingerprint(verified)}) from the one checked here, so its chain "
+                    "says nothing about this one. A load balancer may serve several "
+                    "certificates, or the certificate was replaced during the scan")
+        except ssl.SSLCertVerificationError as e:
+            out.verify_code = e.verify_code
+            out.verify_message = clean_server_text(str(e.verify_message or e))
+            store_empty = not self.cafile and _no_system_cas(ctx)
+            out.trusted = trust_from_verify_error(e.verify_code, out.info,
+                                                  datetime.now(timezone.utc), store_empty)
+            if out.trusted is None:
+                out.store_problem = True
+                out.trust_error = (
+                    "Python found no CA certificates to verify the chain with, so "
+                    f"\"{out.verify_message}\" may only mean that the CA store is empty")
+        except (OSError, ValueError) as e:
+            out.trust_error = f"the verifying handshake failed: {clean_server_text(str(e))}"
+        return out
 
     # --- orchestration --------------------------------------------------
 
     def scan(self, sections: Sequence[str] = SECTIONS) -> ScanResult:
         result = ScanResult(self.host, self.port, self.ip, self.sni, set(sections),
-                            started=datetime.now(timezone.utc))
+                            started=datetime.now(timezone.utc), scheme=self.scheme)
 
         first = self._send(TLS13, [c.code for c in TLS13_CIPHERS])
         if isinstance(first, Failure) and first.reason.startswith("connect"):
@@ -314,6 +522,10 @@ class Scanner:
 
         if "http" in sections and any(supported.values()):
             result.http = self.check_http()
+
+        if "certs" in sections and any(supported.values()):
+            legacy = next((v for v in reversed(LEGACY_VERSIONS) if supported.get(v)), None)
+            result.cert = self.check_certificate(legacy)
 
         if not any(supported.values()):
             result.notes.append(

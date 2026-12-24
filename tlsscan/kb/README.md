@@ -6,7 +6,7 @@ Built in: `wso2-apim`, `wso2-is`, `wso2-integrator-ballerina`, `nginx`, `apache-
 
 ## Adding a product
 
-1. Read the product's documentation on TLS: protocols, cipher suites, key exchange groups / post-quantum, DH parameters.
+1. Read the product's documentation on TLS: protocols, cipher suites, key exchange groups / post-quantum, DH parameters, and where the server certificate, its intermediates and its private key are configured.
 2. Create `<product-id>.toml` (format below). Write one fix per config change, and list in `findings` every finding that change resolves.
 3. Run `tlsscan --kb <your-dir> --check-kb`. It reports format errors and which findings have no fix yet.
 4. Scan a real instance with `--product <id>`, apply the suggested snippet, and rescan. The findings it targets should turn green.
@@ -73,6 +73,12 @@ A fix needs `id`, `title`, `findings`, `source`, and at least one of `steps` or 
 | `mozilla-intermediate` | strong suites or groups that Mozilla Intermediate 6.0 leaves out: DHE suites, ffdhe groups in TLS 1.3, ARIA, Camellia, SEED, AES-CCM |
 | `pqc` | no post-quantum (ML-KEM) key exchange, or only the obsolete Kyber draft |
 | `server-header` | `Server`, `X-Powered-By` or `X-AspNet*` response header reveals the product name (orange) or version (red) |
+| `cert-trust` | the certificate chain does not verify: self-signed, unknown issuer, intermediate certificates not sent, or an expired intermediate or root |
+| `cert-hostname` | no subjectAltName matches the scanned host name |
+| `cert-expiry` | the certificate has expired or is not valid yet (red), or expires within 30 days, or a third of its lifespan if shorter (orange) |
+| `cert-lifespan` | the certificate is valid for more than 366 days |
+| `cert-key` | RSA key under 2048 bits, elliptic curve under 224 bits, or DSA (red); a key Mozilla leaves out, such as P-521 or Ed25519 (orange) |
+| `cert-signature` | MD5 or SHA-1 signature (red); a signature outside Mozilla's list, such as sha384WithRSAEncryption (orange) |
 | `no-tls` | no TLS handshake at all (rarely product-specific) |
 
 ### Writing good entries
@@ -83,4 +89,4 @@ A fix needs `id`, `title`, `findings`, `source`, and at least one of `steps` or 
 - **Keep TLS 1.3 suites in any cipher list you suggest.** Products that apply one list to both versions otherwise lose TLS 1.3.
 - **Be honest when the product cannot do something.** Post-quantum support is the usual case. Say so plainly and give the realistic alternative, such as terminating TLS at a capable proxy.
 - **Products on the JDK's own TLS provider** can `extends = ["java-jsse"]` to inherit JVM-wide fixes. Products that bring their own TLS library (BoringSSL, OpenSSL) should not.
-- **Non-HTTPS services** (PostgreSQL, SMTP, LDAP with StartTLS) can have entries, but tlsscan cannot scan them yet: it does not do STARTTLS-style negotiation.
+- **Non-HTTPS services** can have entries. Those on implicit TLS (LDAPS, SMTPS, IMAPS, implicit FTPS, MQTT or AMQP over TLS, …) can be scanned with their scheme, e.g. `ldaps://host` or `tls://host:port`; the `server-header` check does not run for them. Services that upgrade to TLS with STARTTLS (PostgreSQL, SMTP on 25/587, LDAP StartTLS, explicit FTPS) cannot be scanned yet.

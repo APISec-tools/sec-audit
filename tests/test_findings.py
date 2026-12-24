@@ -11,7 +11,7 @@ TLS13_SUITES = [0x1301, 0x1302, 0x1303]
 
 
 def make(protocols, ciphers=None, groups=None, weak_first=None, dh_bits=None, order=None,
-         http=None):
+         http=None, cert=None):
     r = ScanResult("example.test", 443, "192.0.2.1", "example.test", set(SECTIONS),
                    started=datetime.now(timezone.utc), finished=datetime.now(timezone.utc))
     r.protocols = {v: v in protocols for v in (TLS13, TLS12, TLS11, TLS10, SSL3)}
@@ -21,6 +21,7 @@ def make(protocols, ciphers=None, groups=None, weak_first=None, dh_bits=None, or
     r.groups = groups or {}
     r.dh_bits = dh_bits
     r.http = http
+    r.cert = cert
     return r
 
 

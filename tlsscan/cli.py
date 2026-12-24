@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import ssl
 import sys
 import traceback
 from pathlib import Path
@@ -15,6 +16,7 @@ from .findings import Severity, evaluate, unknowns, verdict
 from .kb import KBError, KnowledgeBase, annotate
 from .report import render_html, render_text, to_json
 from .scanner import SECTIONS, ScanError, Scanner
+from .target import SCHEMES, TargetError, host_name_error, parse_target
 
 EXIT_OK, EXIT_COULD, EXIT_MUST, EXIT_ERROR = 0, 1, 2, 3
 
@@ -24,40 +26,54 @@ TESTS = {
     "ciphers": {"versions", "ciphers"},
     "pqc": {"groups"},
     "http": {"http"},
+    "certs": {"certs"},
 }
 
 
-def parse_tests(value: str) -> set[str]:
+class Tests(set):
+    """Test names from --tests. `everything` is True for 'all', so that a test the
+    target's protocol cannot run is skipped rather than refused."""
+    everything = False
+
+
+def parse_tests(value: str) -> Tests:
     """'pqc,versions' (commas and/or spaces; 'all' for everything) -> test names."""
     names = {t.strip().lower() for t in value.replace(" ", ",").split(",") if t.strip()}
     if "all" in names:
-        return set(TESTS)
+        tests = Tests(TESTS)
+        tests.everything = True
+        return tests
     unknown = names - TESTS.keys()
     if unknown or not names:
         bad = f"unknown test(s) {', '.join(sorted(unknown))}; " if unknown else ""
         raise argparse.ArgumentTypeError(f"{bad}choose from {', '.join(TESTS)} or all")
-    return names
+    return Tests(names)
 
 
 def sections_for(tests: set[str]) -> set[str]:
     return set().union(*(TESTS[t] for t in tests))
 
 
-def parse_target(target: str, port: int | None) -> tuple[str, int]:
-    """Accept host, host:port, [v6]:port or an https:// URL."""
-    t = target.strip()
-    if "://" in t:
-        t = t.split("://", 1)[1]
-    t = t.split("/", 1)[0]
-    host, parsed_port = t, None
-    if t.startswith("["):  # [IPv6]:port
-        host, _, rest = t[1:].partition("]")
-        if rest.startswith(":"):
-            parsed_port = int(rest[1:])
-    elif t.count(":") == 1:
-        host, p = t.split(":")
-        parsed_port = int(p)
-    return host, port or parsed_port or 443
+def check_cafile(path: str) -> str | None:
+    """Why `path` cannot serve as --cafile, or None if it holds a CA certificate.
+
+    Checked before scanning: a bad file would otherwise only turn the trust check
+    into "unknown", and the scan could still exit 0 without verifying the chain.
+    """
+    if not path.strip():
+        # An unset variable in a CI job ("--cafile $CA_BUNDLE"): refuse it rather
+        # than silently verifying against the system CA store instead.
+        return "the path is empty"
+    if not os.path.isfile(path):
+        return f"{path} is not a file"
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    try:
+        ctx.load_verify_locations(cafile=path)
+    except (OSError, ssl.SSLError) as e:
+        return f"cannot load {path}: {e}"
+    if not ctx.cert_store_stats().get("x509", 0):
+        return f"{path} holds no PEM certificate"
+    return None
 
 
 class _Parser(argparse.ArgumentParser):
@@ -72,23 +88,28 @@ def build_parser() -> argparse.ArgumentParser:
     ap = _Parser(
         prog="tlsscan",
         description="Scan a TLS server: protocol versions, cipher suites, "
-                    "post-quantum key exchange and server-identifying HTTP headers, "
-                    "with a red/orange/green report.",
-        epilog="Exit codes: 0 all green, 1 some orange, 2 some red, 3 scan failed.",
+                    "post-quantum key exchange, server-identifying HTTP headers and the "
+                    "server certificate, with a red/orange/green report.",
+        epilog="Schemes: " + ", ".join(f"{s.name} ({s.port or 'port required'})"
+                                       for s in SCHEMES.values())
+               + ". Exit codes: 0 all green, 1 some orange, 2 some red, 3 scan failed.",
     )
-    ap.add_argument("target", nargs="?", help="host, host:port or https:// URL")
-    ap.add_argument("-p", "--port", type=int, help="port (default 443)")
+    ap.add_argument("target", nargs="?",
+                    help="scheme://host[:port], e.g. https://example.com or "
+                         "ldaps://ldap.example.com; the scheme names the protocol on the port")
+    ap.add_argument("-p", "--port", type=int,
+                    help="port (default: the scheme's, e.g. 443 for https, 636 for ldaps)")
     ap.add_argument("--sni", help="server name to send (default: the host; '' to send none)")
     ap.add_argument("--timeout", type=float, default=5.0, help="seconds per connection (default 5)")
     ap.add_argument("--workers", type=int, default=4,
                     help="parallel connections (default 4; lower it for fragile servers)")
     ap.add_argument("--tests", type=parse_tests, metavar="LIST",
-                    help="comma-separated tests to run: versions, ciphers, pqc, http "
+                    help="comma-separated tests to run: versions, ciphers, pqc, http, certs "
                          "(default: all), e.g. --tests pqc,versions")
     ap.add_argument("--no-ciphers", action="store_true", help="skip cipher enumeration")
-    ap.add_argument("--no-http", action="store_true",
-                    help="skip the HTTP request that checks Server / X-Powered-By headers "
-                         "(use for ports that do not serve HTTPS)")
+    ap.add_argument("--cafile", metavar="FILE",
+                    help="verify the certificate chain against this PEM CA bundle instead "
+                         "of the system CA store (for internal CAs)")
     ap.add_argument("--product", metavar="ID[:COMPONENT]",
                     help="add product-specific fixes from the knowledge base, e.g. wso2-apim "
                          "or wso2-apim:gateway (see --list-products)")
@@ -181,16 +202,34 @@ def _main(argv: list[str] | None) -> int:
     if not args.target:
         build_parser().error("a target is required (or use --list-products / --check-kb)")
     try:
-        host, port = parse_target(args.target, args.port)
-    except ValueError:
-        print(f"tlsscan: invalid target {args.target!r}", file=sys.stderr)
+        target = parse_target(args.target, args.port)
+    except TargetError as e:
+        print(f"tlsscan: {e}", file=sys.stderr)
         return EXIT_ERROR
+    host, port = target.host, target.port
 
     sections = sections_for(args.tests) if args.tests else set(SECTIONS)
     if args.no_ciphers:
         sections.discard("ciphers")
-    if args.no_http:
+    if not target.scheme.http:
+        # The header check sends GET /: only for protocols that carry HTTP.
+        if args.tests and "http" in args.tests and not args.tests.everything:
+            print(f"tlsscan: --tests http: {target.scheme.name}:// "
+                  f"({target.scheme.protocol}) does not carry HTTP", file=sys.stderr)
+            return EXIT_ERROR
         sections.discard("http")
+
+    if args.sni:
+        problem = host_name_error(args.sni)
+        if problem:
+            print(f"tlsscan: --sni: {problem}", file=sys.stderr)
+            return EXIT_ERROR
+
+    if args.cafile is not None:
+        problem = check_cafile(args.cafile)
+        if problem:
+            print(f"tlsscan: --cafile: {problem}", file=sys.stderr)
+            return EXIT_ERROR
 
     baseline = None
     if args.compare:
@@ -216,7 +255,8 @@ def _main(argv: list[str] | None) -> int:
 
     try:
         scanner = Scanner(host, port, sni=args.sni, timeout=args.timeout,
-                          workers=args.workers, progress=progress)
+                          workers=args.workers, progress=progress, cafile=args.cafile,
+                          scheme=target.scheme.name)
         result = scanner.scan(sorted(sections))
     except ScanError as e:
         if show_progress:

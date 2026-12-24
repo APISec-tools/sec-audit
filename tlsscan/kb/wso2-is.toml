@@ -3,7 +3,7 @@ id = "wso2-is"
 name = "WSO2 Identity Server"
 versions = "7.x"
 extends = ["java-jsse"]
-reviewed = "2026-12-23"
+reviewed = "2026-12-24"
 docs = [
   "https://is.docs.wso2.com/en/latest/deploy/security/configure-transport-level-security/",
   "https://is.docs.wso2.com/en/latest/deploy/security/configure-post-quantum-tls/",
@@ -85,3 +85,22 @@ server = "webserver"
 lang = "toml"
 source = "https://is.docs.wso2.com/en/latest/deploy/security/configure-transport-level-security/"
 notes = "The docs say Identity Server sends \"WSO2 IS server\" by default, and their example sets the key to that same default value: use a generic value instead. If deployment.toml already has a [transport.https.properties] or [transport.http.properties] table, add the key there, because a table may appear only once."
+
+[[fixes]]
+id = "is-tls-keystore"
+findings = ["cert-trust", "cert-hostname", "cert-expiry", "cert-lifespan", "cert-key",
+            "cert-signature"]
+title = "Replace the default wso2carbon keystore with a CA-signed TLS keystore"
+file = "<IS_HOME>/repository/conf/deployment.toml"
+steps = "Create a keystore with a CA-signed certificate as in the docs' \"Create new keystores\" page (or with the Java runtime keytool fix for an ECDSA P-256 key), import the certificate into the truststore as that page describes, and copy the files to <IS_HOME>/repository/resources/security/. Then set the TLS keystore below and restart. Use type = \"JKS\" and a .jks file if your deployment uses JKS keystores. What to ask the CA for: every host name clients use, in subjectAltName; an ECDSA P-256 key (recommended) or RSA of 2048 bits or more; a SHA-256 signature; a lifespan of at most 366 days (90 recommended)."
+snippet = '''
+[keystore.tls]
+file_name = "tls.p12"
+type = "PKCS12"
+password = "<tls-keystore-password>"
+alias = "<tls-key-alias>"
+key_password = "<tls-keystore-password>"
+'''
+lang = "toml"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/keystores/configure-keystores/"
+notes = "The [keystore.tls] block is the docs' \"Configure TLS keystore\" example (JKS and PKCS12 variants); the docs recommend distinct primary, internal and TLS keystores in production. Checked against the docs source for Identity Server 7.3 (wso2/docs-is), where the default keystore is wso2carbon.p12. The default certificate of that keystore is self-signed for CN=localhost (checked 2026-12-24 in wso2/product-is), so it fails both the trust and the host-name checks. Creating keystores and importing into the truststore: https://is.docs.wso2.com/en/latest/deploy/security/keystores/create-new-keystores/ . Mask the passwords in any plan or diff. Mozilla Server Side TLS 6.0 Intermediate: certificate type ECDSA (P-256) recommended, or RSA (2048 bits); lifespan 90 days (recommended) to 366 days; \"90 days is the recommended maximum certificate lifespan, to encourage certificate issuance automation\" (https://docs.tlsref.org/server-side-tls.html)."

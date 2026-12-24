@@ -11,14 +11,21 @@ from .constants import ALERT_DESCRIPTIONS
 CONTENT_ALERT = 21
 CONTENT_HANDSHAKE = 22
 
+ALERT_WARNING = 1
+ALERT_CLOSE_NOTIFY = 0
+
 HS_SERVER_HELLO = 2
+HS_CERTIFICATE = 11
 HS_SERVER_KEY_EXCHANGE = 12
+HS_CERTIFICATE_REQUEST = 13
 HS_SERVER_HELLO_DONE = 14
+
+MAX_CERTIFICATES = 16  # certificates kept from a TLS <= 1.2 Certificate message
 
 EXT_SUPPORTED_VERSIONS = 43
 EXT_KEY_SHARE = 51
 
-# A HelloRetryRequest is a ServerHello with this fixed "random" (RFC 8446 4.1.3).
+# A HelloRetryRequest is a ServerHello with this fixed "random" (RFC 9846 4.2.3).
 HRR_RANDOM = bytes.fromhex(
     "CF21AD74E59A6111BE1D8C021E65B891C2A211167ABB8C5E079E09E2C8A8339C"
 )
@@ -34,6 +41,8 @@ class ServerHello:
     hrr: bool = False         # True for a HelloRetryRequest
     dh_bits: int | None = None  # TLS <= 1.2 DHE: prime size from ServerKeyExchange
     ecdhe_group: int | None = None  # TLS <= 1.2 ECDHE: named curve from ServerKeyExchange
+    certificates: list[bytes] = field(default_factory=list)  # TLS <= 1.2: DER, server's first
+    cert_request: bool = False  # TLS <= 1.2: the server sent a CertificateRequest
 
 
 @dataclass(slots=True)
@@ -105,6 +114,16 @@ def parse_server_hello(body: bytes) -> ServerHello:
     return hello
 
 
+def parse_certificate_list(body: bytes) -> list[bytes]:
+    """DER certificates from a TLS <= 1.2 Certificate message (RFC 5246 7.4.2)."""
+    r = _Reader(body)
+    entries = _Reader(r.take(r.u24()))
+    out = []
+    while entries.remaining() and len(out) < MAX_CERTIFICATES:
+        out.append(entries.take(entries.u24()))
+    return out
+
+
 def parse_server_key_exchange(body: bytes, hello: ServerHello, dhe: bool) -> None:
     """Fill in DH prime size or ECDHE curve from a TLS <= 1.2 ServerKeyExchange."""
     r = _Reader(body)
@@ -170,11 +189,15 @@ def probe(
     hello: bytes,
     timeout: float,
     want_key_exchange: str | None = None,
+    want_certificate: bool = False,
 ) -> Reply:
     """Send `hello` and return the server's answer.
 
     want_key_exchange: "dhe" or "ecdhe" to keep reading a TLS <= 1.2
     handshake up to the ServerKeyExchange and record its parameters.
+    want_certificate: keep reading a TLS <= 1.2 handshake up to the
+    ServerHelloDone and record the certificates and any CertificateRequest.
+    Those messages are not encrypted before TLS 1.3.
     """
     try:
         sock = socket.create_connection((ip, port), timeout=timeout)
@@ -190,16 +213,28 @@ def probe(
             if item is None:
                 return server_hello or Failure("closed")
             if isinstance(item, Alert):
+                if item.level == ALERT_WARNING and item.description != ALERT_CLOSE_NOTIFY:
+                    # e.g. unrecognized_name before the ServerHello (older Apache and
+                    # Java servers whose names do not match the SNI): not a refusal.
+                    continue
                 return server_hello or item
             hs_type, body = item
             if hs_type == HS_SERVER_HELLO and server_hello is None:
                 server_hello = parse_server_hello(body)
-                if not want_key_exchange or server_hello.hrr or server_hello.version >= 0x0304:
+                more = want_key_exchange or want_certificate
+                if not more or server_hello.hrr or server_hello.version >= 0x0304:
                     return server_hello
-            elif hs_type == HS_SERVER_KEY_EXCHANGE and server_hello is not None:
+            elif server_hello is None:
+                continue
+            elif hs_type == HS_CERTIFICATE and want_certificate:
+                server_hello.certificates = parse_certificate_list(body)
+            elif hs_type == HS_SERVER_KEY_EXCHANGE and want_key_exchange:
                 parse_server_key_exchange(body, server_hello, want_key_exchange == "dhe")
-                return server_hello
-            elif hs_type == HS_SERVER_HELLO_DONE and server_hello is not None:
+                if not want_certificate:
+                    return server_hello
+            elif hs_type == HS_CERTIFICATE_REQUEST:
+                server_hello.cert_request = True
+            elif hs_type == HS_SERVER_HELLO_DONE:
                 return server_hello
     except socket.timeout:
         return server_hello or Failure("timeout")

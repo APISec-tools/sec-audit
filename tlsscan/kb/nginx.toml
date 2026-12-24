@@ -2,7 +2,7 @@
 id = "nginx"
 name = "nginx"
 versions = "1.25+ with OpenSSL 3.x"
-reviewed = "2026-12-23"
+reviewed = "2026-12-24"
 description = "Settings follow Mozilla Server Side TLS 6.0, Intermediate profile."
 docs = [
   "https://nginx.org/en/docs/http/ngx_http_ssl_module.html",
@@ -79,3 +79,18 @@ proxy_hide_header X-AspNetMvc-Version;
 lang = "nginx"
 source = "https://nginx.org/en/docs/http/ngx_http_core_module.html#server_tokens"
 notes = "headers-more: https://github.com/openresty/headers-more-nginx-module (its README covers resetting or clearing the builtin Server header). nginx does not pass the upstream Server header by default: https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_hide_header"
+
+[[fixes]]
+id = "nginx-cert"
+findings = ["cert-trust", "cert-hostname", "cert-expiry", "cert-lifespan", "cert-key",
+            "cert-signature"]
+title = "Serve a CA-signed certificate with its intermediates (ssl_certificate)"
+file = "nginx.conf (server block)"
+steps = "Concatenate the server certificate and the intermediate certificates into one file, server certificate first, and point ssl_certificate at it. Run `nginx -t` and reload. What to ask the CA for: every host name clients use, in subjectAltName; an ECDSA P-256 key (recommended) or RSA of 2048 bits or more; a SHA-256 signature; a lifespan of at most 366 days (90 recommended)."
+snippet = '''
+ssl_certificate     /etc/nginx/tls/fullchain.pem;   # server certificate, then intermediates
+ssl_certificate_key /etc/nginx/tls/privkey.pem;
+'''
+lang = "nginx"
+source = "https://nginx.org/en/docs/http/ngx_http_ssl_module.html#ssl_certificate"
+notes = "From the nginx docs: intermediate certificates go in the same file as the primary certificate, primary first (see also https://nginx.org/en/docs/http/configuring_https_servers.html#chains). Since 1.11.0 ssl_certificate can be given several times to load certificates of different types, for example RSA and ECDSA; tlsscan checks only the certificate it is served, so rescan after adding one. Mozilla Server Side TLS 6.0 Intermediate: certificate type ECDSA (P-256) recommended, or RSA (2048 bits); lifespan 90 days (recommended) to 366 days; \"90 days is the recommended maximum certificate lifespan, to encourage certificate issuance automation\" (https://docs.tlsref.org/server-side-tls.html)."

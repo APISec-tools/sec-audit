@@ -371,6 +371,131 @@ MOZILLA_TLS13 = (0x1301, 0x1302, 0x1303)
 MOZILLA_TLS12 = (0xC02B, 0xC02F, 0xC02C, 0xC030, 0xCCA9, 0xCCA8)
 MOZILLA_GROUPS = (0x11EC, 0x001D, 0x0017, 0x0018)  # X25519MLKEM768, x25519, P-256, P-384
 
+# Intermediate certificate profile (same JSON): certificate_types ecdsa and rsa,
+# certificate_curves, rsa_key_size, certificate_signatures, and the maximum and
+# recommended certificate lifespan in days.
+MOZILLA_CERT_CURVES = ("prime256v1", "secp384r1")
+MOZILLA_RSA_KEY_SIZE = 2048
+MOZILLA_CERT_SIGNATURES = ("sha256WithRSAEncryption", "ecdsa-with-SHA256",
+                           "ecdsa-with-SHA384", "ecdsa-with-SHA512")
+MOZILLA_MAX_CERT_LIFESPAN = 366
+MOZILLA_RECOMMENDED_CERT_LIFESPAN = 90
+
+# Start the expiry countdown (orange) this many days before notAfter.
+CERT_EXPIRY_WARN_DAYS = 30
+
+
+# --- X.509 object identifiers -----------------------------------------------
+# Names follow OpenSSL's short names, which are also the names Mozilla's JSON uses.
+
+KEY_ALGORITHMS = {
+    "1.2.840.113549.1.1.1": "RSA",
+    "1.2.840.113549.1.1.10": "RSA-PSS",
+    "1.2.840.10045.2.1": "EC",
+    "1.3.101.112": "Ed25519",
+    "1.3.101.113": "Ed448",
+    "1.2.840.10040.4.1": "DSA",
+}
+
+# Named curves: (OID, OpenSSL short name, field size in bits). All of SEC 2
+# (1.3.132.0.x), ANSI X9.62 prime (1.2.840.10045.3.1.x) and characteristic-two
+# (1.2.840.10045.3.0.x) curves, and the Brainpool curves (RFC 5639), so that every
+# small curve is named and sized, not passed off as an unknown one.
+_CURVE_TABLE = [
+    # SEC 2 prime curves
+    ("1.3.132.0.6", "secp112r1", 112), ("1.3.132.0.7", "secp112r2", 112),
+    ("1.3.132.0.28", "secp128r1", 128), ("1.3.132.0.29", "secp128r2", 128),
+    ("1.3.132.0.9", "secp160k1", 160), ("1.3.132.0.8", "secp160r1", 160),
+    ("1.3.132.0.30", "secp160r2", 160), ("1.3.132.0.31", "secp192k1", 192),
+    ("1.3.132.0.32", "secp224k1", 224), ("1.3.132.0.33", "secp224r1", 224),  # P-224
+    ("1.3.132.0.10", "secp256k1", 256), ("1.3.132.0.34", "secp384r1", 384),  # P-384
+    ("1.3.132.0.35", "secp521r1", 521),                                       # P-521
+    # SEC 2 characteristic-two curves
+    ("1.3.132.0.4", "sect113r1", 113), ("1.3.132.0.5", "sect113r2", 113),
+    ("1.3.132.0.22", "sect131r1", 131), ("1.3.132.0.23", "sect131r2", 131),
+    ("1.3.132.0.1", "sect163k1", 163), ("1.3.132.0.2", "sect163r1", 163),
+    ("1.3.132.0.15", "sect163r2", 163), ("1.3.132.0.24", "sect193r1", 193),
+    ("1.3.132.0.25", "sect193r2", 193), ("1.3.132.0.26", "sect233k1", 233),
+    ("1.3.132.0.27", "sect233r1", 233), ("1.3.132.0.3", "sect239k1", 239),
+    ("1.3.132.0.16", "sect283k1", 283), ("1.3.132.0.17", "sect283r1", 283),
+    ("1.3.132.0.36", "sect409k1", 409), ("1.3.132.0.37", "sect409r1", 409),
+    ("1.3.132.0.38", "sect571k1", 571), ("1.3.132.0.39", "sect571r1", 571),
+    # X9.62 prime curves
+    ("1.2.840.10045.3.1.1", "prime192v1", 192),  # P-192
+    ("1.2.840.10045.3.1.2", "prime192v2", 192), ("1.2.840.10045.3.1.3", "prime192v3", 192),
+    ("1.2.840.10045.3.1.4", "prime239v1", 239), ("1.2.840.10045.3.1.5", "prime239v2", 239),
+    ("1.2.840.10045.3.1.6", "prime239v3", 239),
+    ("1.2.840.10045.3.1.7", "prime256v1", 256),  # P-256
+    # X9.62 characteristic-two curves
+    ("1.2.840.10045.3.0.1", "c2pnb163v1", 163), ("1.2.840.10045.3.0.2", "c2pnb163v2", 163),
+    ("1.2.840.10045.3.0.3", "c2pnb163v3", 163), ("1.2.840.10045.3.0.4", "c2pnb176v1", 176),
+    ("1.2.840.10045.3.0.5", "c2tnb191v1", 191), ("1.2.840.10045.3.0.6", "c2tnb191v2", 191),
+    ("1.2.840.10045.3.0.7", "c2tnb191v3", 191), ("1.2.840.10045.3.0.8", "c2onb191v4", 191),
+    ("1.2.840.10045.3.0.9", "c2onb191v5", 191), ("1.2.840.10045.3.0.10", "c2pnb208w1", 208),
+    ("1.2.840.10045.3.0.11", "c2tnb239v1", 239), ("1.2.840.10045.3.0.12", "c2tnb239v2", 239),
+    ("1.2.840.10045.3.0.13", "c2tnb239v3", 239), ("1.2.840.10045.3.0.14", "c2onb239v4", 239),
+    ("1.2.840.10045.3.0.15", "c2onb239v5", 239), ("1.2.840.10045.3.0.16", "c2pnb272w1", 272),
+    ("1.2.840.10045.3.0.17", "c2pnb304w1", 304), ("1.2.840.10045.3.0.18", "c2tnb359v1", 359),
+    ("1.2.840.10045.3.0.19", "c2pnb368w1", 368), ("1.2.840.10045.3.0.20", "c2tnb431r1", 431),
+    # Brainpool (r1 and twisted t1)
+    *((f"1.3.36.3.3.2.8.1.1.{arc + twisted}", f"brainpoolP{bits}{'t1' if twisted else 'r1'}",
+       bits)
+      for arc, bits in ((1, 160), (3, 192), (5, 224), (7, 256), (9, 320), (11, 384), (13, 512))
+      for twisted in (0, 1)),
+]
+CURVES = {oid: name for oid, name, _ in _CURVE_TABLE}
+CURVE_BITS = {name: bits for _, name, bits in _CURVE_TABLE}
+# Elliptic-curve keys below this size give under 112-bit security (NIST SP 800-131A).
+MIN_EC_KEY_BITS = 224
+
+SIGNATURE_OIDS = {
+    "1.2.840.113549.1.1.2": "md2WithRSAEncryption",
+    "1.2.840.113549.1.1.3": "md4WithRSAEncryption",
+    "1.2.840.113549.1.1.4": "md5WithRSAEncryption",
+    "1.2.840.113549.1.1.5": "sha1WithRSAEncryption",
+    "1.2.840.113549.1.1.11": "sha256WithRSAEncryption",
+    "1.2.840.113549.1.1.12": "sha384WithRSAEncryption",
+    "1.2.840.113549.1.1.13": "sha512WithRSAEncryption",
+    "1.2.840.113549.1.1.14": "sha224WithRSAEncryption",
+    "1.2.840.113549.1.1.10": "RSASSA-PSS",
+    "1.2.840.10045.4.1": "ecdsa-with-SHA1",
+    "1.2.840.10045.4.3.1": "ecdsa-with-SHA224",
+    "1.2.840.10045.4.3.2": "ecdsa-with-SHA256",
+    "1.2.840.10045.4.3.3": "ecdsa-with-SHA384",
+    "1.2.840.10045.4.3.4": "ecdsa-with-SHA512",
+    "1.3.101.112": "Ed25519",
+    "1.3.101.113": "Ed448",
+    "1.2.840.10040.4.3": "dsa-with-SHA1",
+    "2.16.840.1.101.3.4.3.1": "dsa-with-SHA224",
+    "2.16.840.1.101.3.4.3.2": "dsa-with-SHA256",
+    # Older OIW identifiers (1.3.14.3.2.x) for the same broken hashes
+    "1.3.14.3.2.3": "md5WithRSA",
+    "1.3.14.3.2.13": "dsaWithSHA",       # SHA-0
+    "1.3.14.3.2.15": "shaWithRSASignature",  # SHA-0
+    "1.3.14.3.2.27": "dsaWithSHA1",
+    "1.3.14.3.2.29": "sha1WithRSA",
+}
+RSASSA_PSS = "1.2.840.113549.1.1.10"
+# Hashes in RSASSA-PSS parameters; an absent hash means SHA-1 (RFC 4055, section 3.1).
+HASH_OIDS = {
+    "1.2.840.113549.2.2": "MD2",
+    "1.2.840.113549.2.4": "MD4",
+    "1.2.840.113549.2.5": "MD5",
+    "1.3.14.3.2.26": "SHA-1",
+    "2.16.840.1.101.3.4.2.4": "SHA-224",
+    "2.16.840.1.101.3.4.2.1": "SHA-256",
+    "2.16.840.1.101.3.4.2.2": "SHA-384",
+    "2.16.840.1.101.3.4.2.3": "SHA-512",
+}
+# Hashes broken by collisions, and the signatures that use them (SHA-0 too).
+BROKEN_HASHES = ("MD2", "MD4", "MD5", "SHA-1")
+BROKEN_SIGNATURES = frozenset({
+    "md2WithRSAEncryption", "md4WithRSAEncryption", "md5WithRSAEncryption", "md5WithRSA",
+    "sha1WithRSAEncryption", "sha1WithRSA", "shaWithRSASignature", "ecdsa-with-SHA1",
+    "dsa-with-SHA1", "dsaWithSHA1", "dsaWithSHA",
+    *(f"RSASSA-PSS with {h}" for h in BROKEN_HASHES),
+})
+
 
 def group_by_code(code: int) -> Group:
     return GROUPS_BY_CODE.get(code) or Group(code, f"0x{code:04x}")

@@ -3,7 +3,7 @@ id = "wso2-apim"
 name = "WSO2 API Manager"
 versions = "4.x"
 extends = ["java-jsse"]
-reviewed = "2026-12-23"
+reviewed = "2026-12-24"
 docs = [
   "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-transport-level-security/",
   "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/",
@@ -106,3 +106,22 @@ http-response del-header X-Powered-By
 lang = "haproxy"
 source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-transport-level-security/"
 notes = "Not from the API Manager docs. HAProxy documents http-response del-header for removing response headers: https://www.haproxy.com/documentation/haproxy-configuration-tutorials/proxying-essentials/http-rewrites/ . With nginx in front: nginx does not pass the upstream Server header by default (https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_hide_header) but sends its own, so apply the nginx entry's Server-header fix."
+
+[[fixes]]
+id = "apim-tls-keystore"
+findings = ["cert-trust", "cert-hostname", "cert-expiry", "cert-lifespan", "cert-key",
+            "cert-signature"]
+title = "Replace the default wso2carbon.jks with a CA-signed TLS keystore"
+file = "<APIM_HOME>/repository/conf/deployment.toml"
+steps = "Create a keystore with a CA-signed certificate as in the docs' \"Create a New Keystore\" page (or with the Java runtime keytool fix for an ECDSA P-256 key), add the same public certificate to client-truststore.jks as that page describes, and copy both files to <APIM_HOME>/repository/resources/security/. API Manager supports only JKS keystores, and the key password must equal the keystore password. The Java runtime keytool fix and openssl both produce a PKCS12 file, so convert it as the docs do before you use it: keytool -importkeystore -srckeystore tls.p12 -srcstoretype PKCS12 -destkeystore tls_keystore.jks -deststoretype JKS (keytool asks for the passwords; give the key the keystore's password). Then set the TLS keystore below and restart. What to ask the CA for: every host name clients use, in subjectAltName; an ECDSA P-256 key (recommended) or RSA of 2048 bits or more; a SHA-256 signature; a lifespan of at most 366 days (90 recommended)."
+snippet = '''
+[keystore.tls]
+file_name = "tls_keystore.jks"
+type = "JKS"
+password = "<keystore password>"
+alias = "<key alias>"
+key_password = "<keystore password>"
+'''
+lang = "toml"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-keystores/configuring-keystores-in-wso2-api-manager/"
+notes = "The docs say wso2carbon.jks is the default keystore for all functions and recommend creating new keystores with new keys and certificates for production; [keystore.tls] is their \"Secondary Keystore for TLS connections\". A separate TLS keystore lets the TLS certificate be renewed often without touching [keystore.internal], whose key encrypts stored data (the docs warn that a new internal keystore makes encrypted data unusable). The docs state that the key password and the keystore password must be the same and that \"The only supported keystore type is JKS\"; their CA-signed path builds a PKCS12 file with openssl and converts it with keytool -importkeystore ... -deststoretype JKS (checked 2026-12-24 in wso2/docs-apim, master). keytool has created PKCS12 keystores by default since JDK 9 (https://docs.oracle.com/en/java/javase/21/docs/specs/man/keytool.html), so a keystore made with it must be converted too. Keystore steps and the client-truststore.jks import: https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-keystores/keystore-basics/creating-new-keystores/ ; renewal: https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-keystores/keystore-basics/renewing-a-ca-signed-certificate-in-a-keystore/ . The docs' keytool example creates an RSA 2048 key, which Mozilla allows. Rescan both the management port (9443) and the gateway port (8243) afterwards: this entry has not been tested on the gateway's PassThrough transport. Mask the passwords in any plan or diff. Mozilla Server Side TLS 6.0 Intermediate: certificate type ECDSA (P-256) recommended, or RSA (2048 bits); lifespan 90 days (recommended) to 366 days; \"90 days is the recommended maximum certificate lifespan, to encourage certificate issuance automation\" (https://docs.tlsref.org/server-side-tls.html)."

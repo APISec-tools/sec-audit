@@ -8,13 +8,23 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from enum import IntEnum
 
 from .constants import (
+    BROKEN_SIGNATURES,
+    CERT_EXPIRY_WARN_DAYS,
     DEPRECATED_VERSIONS,
     GROUPS_BY_CODE,
+    MIN_EC_KEY_BITS,
+    MOZILLA_CERT_CURVES,
+    MOZILLA_CERT_SIGNATURES,
+    MOZILLA_MAX_CERT_LIFESPAN,
+    MOZILLA_RECOMMENDED_CERT_LIFESPAN,
+    MOZILLA_RSA_KEY_SIZE,
     MOZILLA_TLS12,
     MOZILLA_TLS13,
+    MOZILLA_URL,
     MOZILLA_VERSION,
     TLS12,
     TLS13,
@@ -23,6 +33,7 @@ from .constants import (
     version_name,
 )
 from .scanner import ScanResult
+from .x509 import CertInfo, matches_hostname
 
 
 class Severity(IntEnum):
@@ -83,8 +94,10 @@ def rule_legacy_protocols(r: ScanResult) -> Finding | None:
         return Finding(
             "legacy-protocols", Severity.MUST,
             f"Deprecated protocols enabled: {names}",
-            "SSL 3.0 is deprecated by RFC 7568 and TLS 1.0 and 1.1 by RFC 8996. Mozilla's "
-            "guidelines make TLS 1.2 the minimum, citing RFC 7525 and PCI DSS.",
+            "SSL 3.0 is deprecated by RFC 7568 and TLS 1.0 and 1.1 by RFC 8996. The current "
+            "TLS best practice, RFC 9325 (BCP 195, section 3.1.1), says implementations MUST "
+            "NOT negotiate them and MUST support TLS 1.2; Mozilla's guidelines also make "
+            "TLS 1.2 the minimum.",
             [version_name(v) for v in enabled],
             "Allow only TLS 1.2 and TLS 1.3 in the server's TLS configuration.",
         )
@@ -116,7 +129,8 @@ def rule_tls13(r: ScanResult) -> Finding | None:
         return Finding("tls13", Severity.OK, "TLS 1.3 supported")
     return Finding(
         "tls13", Severity.COULD, "TLS 1.3 not supported",
-        "TLS 1.3 (RFC 8446) removes static RSA and DH key exchange, so every handshake "
+        "TLS 1.3 (RFC 9846, which replaced RFC 8446) removes static RSA and DH key "
+        "exchange, so every handshake "
         "has forward secrecy, and needs one round trip less than TLS 1.2. The hybrid "
         "post-quantum groups such as X25519MLKEM768 are defined for TLS 1.3 only.",
         fix="Enable TLS 1.3 (OpenSSL 1.1.1+, Java 11+); upgrade the TLS stack if it lacks it.",
@@ -378,6 +392,289 @@ def rule_pqc(r: ScanResult) -> Finding | None:
     )
 
 
+# --- Certificate ------------------------------------------------------------------
+
+_REISSUE = ("Get a new certificate from the CA (or your internal CA) and install it with "
+            "its intermediate certificates. ")
+
+
+def _cert(r: ScanResult) -> CertInfo | None:
+    if "certs" not in r.sections or r.cert is None:
+        return None
+    return r.cert.info
+
+
+def _date(d: datetime) -> str:
+    return f"{d:%Y-%m-%d %H:%M} UTC"
+
+
+def _cert_names(c: CertInfo, limit: int = 20) -> list[str]:
+    names = [f"subjectAltName: {n}" for n in c.san_dns + c.san_ip]
+    if len(names) > limit:
+        names = names[:limit] + [f"… and {len(names) - limit} more subjectAltName entries"]
+    if c.subject_cn:
+        names.append(f"Common Name: {c.subject_cn}")
+    return names or ["the certificate names no host"]
+
+
+# OpenSSL verify codes (X509_V_ERR_*) with a plainer title.
+_UNTRUSTED = {
+    9: "A CA certificate in the chain is not valid yet",
+    10: "A CA certificate in the chain has expired",
+    18: "Certificate is self-signed",
+    19: "Certificate chain ends in an untrusted self-signed root",
+    2: "Certificate chain is incomplete: an intermediate certificate is missing",
+    20: "Certificate is not trusted: unknown issuer or missing intermediate certificate",
+    21: "Certificate is not trusted: unknown issuer or missing intermediate certificate",
+}
+
+
+def rule_cert_trust(r: ScanResult) -> Finding | None:
+    c = _cert(r)
+    if c is None or r.cert.trusted is None:
+        return None  # see unknowns()
+    store = r.cert.trust_store
+    if r.cert.trusted:
+        detail = (f"Verified against the {store}." if store == "system CA store"
+                  else f"Verified against the CA file {store}.")
+        if r.cert.verify_code is None:
+            return Finding("cert-trust", Severity.OK, "Certificate chain is trusted", detail)
+        # "Expired" or "not yet valid" while the server's own certificate is out of its
+        # dates: see scanner.trust_from_verify_error.
+        return Finding(
+            "cert-trust", Severity.OK,
+            "Certificate chain is trusted (validity dates are checked separately)",
+            detail + " OpenSSL stops at the first date error, so while the server's own "
+            "certificate is out of its dates, the dates of its CA certificates are not "
+            "checked: rescan once it is replaced.")
+    code = r.cert.verify_code
+    evidence = [f"OpenSSL verify error {code}: {r.cert.verify_message}",
+                f"Subject: {c.subject}", f"Issuer: {c.issuer}"]
+    if c.self_issued and c.subject_org.upper() == "WSO2" and c.subject_cn == "localhost":
+        evidence.append("This looks like the default certificate of WSO2's wso2carbon "
+                        "keystore (wso2carbon.jks or .p12): its private key ships with every "
+                        "download of the product.")
+    detail = ("Clients that verify certificates (browsers, curl, most API clients) refuse "
+              "the connection. Clients told to skip verification to work around it cannot "
+              "tell this server from a man in the middle.")
+    if code in (9, 10):
+        detail += (" The server's own certificate is within its dates, so the failing "
+                   "certificate is an intermediate or the root. Usually the server sends an "
+                   "outdated intermediate: replace it with the one your CA issues now.")
+    if code in (2, 20, 21):
+        detail += (f" Either the issuing CA is not in the {store}, or the server does not "
+                   "send its intermediate certificates. For an internal CA, rescan with "
+                   "--cafile pointing to that CA's certificate.")
+    return Finding(
+        "cert-trust", Severity.MUST,
+        _UNTRUSTED.get(code, f"Certificate chain does not verify ({r.cert.verify_message})"),
+        detail, evidence,
+        "Install a certificate issued by a CA your clients trust (a public CA, or an "
+        "internal CA distributed to every client). Configure the server to send the full "
+        "chain: its certificate followed by the intermediate certificates.",
+    )
+
+
+def rule_cert_hostname(r: ScanResult) -> Finding | None:
+    c = _cert(r)
+    if c is None:
+        return None
+    name = r.sni or r.host
+    match = matches_hostname(name, c)
+    if match == "san":
+        return Finding("cert-hostname", Severity.OK, f"Certificate is valid for {name}")
+    fix = ("Get a certificate whose subjectAltName lists every name clients use to reach "
+           "this server. A wildcard such as *.example.com covers exactly one label.")
+    if match == "cn-only":
+        return Finding(
+            "cert-hostname", Severity.MUST,
+            f"{name} is only in the certificate's Common Name, not in subjectAltName",
+            "Host names belong in subjectAltName: RFC 9525 (section 2), which replaced RFC "
+            "6125, says the Common Name MUST NOT be used to identify a service, and the "
+            "CA/Browser Forum Baseline Requirements put names in subjectAltName. Browsers "
+            "(Chrome since version 58) and Python's ssl module "
+            "ignore the Common Name, so they reject this certificate.",
+            _cert_names(c), fix,
+        )
+    return Finding(
+        "cert-hostname", Severity.MUST, f"Certificate is not valid for {name}",
+        "Clients that check host names (every browser and most HTTP libraries) refuse the "
+        "connection. If clients reach the server under another name, rescan with that name "
+        "(--sni NAME).",
+        _cert_names(c), fix,
+    )
+
+
+def expiry_warn_days(c: CertInfo) -> float:
+    """When the expiry countdown (orange) starts: CERT_EXPIRY_WARN_DAYS before
+    notAfter, or a third of the lifespan if that is shorter. A 6-day certificate,
+    renewed every few days, would otherwise be orange for its whole life."""
+    return min(CERT_EXPIRY_WARN_DAYS, c.lifespan_days / 3)
+
+
+def _days(x: float) -> str:
+    return f"{x:.1f}".removesuffix(".0")
+
+
+def rule_cert_expiry(r: ScanResult) -> Finding | None:
+    c = _cert(r)
+    if c is None:
+        return None
+    now = r.started
+    fix = _REISSUE + ("Automate renewal, for example with ACME (RFC 8555), so that "
+                      "expiry never depends on a person.")
+    evidence = [f"Valid from {_date(c.not_before)} to {_date(c.not_after)}"]
+    if now < c.not_before:
+        return Finding(
+            "cert-expiry", Severity.MUST,
+            f"Certificate is not valid yet (valid from {_date(c.not_before)})",
+            "Clients refuse a certificate before its notBefore date. Check the server "
+            "clock and the certificate the server loads.", evidence, fix,
+        )
+    if now > c.not_after:
+        ago = (now - c.not_after).days
+        return Finding(
+            "cert-expiry", Severity.MUST,
+            f"Certificate expired on {_date(c.not_after)} "
+            f"({ago} day{'s' if ago != 1 else ''} ago)",
+            "Clients refuse an expired certificate.", evidence, fix,
+        )
+    days_left = c.days_left(now)
+    warn_days = expiry_warn_days(c)
+    if days_left <= warn_days:
+        when = "within a day" if days_left <= 1 else f"in {days_left} days"
+        if warn_days < CERT_EXPIRY_WARN_DAYS:
+            start = (f"{_days(warn_days)} days before expiry: a third of this certificate's "
+                     f"{_days(c.lifespan_days)}-day lifespan, as it is short-lived")
+        else:
+            start = f"{CERT_EXPIRY_WARN_DAYS} days before expiry"
+        return Finding(
+            "cert-expiry", Severity.COULD,
+            f"Certificate expires {when} ({_date(c.not_after)})",
+            f"tlsscan starts this countdown {start}. Once the certificate expires, "
+            "clients refuse the connection.",
+            evidence, "Renew the certificate before it expires. " + fix,
+        )
+    return Finding("cert-expiry", Severity.OK,
+                   f"Certificate valid until {_date(c.not_after)} ({days_left} days left)")
+
+
+def rule_cert_lifespan(r: ScanResult) -> Finding | None:
+    c = _cert(r)
+    if c is None:
+        return None
+    days = round(c.lifespan_days)
+    if c.lifespan_days > MOZILLA_MAX_CERT_LIFESPAN:
+        return Finding(
+            "cert-lifespan", Severity.COULD,
+            f"Certificate lifespan is {days} days (Mozilla Intermediate allows at most "
+            f"{MOZILLA_MAX_CERT_LIFESPAN})",
+            f"Mozilla's Intermediate profile ({MOZILLA_URL}) allows certificates of up to "
+            f"{MOZILLA_MAX_CERT_LIFESPAN} days and recommends "
+            f"{MOZILLA_RECOMMENDED_CERT_LIFESPAN}, to encourage automated issuance. A "
+            "long-lived certificate is renewed so rarely that the procedure is forgotten, "
+            "and a stolen key stays usable for longer.",
+            [f"Valid from {_date(c.not_before)} to {_date(c.not_after)}"],
+            f"Issue certificates for {MOZILLA_RECOMMENDED_CERT_LIFESPAN} days (at most "
+            f"{MOZILLA_MAX_CERT_LIFESPAN}) and automate renewal, for example with ACME "
+            "(RFC 8555).",
+        )
+    detail = ""
+    if c.lifespan_days > MOZILLA_RECOMMENDED_CERT_LIFESPAN:
+        detail = (f"Within Mozilla's {MOZILLA_MAX_CERT_LIFESPAN}-day maximum. Mozilla "
+                  f"recommends {MOZILLA_RECOMMENDED_CERT_LIFESPAN} days with automated renewal.")
+    return Finding("cert-lifespan", Severity.OK, f"Certificate lifespan is {days} days", detail)
+
+
+def rule_cert_key(r: ScanResult) -> Finding | None:
+    c = _cert(r)
+    if c is None:
+        return None
+    label = c.key_label()
+    ref = f"Mozilla Intermediate ({MOZILLA_VERSION}) allows ECDSA keys on P-256 or P-384 " \
+          f"and RSA keys of at least {MOZILLA_RSA_KEY_SIZE} bits, and recommends ECDSA P-256."
+    fix = _REISSUE + ("Generate the new key as ECDSA P-256 (recommended) or RSA "
+                      f"{MOZILLA_RSA_KEY_SIZE} bits or more.")
+    if c.key_type == "RSA" and c.key_bits and c.key_bits >= MOZILLA_RSA_KEY_SIZE:
+        return Finding("cert-key", Severity.OK, f"Certificate key: {label}",
+                       "Allowed by Mozilla Intermediate. Mozilla recommends ECDSA P-256 keys, "
+                       "which make smaller certificates and faster handshakes.")
+    if c.key_type == "EC" and c.curve in MOZILLA_CERT_CURVES:
+        return Finding("cert-key", Severity.OK, f"Certificate key: {label}")
+    if c.key_type in ("RSA", "RSA-PSS") and (c.key_bits or 0) < MOZILLA_RSA_KEY_SIZE:
+        return Finding(
+            "cert-key", Severity.MUST, f"Weak certificate key: {label}",
+            ref + " RSA keys under 2048 bits are within reach of well-funded attackers, and "
+            "NIST disallowed them for signatures after 2013 (SP 800-131A).",
+            [f"Subject: {c.subject}", f"Key: {label}"], fix,
+        )
+    if c.key_type == "EC" and c.key_bits and c.key_bits < MIN_EC_KEY_BITS:
+        return Finding(
+            "cert-key", Severity.MUST, f"Weak certificate key: {label}",
+            ref + f" Elliptic-curve keys under {MIN_EC_KEY_BITS} bits give less than the "
+            "112-bit security that NIST requires (SP 800-131A), the level of RSA 2048.",
+            [f"Subject: {c.subject}", f"Key: {label}"], fix,
+        )
+    if c.key_type == "DSA":
+        return Finding(
+            "cert-key", Severity.MUST, f"Obsolete certificate key: {label}",
+            ref + " TLS 1.3 removed DSA (RFC 9846, section 1.3), and publicly trusted "
+            "CAs no longer issue DSA certificates.",
+            [f"Subject: {c.subject}", f"Key: {label}"], fix,
+        )
+    if c.key_type in ("Ed25519", "Ed448"):
+        why = (" Mozilla leaves EdDSA certificates out because client support is still "
+               "limited: web browsers do not accept them.")
+    elif c.key_type == "EC" and c.curve == "explicit parameters":
+        why = (" This key spells out its curve's parameters instead of naming the curve. "
+               "RFC 5480 (section 2.1.1) says the specified and implicit curve forms MUST "
+               "NOT be used in certificates. The CA/Browser Forum Baseline Requirements "
+               "(section 7.1.3.1.2) and Mozilla's Root Store Policy (section 5.1.2) require "
+               "the named-curve encoding, so no publicly trusted CA may issue this key.")
+    elif c.key_type == "EC":
+        why = " Clients support other curves less widely."
+    else:
+        why = " Many clients do not support this key type."
+    return Finding(
+        "cert-key", Severity.COULD, f"Certificate key {label} is outside Mozilla Intermediate",
+        ref + why, [f"Subject: {c.subject}", f"Key: {label}"], fix,
+    )
+
+
+def rule_cert_signature(r: ScanResult) -> Finding | None:
+    c = _cert(r)
+    if c is None:
+        return None
+    fix = _REISSUE + "Ask for a signature with SHA-256 (RSA) or ECDSA with SHA-256 or SHA-384."
+    # A dotted OID, alone or as the hash of RSASSA-PSS: not in constants.SIGNATURE_OIDS
+    # or HASH_OIDS, so tlsscan cannot tell whether it is broken.
+    unknown = c.sig_alg.rsplit(" ", 1)[-1][:1].isdigit()
+    if c.sig_alg in MOZILLA_CERT_SIGNATURES:
+        return Finding("cert-signature", Severity.OK, f"Certificate signature: {c.sig_alg}")
+    if c.sig_alg in BROKEN_SIGNATURES:
+        return Finding(
+            "cert-signature", Severity.MUST,
+            f"Certificate signed with a broken hash: {c.sig_alg}",
+            "MD5 and SHA-1 have practical collision attacks (for SHA-1: SHAttered, "
+            "https://shattered.io/), so a certificate with the same signature can be forged. "
+            "Browsers reject SHA-1 certificates.",
+            [f"Signature algorithm: {c.sig_alg}", f"Issuer: {c.issuer}"], fix,
+        )
+    if unknown:
+        title = f"Certificate signature algorithm {c.sig_alg} is not recognised"
+        why = ("tlsscan does not know this algorithm, so it cannot say whether it is broken. "
+               "Clients that do not know it either refuse the certificate.")
+    else:
+        title = f"Certificate signature {c.sig_alg} is outside Mozilla Intermediate"
+        why = "This algorithm is not broken, but not every client supports it."
+    return Finding(
+        "cert-signature", Severity.COULD, title,
+        f"Mozilla Intermediate ({MOZILLA_VERSION}) lists sha256WithRSAEncryption and "
+        "ecdsa-with-SHA256, SHA384 and SHA512. " + why,
+        [f"Signature algorithm: {c.sig_alg}", f"Issuer: {c.issuer}"], fix,
+    )
+
+
 # Version-like tokens: "nginx/1.25.3", "Jetty(9.4.8.v20171121)", "Microsoft-IIS/10.0", "PHP/8".
 _VERSION_RE = re.compile(r"\d+\.\d+|/\s*v?\d|\bv\d+\b")
 # Server software tlsscan recognises in a Server header. Any X-Powered-By or
@@ -414,20 +711,35 @@ class Unknown:
 
 
 def unknowns(r: ScanResult) -> list[Unknown]:
+    out: list[Unknown] = []
     h = r.http
-    if h is None:
-        return []
-    if h.error:
-        return [Unknown("server-header", "Server header: not checked",
-                        f"{h.error}. Leave http out of --tests (or use --no-http) for "
-                        "ports that do not serve HTTPS.")]
-    if h.code in GATEWAY_ERRORS and rule_server_header(r) is None:
-        return [Unknown(
+    if h is not None and h.error:
+        out.append(Unknown("server-header", "Server header: not checked",
+                           f"{h.error}. If this port does not carry HTTP, scan it with the "
+                           "scheme of its protocol (e.g. ldaps://, smtps://, or tls:// for "
+                           "others): the header check then does not run."))
+    elif h is not None and h.code in GATEWAY_ERRORS and rule_server_header(r) is None:
+        out.append(Unknown(
             "server-header", f"Server header: unknown (HTTP {h.code} {GATEWAY_ERRORS[h.code]})",
             f"GET / returned HTTP {h.code}, a gateway error: a proxy or load balancer "
             "answered because the application did not, so the application's own "
-            "headers were not seen. Rescan when the application is up.")]
-    return []
+            "headers were not seen. Rescan when the application is up."))
+    c = r.cert if "certs" in r.sections else None
+    if c is not None and c.info is None:
+        out.append(Unknown("certificate", "Certificate: not checked",
+                           f"{c.error}. None of the certificate checks ran."))
+    elif c is not None and c.trusted is None and c.client_cert_required:
+        out.append(Unknown(
+            "cert-trust", "Certificate chain: not verified (client certificate required)",
+            f"{c.trust_error}. The other certificate checks used the certificate the server "
+            "sent before it asked for one."))
+    elif c is not None and c.trusted is None:
+        advice = (" Rescan with --cafile pointing to the CA bundle your clients use, or set "
+                  "SSL_CERT_FILE to a CA bundle." if c.store_problem else
+                  " Rescan; if this persists, scan each server behind the address directly.")
+        out.append(Unknown("cert-trust", "Certificate chain: trust not determined",
+                           f"{c.trust_error}.{advice}"))
+    return out
 
 
 def rule_server_header(r: ScanResult) -> Finding | None:
@@ -491,16 +803,43 @@ RULES = [
     rule_dh_params,
     rule_mozilla,
     rule_pqc,
+    rule_cert_trust,
+    rule_cert_hostname,
+    rule_cert_expiry,
+    rule_cert_lifespan,
+    rule_cert_key,
+    rule_cert_signature,
     rule_server_header,
 ]
 
+CERT_FINDING_IDS = frozenset({
+    "cert-trust", "cert-hostname", "cert-expiry", "cert-lifespan", "cert-key",
+    "cert-signature",
+})
 
 # Finding ids that can be red or orange: what knowledge-base fixes refer to.
 FINDING_IDS = frozenset({
     "legacy-protocols", "tls12", "tls13", "insecure-ciphers", "3des",
     "forward-secrecy", "cbc", "server-order", "dh-params", "mozilla-intermediate",
     "pqc", "server-header", "no-tls",
-})
+}) | CERT_FINDING_IDS
+
+# Scanner sections that evaluate each finding id (any one of them is enough), so
+# that --compare can tell a finding the baseline did not check from a new problem.
+# "no-tls" is evaluated by every scan.
+FINDING_SECTIONS = {
+    "legacy-protocols": {"versions", "ciphers"}, "tls12": {"versions", "ciphers"},
+    "tls13": {"versions", "ciphers", "groups"},
+    **{fid: {"ciphers"} for fid in ("insecure-ciphers", "3des", "forward-secrecy", "cbc",
+                                    "server-order", "dh-params")},
+    "mozilla-intermediate": {"ciphers", "groups"},
+    "pqc": {"groups"}, "server-header": {"http"},
+    **{fid: {"certs"} for fid in CERT_FINDING_IDS},
+}
+# Findings built from several sections: evaluated in full only when every one of
+# these sections that the new scan ran also ran in the baseline. A --tests pqc
+# baseline saw only the groups part of mozilla-intermediate, not the cipher part.
+FINDING_INPUTS = {"mozilla-intermediate": {"ciphers", "groups"}}
 
 
 def evaluate(result: ScanResult) -> list[Finding]:

@@ -1,5 +1,6 @@
 import socket
 import struct
+import threading
 import unittest
 
 from tlsscan.constants import (
@@ -21,6 +22,7 @@ from tlsscan.probe import (
     _Stream,
     parse_server_hello,
     parse_server_key_exchange,
+    probe,
 )
 
 
@@ -153,6 +155,55 @@ class ServerReplyTests(unittest.TestCase):
             self.assertIsNone(stream.next_item())
         finally:
             b.close()
+
+
+class WarningAlertTests(unittest.TestCase):
+    """A warning alert before the ServerHello is not a refusal (second review)."""
+
+    def reply_to_hello(self, *records: bytes):
+        """probe() against a local server that answers any ClientHello with `records`."""
+        server = socket.create_server(("127.0.0.1", 0))
+        port = server.getsockname()[1]
+
+        def serve():
+            conn, _ = server.accept()
+            with conn:
+                conn.recv(65536)
+                for record in records:
+                    conn.sendall(record)
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            hello = build_client_hello(TLS12, [0xC02F], "example.test")
+            return probe("127.0.0.1", port, hello, timeout=3)
+        finally:
+            thread.join(3)
+            server.close()
+
+    @staticmethod
+    def alert(level: int, description: int) -> bytes:
+        return b"\x15\x03\x03\x00\x02" + bytes([level, description])
+
+    @staticmethod
+    def hello_record() -> bytes:
+        body = server_hello_body(cipher=0xC02F)
+        msg = b"\x02" + len(body).to_bytes(3, "big") + body
+        return b"\x16\x03\x03" + struct.pack("!H", len(msg)) + msg
+
+    def test_unrecognized_name_warning_then_server_hello(self):
+        reply = self.reply_to_hello(self.alert(1, 112), self.hello_record())
+        self.assertIsInstance(reply, ServerHello)
+        self.assertEqual((reply.version, reply.cipher), (TLS12, 0xC02F))
+
+    def test_fatal_alert_is_still_a_refusal(self):
+        reply = self.reply_to_hello(self.alert(2, 40))
+        self.assertIsInstance(reply, Alert)
+        self.assertEqual(reply.name, "handshake_failure")
+
+    def test_close_notify_warning_is_still_a_refusal(self):
+        reply = self.reply_to_hello(self.alert(1, 0))
+        self.assertIsInstance(reply, Alert)
+        self.assertEqual(reply.name, "close_notify")
 
 
 class CipherClassificationTests(unittest.TestCase):

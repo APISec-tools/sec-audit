@@ -71,6 +71,21 @@ class BuiltinKnowledgeBaseTests(unittest.TestCase):
                     self.assertEqual(names, expected, f"{pid}:{fx.id}")
         self.assertEqual(checked, 4)  # APIM Tomcat + PassThrough, IS, Ballerina
 
+    def test_apim_keystore_steps_end_in_a_jks_file(self):
+        """API Manager supports only JKS keystores, but keytool (since JDK 9) and openssl
+        make PKCS12 ones: steps that lead to a PKCS12 file must convert it."""
+        fx = next(f for f in self.kb.products["wso2-apim"].fixes if f.id == "apim-tls-keystore")
+        self.assertIn('type = "JKS"', fx.snippet)
+        self.assertIn('file_name = "tls_keystore.jks"', fx.snippet)
+        self.assertIn("keytool fix", fx.steps)  # the route that produces tls.p12
+        self.assertIn("-srcstoretype PKCS12 -destkeystore tls_keystore.jks -deststoretype JKS",
+                      fx.steps)
+        self.assertIn("key password must equal the keystore password", fx.steps)
+        # Every APIM fix that configures a keystore file names a JKS one
+        for f in self.kb.products["wso2-apim"].fixes:
+            if "[keystore." in f.snippet:
+                self.assertNotIn("PKCS12", f.snippet, f.id)
+
     def test_every_fix_cites_a_source(self):
         for p in self.kb.products.values():
             for fx in p.fixes:

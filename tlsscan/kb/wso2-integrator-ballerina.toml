@@ -6,7 +6,7 @@
 id = "wso2-integrator-ballerina"
 name = "WSO2 Integrator / BI (Ballerina HTTP listener)"
 versions = "Ballerina Swan Lake 2201.x, ballerina/http 2.x"
-reviewed = "2026-12-23"
+reviewed = "2026-12-24"
 docs = [
   "https://ballerina.io/learn/by-example/http-service-ssl-tls/",
   "https://central.ballerina.io/ballerina/http/latest",
@@ -57,3 +57,19 @@ listener http:Listener securedEP = new (9443, server = "webserver", secureSocket
 lang = "ballerina"
 source = "https://github.com/ballerina-platform/module-ballerina-http/blob/master/ballerina/http_service_endpoint.bal"
 notes = "Verified on Ballerina 2201.14 with http 2.18.3: a default listener sends \"server: ballerina\"; with server = \"webserver\" the check is green."
+
+[[fixes]]
+id = "bal-listener-cert"
+findings = ["cert-trust", "cert-hostname", "cert-expiry", "cert-lifespan", "cert-key",
+            "cert-signature"]
+title = "Point the listener's secureSocket key at a CA-signed certificate and its key"
+file = "The .bal file that declares the listener (or Config.toml if the paths are configurable)"
+steps = "Put the new certificate in a PEM file, server certificate first and then the intermediate certificates, and the private key in PKCS8 PEM format. Set them as secureSocket.key, then rebuild and redeploy. What to ask the CA for: every host name clients use, in subjectAltName; an ECDSA P-256 key (recommended) or RSA of 2048 bits or more; a SHA-256 signature; a lifespan of at most 366 days (90 recommended)."
+snippet = '''
+listener http:Listener securedEP = new (9443, secureSocket = {
+    key: {certFile: "resources/fullchain.pem", keyFile: "resources/privkey.pem"}
+});
+'''
+lang = "ballerina"
+source = "https://github.com/ballerina-platform/module-ballerina-http/blob/master/ballerina/http_service_endpoint.bal"
+notes = "In http_service_endpoint.bal, ListenerSecureSocket.key is crypto:KeyStore|CertKey, and CertKey has certFile (\"A file containing the certificate\"), keyFile (\"A file containing the private key in PKCS8 format\") and an optional keyPassword. The source does not say whether certFile may hold intermediates: rescan and check that cert-trust is green; if it reports a missing intermediate, use a crypto:KeyStore that holds the full chain instead. Keep the protocol and ciphers settings from the listener TLS fix in the same secureSocket. Mozilla Server Side TLS 6.0 Intermediate: certificate type ECDSA (P-256) recommended, or RSA (2048 bits); lifespan 90 days (recommended) to 366 days; \"90 days is the recommended maximum certificate lifespan, to encourage certificate issuance automation\" (https://docs.tlsref.org/server-side-tls.html)."

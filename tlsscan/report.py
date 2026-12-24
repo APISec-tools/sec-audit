@@ -9,12 +9,18 @@ import textwrap
 
 from . import __version__
 from .constants import GROUPS_BY_CODE, Strength, version_name
-from .compare import Comparison
+from .compare import Change, Comparison
 from .findings import Finding, Severity, unknowns, verdict
 from .kb import Selection, unique_fixes
 from .scanner import ScanResult
+from .x509 import matches_hostname
 
 # --- shared helpers ------------------------------------------------------------
+
+
+def _where(r: ScanResult) -> str:
+    host = f"[{r.host}]" if ":" in r.host else r.host
+    return f"{r.scheme}://{host}:{r.port}"
 
 
 def _duration(r: ScanResult) -> str:
@@ -52,6 +58,65 @@ def _display_order(r: ScanResult, v: int) -> list:
     return sorted(cs, key=lambda c: _RANK[c.strength])
 
 
+def _cert_rows(r: ScanResult, max_names: int = 10) -> list[tuple[str, str]] | None:
+    """(label, value) rows describing the certificate, or None if it was not checked."""
+    c = r.cert if "certs" in r.sections else None
+    if c is None:
+        return None
+    i = c.info
+    if i is None:
+        return [("Status", f"not checked: {c.error}")]
+    names = i.san_dns + i.san_ip
+    shown = ", ".join(names[:max_names]) or "none"
+    if len(names) > max_names:
+        shown += f" … and {len(names) - max_names} more"
+    left = i.days_left(r.started)
+    validity = (f"{i.not_before:%Y-%m-%d %H:%M} to {i.not_after:%Y-%m-%d %H:%M} UTC  "
+                + (f"({left} days left)" if left > 0 else "(expired)"))
+    if c.trusted:
+        trust = f"trusted ({c.trust_store})"
+    elif c.trusted is False:
+        trust = f"not trusted: {c.verify_message} ({c.trust_store})"
+    else:
+        trust = f"not determined: {c.trust_error}"
+    return [
+        ("Subject", i.subject or "(empty)"),
+        ("Alt names", shown),
+        ("Issuer", i.issuer + ("  (self-issued)" if i.self_issued else "")),
+        ("Valid", validity),
+        ("Lifespan", f"{round(i.lifespan_days)} days"),
+        ("Key", i.key_label()),
+        ("Signature", i.sig_alg),
+        ("Serial", i.serial),
+        ("SHA-256", i.sha256),
+        ("Trust", trust),
+    ] + ([("Client cert", "required by the server: certificate read from the unencrypted "
+                          "TLS 1.2 (or older) handshake messages")] if c.client_cert_required else [])
+
+
+def _cert_json(r: ScanResult) -> dict | None:
+    c = r.cert if "certs" in r.sections else None
+    if c is None:
+        return None
+    out = {"error": c.error, "trust": {
+        "trusted": c.trusted, "store": c.trust_store, "code": c.verify_code,
+        "message": c.verify_message or None, "error": c.trust_error},
+        "client_cert_required": c.client_cert_required}
+    i = c.info
+    if i is not None:
+        name = r.sni or r.host
+        out.update({
+            "subject": i.subject, "subject_cn": i.subject_cn, "issuer": i.issuer,
+            "self_issued": i.self_issued, "san_dns": i.san_dns, "san_ip": i.san_ip,
+            "not_before": i.not_before.isoformat(), "not_after": i.not_after.isoformat(),
+            "days_left": i.days_left(r.started), "lifespan_days": round(i.lifespan_days),
+            "key_type": i.key_type, "key_bits": i.key_bits, "curve": i.curve,
+            "signature_algorithm": i.sig_alg, "serial": i.serial, "sha256": i.sha256,
+            "hostname_checked": name, "hostname_match": matches_hostname(name, i),
+        })
+    return out
+
+
 def _numbered_fixes(findings: list[Finding]) -> tuple[list, dict]:
     """[(n, fix, findings_it_resolves)], and a lookup fix.key() -> n."""
     entries = [(i + 1, fx, fs) for i, (fx, fs) in enumerate(unique_fixes(findings))]
@@ -79,7 +144,8 @@ def to_json(r: ScanResult, findings: list[Finding], sel: Selection | None = None
         findings_json.append(d)
     return {
         "tool": {"name": "tlsscan", "version": __version__},
-        "target": {"host": r.host, "port": r.port, "ip": r.ip, "sni": r.sni, "product": product},
+        "target": {"scheme": r.scheme, "host": r.host, "port": r.port, "ip": r.ip, "sni": r.sni,
+                   "product": product},
         "started": r.started.isoformat(),
         "finished": r.finished.isoformat() if r.finished else None,
         "sections": sorted(r.sections),
@@ -114,6 +180,7 @@ def to_json(r: ScanResult, findings: list[Finding], sel: Selection | None = None
                        if ok and GROUPS_BY_CODE[g].pqc],
         } if "groups" in r.sections else None,
         "dh_bits": r.dh_bits,
+        "certificate": _cert_json(r),
         "http": {
             "status": r.http.status,
             "headers": [{"name": k, "value": v} for k, v in r.http.headers],
@@ -155,7 +222,13 @@ class _Style:
 def _cmp_groups(st, cmp: Comparison):
     return [("fixed", cmp.fixed, st.green), ("improved", cmp.improved, st.green),
             ("worse", cmp.worse, st.red), ("unchanged", cmp.unchanged, st.orange),
+            ("new check", cmp.new_checks, st.orange),
             ("not re-checked", cmp.not_rechecked, st.dim)]
+
+
+def _before(ch: Change, label: str) -> str:
+    """The baseline's side of a change: a new check was not run in the baseline."""
+    return ch.before or ("not checked" if label == "new check" else "new")
 
 
 def render_text(r: ScanResult, findings: list[Finding], colour: bool, brief: bool = False,
@@ -171,7 +244,7 @@ def render_text(r: ScanResult, findings: list[Finding], colour: bool, brief: boo
             w(indent + line)
 
     sni = f"  SNI {r.sni}" if r.sni and r.sni != r.host else ""
-    w(st.bold(f"tlsscan {__version__}  {r.host}:{r.port}") + st.dim(f"  ({r.ip}){sni}"))
+    w(st.bold(f"tlsscan {__version__}  {_where(r)}") + st.dim(f"  ({r.ip}){sni}"))
     w(st.dim(f"Scanned {r.started:%Y-%m-%d %H:%M} UTC in {_duration(r)}"))
     if sel is not None:
         reviewed = f"  (knowledge base reviewed {sel.product.reviewed})" if sel.product.reviewed else ""
@@ -198,7 +271,7 @@ def render_text(r: ScanResult, findings: list[Finding], colour: bool, brief: boo
             w("  " + st.orange("warning: " + warning))
         for label, items, paint in _cmp_groups(st, cmp):
             for ch in items:
-                arrow = f"{ch.before or 'new'} → {ch.after or 'not re-checked'}"
+                arrow = f"{_before(ch, label)} → {ch.after or 'not re-checked'}"
                 w(f"  {paint(f'{label:<16}')}{ch.title}  " + st.dim(f"({ch.id}: {arrow})"))
         if not any(items for _, items, _ in _cmp_groups(st, cmp)):
             w(st.dim("  no red or orange findings, before or now"))
@@ -307,6 +380,14 @@ def render_text(r: ScanResult, findings: list[Finding], colour: bool, brief: boo
         w("")
         w(st.bold("DHE PARAMETERS") + f"  {r.dh_bits} bits")
 
+    rows = _cert_rows(r)
+    if rows is not None:
+        w("")
+        w(st.bold("CERTIFICATE"))
+        width = max(len(label) for label, _ in rows)
+        for label, value in rows:
+            w(f"  {label:<{width}} {value}")
+
     if r.http is not None and not r.http.error:
         w("")
         w(st.bold("HTTP RESPONSE TO GET /") + f"  {r.http.status}")
@@ -400,10 +481,10 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
 
     p("<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>")
     p("<meta name='viewport' content='width=device-width,initial-scale=1'>")
-    p(f"<title>TLS report: {e(r.host)}:{r.port}</title><style>{_CSS}</style></head><body><main>")
+    p(f"<title>TLS report: {e(_where(r))}</title><style>{_CSS}</style></head><body><main>")
 
     sni = f" · SNI {e(r.sni)}" if r.sni and r.sni != r.host else ""
-    p(f"<header><h1>TLS report: {e(r.host)}:{r.port}</h1>"
+    p(f"<header><h1>TLS report: {e(_where(r))}</h1>"
       f"<div class='meta'>IP {e(r.ip)}{sni} · scanned {r.started:%Y-%m-%d %H:%M} UTC "
       f"({_duration(r)}) · tlsscan {__version__}</div>")
     if sel is not None:
@@ -448,14 +529,15 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
             p(f"<p>{_tag('orange', 'warning')} {e(warning)}</p>")
         rows = [(label, ch) for label, items in (
             ("fixed", cmp.fixed), ("improved", cmp.improved), ("worse", cmp.worse),
-            ("unchanged", cmp.unchanged), ("not re-checked", cmp.not_rechecked)) for ch in items]
+            ("unchanged", cmp.unchanged), ("new check", cmp.new_checks),
+            ("not re-checked", cmp.not_rechecked)) for ch in items]
         colour = {"fixed": "green", "improved": "green", "worse": "red",
-                  "unchanged": "orange", "not re-checked": "none"}
+                  "unchanged": "orange", "new check": "orange", "not re-checked": "none"}
         if rows:
             p("<table><tr><th>Change</th><th>Finding</th><th>Before</th><th>Now</th></tr>")
             for label, ch in rows:
                 p(f"<tr><td>{_tag(colour[label], label)}</td><td>{e(ch.title)}</td>"
-                  f"<td>{e(ch.before or 'new')}</td><td>{e(ch.after or 'not re-checked')}</td></tr>")
+                  f"<td>{e(_before(ch, label))}</td><td>{e(ch.after or 'not re-checked')}</td></tr>")
             p("</table>")
         else:
             p("<p>No red or orange findings, before or now.</p>")
@@ -539,6 +621,14 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
     if r.dh_bits:
         colour = "red" if r.dh_bits < 2048 else "green"
         p(f"<h4>DHE parameters</h4><p>{_tag(colour, f'{r.dh_bits} bits')}</p>")
+
+    rows = _cert_rows(r)
+    if rows is not None:
+        p("<h4>Certificate</h4><table><tr><th>Field</th><th>Value</th></tr>")
+        for label, value in rows:
+            mono = " class='mono'" if label in ("Serial", "SHA-256", "Alt names") else ""
+            p(f"<tr><td>{e(label)}</td><td{mono}>{e(value)}</td></tr>")
+        p("</table>")
 
     if r.http is not None and not r.http.error:
         p(f"<h4>HTTP response to GET / <small>{e(r.http.status)}</small></h4>")

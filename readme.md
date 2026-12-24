@@ -4,7 +4,7 @@
 
 # TLS Auditing and Reporting
 
-tlsscan is a simple SSL Labs-style auditing tool for TLS servers. It reports which protocol versions a server accepts, which cipher suites it accepts for each version, whether it offers post-quantum (ML-KEM) key exchange, and whether its HTTP response headers give away the server software. 
+tlsscan is a simple SSL Labs-style auditing tool for TLS servers. It reports which protocol versions a server accepts, which cipher suites it accepts for each version, whether it offers post-quantum (ML-KEM) key exchange, whether its certificate is trusted, valid for the host, far enough from expiry and in line with Mozilla's certificate profile, and whether its HTTP response headers give away the server software. 
 
 Every result is sorted into a traffic-light report: **must change** (red), **could change** (orange) and **OK** (green), each with the evidence and a suggested fix. A skills is also available, allowing your favorite coding agent to help you fix the reported issues.
 
@@ -14,7 +14,13 @@ Every result is sorted into a traffic-light report: **must change** (red), **cou
 
 It uses only the Python 3.11+ standard library. It builds raw TLS ClientHello messages itself and reads only the server's first reply, so results do not depend on the local OpenSSL build: SSL 3.0, export ciphers, 3DES and PQC groups can all be tested from any machine. 
 
-The header check is the one exception: it completes a normal handshake with Python's `ssl` module and sends one `GET /`.
+The header and certificate checks are the exceptions: they complete normal handshakes with Python's `ssl` module. The header check then sends one `GET /`.
+
+## Motivation
+
+My goal was to provide a simple tool that anyone can use to check the **basics**. In my daily job, I see too many cases of missed configurations, mistakes that you can pay dearly in this new era of AI-driven hacking. 
+
+Don't see this as a replacement of enterprise security tools but rather as the first mandatory step towards better security. If you see red or orange in the report we produce, you have work to do. If you see green, great, move on to the next stage of testing. 
 
 ## Setup
 
@@ -28,32 +34,73 @@ After that, `.venv/bin/tlsscan` is on the venv's path. `python -m tlsscan` also 
 ## Usage
 
 ```sh
-tlsscan example.com                      # full scan, coloured terminal report
-tlsscan example.com:8443                 # other port (or -p 8443)
-tlsscan https://example.com/path         # URLs are accepted
-tlsscan example.com --html report.html   # also write a standalone HTML report
-tlsscan example.com --json               # machine-readable output
-tlsscan example.com --brief              # findings only, no detail tables
-tlsscan example.com --tests pqc          # just the key exchange groups / PQC (fast)
-tlsscan example.com --tests pqc,versions # combine tests: comma-separated
-tlsscan example.com --tests http         # just the Server / X-Powered-By header check
-tlsscan 10.0.0.5 --sni internal.example  # scan an IP but present a host name
+tlsscan https://example.com                      # full scan, coloured terminal report
+tlsscan https://example.com:8443                 # other port (or -p 8443)
+tlsscan https://example.com/login                # a path is accepted and ignored
+tlsscan ldaps://ldap.example.com                 # not HTTP: port 636, no header check
+tlsscan tls://mq.example.com:5671                # any other protocol over TLS: give the port
+tlsscan https://example.com --html report.html   # also write a standalone HTML report
+tlsscan https://example.com --json               # machine-readable output
+tlsscan https://example.com --brief              # findings only, no detail tables
+tlsscan https://example.com --tests pqc          # just the key exchange groups / PQC (fast)
+tlsscan https://example.com --tests pqc,versions # combine tests: comma-separated
+tlsscan https://example.com --tests http         # just the Server / X-Powered-By header check
+tlsscan https://example.com --tests certs        # just the certificate checks
+tlsscan https://intranet.local --cafile corp-ca.pem  # verify the chain against an internal CA
+tlsscan https://10.0.0.5 --sni internal.example  # scan an IP but present a host name
+tlsscan https://[2001:db8::5]:8443               # IPv6 addresses go in brackets
 ```
 
-`--tests` takes any combination of `versions` (protocol versions), `ciphers` (cipher suites per version, plus cipher order and DH size), `pqc` (TLS 1.3 key exchange groups, including post-quantum) and `http` (response headers), or `all`, the default. Protocol versions are always probed, because every test needs to know which versions work; their findings only appear when `versions` or `ciphers` is selected.
+### Targets
 
-Other options: `--timeout` (seconds per connection, default 5), `--workers` (parallel connections, default 4; lower it for fragile servers), `--no-ciphers`, `--no-http` (skip the header check, e.g. for ports that are not HTTPS), `--no-color` (also honours `NO_COLOR`), `-q` (no progress line).
+The target is a URL, and its scheme is **required**: it names the protocol the port speaks. The scheme sets the default port, and it decides whether the HTTP header check makes sense: only `https://` and `wss://` carry HTTP tests.
+
+A non-HTTP scheme skips the header check by itself. To skip it on an HTTPS port, leave `http` out of the tests: `--tests versions,ciphers,pqc,certs`.
+
+Other schemes (FTP, LDAP, SMTP) should be testable, but this is not the focus of this tool and it not been thorougly tested.
+
+| Scheme | Default port | Header check |
+| --- | --- | --- |
+| `https://`, `wss://` | 443 | yes |
+| `ftps://` | 990 | no |
+| `ldaps://` | 636 | no |
+| `smtps://` | 465 | no |
+| `imaps://`, `pop3s://` | 993, 995 | no |
+| `nntps://`, `ircs://` | 563, 6697 | no |
+| `mqtts://`, `amqps://` | 8883, 5671 | no |
+| `sips://` | 5061 | no |
+| `tls://` | none: give the port | no |
+
+Testing used *implicit* TLS: the TLS handshake starts as soon as the connection opens, so tlsscan needs no knowledge of the protocol inside. `ftps://` means implicit FTPS on port 990, as in curl. Protocols that start in plaintext and switch to TLS with a protocol command (STARTTLS) are not supported yet. Plain schemes (like http://) are refused.
+
+#### Specifying the tests suite
+
+
+
+`--tests` takes any combination of `versions` (protocol versions), `ciphers` (cipher suites per version, plus cipher order and DH size), `pqc` (TLS 1.3 key exchange groups, including post-quantum), `http` (response headers) and `certs` (the server certificate), or `all`, the default. Protocol versions are always probed, because every test needs to know which versions work; their findings only appear when `versions` or `ciphers` is selected.
+
+### Additional options
+
+| Options         | Description                                                  |
+| --------------- | ------------------------------------------------------------ |
+| `--cafile FILE` | Verify the certificate chain against this PEM bundle <br />instead of the system CA store, for internal CAs |
+| `--timeout`     | seconds per connection, default 5                            |
+| `--workers`     | parallel connections, default 4; lower it for fragile servers |
+| `--no-ciphers`  | skip cipher-suite enumeration (the slowest part); same as <br />leaving `ciphers` out of `--tests` |
+| `--no-color`    | also honours `NO_COLOR`                                      |
+| `-q`            | no progress line                                             |
+| `-p PORT`       | port, overriding the URL's port and the scheme's default     |
 
 ### Product-specific fixes
 
 Tell tlsscan what runs on the port and the report adds the exact steps for that product. Each red or orange finding links to a "How to fix on <product>" section with the file to edit, the config snippet, caveats and the documentation page the fix comes from.
 
 ```sh
-tlsscan apim.example.com:8243 --product wso2-apim          # component picked from the port (gateway)
-tlsscan apim.example.com:443  --product wso2-apim:gateway  # behind a load balancer: name the component
-tlsscan is.example.com:9443   --product wso2-is --html is-report.html
-tlsscan --list-products                                    # what the knowledge base knows
-tlsscan --check-kb --kb ~/company-tls-kb                   # validate your own entries
+tlsscan https://apim.example.com:8243 --product wso2-apim          # component picked from the port (gateway)
+tlsscan https://apim.example.com:443  --product wso2-apim:gateway  # behind a load balancer: name the component
+tlsscan https://is.example.com:9443   --product wso2-is --html is-report.html
+tlsscan --list-products                                            # what the knowledge base knows
+tlsscan --check-kb --kb ~/company-tls-kb                           # validate your own entries
 ```
 
 Built-in products: 
@@ -79,12 +126,12 @@ The fixes come from a pluggable knowledge base of TOML files, one per product, w
 Save a JSON report before changing anything, then rescan with `--compare` after the change:
 
 ```sh
-tlsscan app.example.com --product python:uvicorn --json > before.json
+tlsscan https://app.example.com --product python:uvicorn --json > before.json
 # ... change the configuration, restart the server ...
-tlsscan app.example.com --product python:uvicorn --compare before.json
+tlsscan https://app.example.com --product python:uvicorn --compare before.json
 ```
 
-The report gains a "Changes since baseline" section, and `comparison` in JSON. Findings are matched by id and sorted into fixed, improved (red to orange), unchanged, worse (worse severity or a new finding) and not re-checked. A finding the rescan did not evaluate, for example because `--tests` left its test out, is "not re-checked", never "fixed". A baseline taken from a different host or port gives a warning.
+The report gains a "Changes since baseline" section, and `comparison` in JSON. Findings are matched by id and sorted into fixed, improved (red to orange), unchanged, worse (worse severity or a new finding), new checks and not re-checked. A finding the rescan did not evaluate, for example because `--tests` left its test out, is "not re-checked", never "fixed". The other way round, a red or orange finding from a check the baseline did not run (fewer `--tests`, an older tlsscan without that check, or no result then) is a "new check", never "worse". A baseline taken from a different host or port gives a warning.
 
 ### Exit codes
 
@@ -93,9 +140,9 @@ The report gains a "Changes since baseline" section, and `comparison` in JSON. F
 | 0 | everything green |
 | 1 | at least one orange finding, no red |
 | 2 | at least one red finding |
-| 3 | no verdict: the scan failed (DNS, connection, or no TLS on the port), no selected test reached a result (e.g. `--tests http` on a server that answered 503), the command line was invalid, or tlsscan hit an internal error. Codes 0 to 2 are only ever verdicts |
+| 3 | no verdict: the scan failed (DNS, connection, or no TLS on the port), no selected test reached a result (e.g. `--tests http` on a server that answered 503), the command line was invalid (including a target without a scheme, `http://`, a STARTTLS scheme, or `--tests http` on a scheme that does not carry HTTP), or tlsscan hit an internal error. Codes 0 to 2 are only ever verdicts |
 
-This makes it usable as a CI or monitoring gate, e.g. `tlsscan host --brief -q || alert`.
+This makes it usable as a CI or monitoring gate, e.g. `tlsscan https://host --brief -q || alert`.
 
 ## What is checked
 
@@ -112,9 +159,19 @@ This makes it usable as a CI or monitoring gate, e.g. `tlsscan host --brief -q |
 | DHE parameters | prime under 2048 bits | | 2048 bits or more |
 | Mozilla Intermediate (v6.0) | | strong suites or groups Mozilla leaves out: DHE (TLS 1.2 suites and TLS 1.3 ffdhe groups), ARIA, Camellia, SEED, AES-CCM, pre-standard ChaCha20 | cipher suites match Mozilla Intermediate, or Modern for TLS 1.3 only |
 | Post-quantum key exchange | | not offered, or only the obsolete Kyber draft | X25519MLKEM768 or another ML-KEM group |
+| Certificate chain | self-signed, unknown issuer, intermediate certificates not sent, or an expired intermediate or root | | verifies against the system CA store, or `--cafile` |
+| Certificate host name | no subjectAltName matches the scanned name (also when only the Common Name does) | | a subjectAltName matches |
+| Certificate expiry | expired, or not valid yet | expires within 30 days, or within a third of its lifespan if that is shorter (a 6-day certificate turns orange 2 days before expiry): "expires in N days" | valid, with the days left |
+| Certificate lifespan | | more than 366 days (Mozilla Intermediate maximum) | 366 days or less (Mozilla recommends 90) |
+| Certificate key | RSA under 2048 bits, elliptic curves under 224 bits (e.g. P-192), DSA | another curve (e.g. P-224, P-521), Ed25519/Ed448 | ECDSA P-256 or P-384, RSA 2048 bits or more |
+| Certificate signature | MD5 or SHA-1 (including the older OIW identifiers and RSA-PSS with SHA-1) | strong but not in Mozilla's list (e.g. sha384WithRSAEncryption, RSA-PSS with SHA-256), or not recognised | sha256WithRSAEncryption, ecdsa-with-SHA256/384/512 |
 | Server software in response headers | `Server`, `X-Powered-By`, `X-AspNet-Version` or `X-AspNetMvc-Version` contains a version number | a recognised product name (e.g. `WSO2 Carbon Server`, `ballerina`, `nginx`), or any `X-Powered-By` / `X-AspNet*` header | no such header, or a generic `Server` value. On a 502, 503 or 504 response this is reported as **unknown** instead |
 
-The baseline is [Mozilla Server Side TLS 6.0](https://docs.tlsref.org/server-side-tls.html), Intermediate profile ([JSON](https://data.tlsref.org/guidelines/6.0.json)): TLS 1.2 and 1.3; for TLS 1.2 only ECDHE suites with AES-GCM or ChaCha20-Poly1305; key exchange groups X25519MLKEM768, x25519, secp256r1 and secp384r1; the client chooses the cipher. Its constants are in `tlsscan/constants.py` (`MOZILLA_*`). Two orange checks are stricter than Mozilla's wording, which simply leaves these suites out of its lists: CBC and suites without forward secrecy.
+The baseline is [Mozilla Server Side TLS 6.0](https://docs.tlsref.org/server-side-tls.html), Intermediate profile ([JSON](https://data.tlsref.org/guidelines/6.0.json)): 
+
+- TLS 1.2 and 1.3; for TLS 1.2 only ECDHE suites with AES-GCM or ChaCha20-Poly1305; key exchange groups X25519MLKEM768, x25519, secp256r1 and secp384r1; the client chooses the cipher. Its constants are in `tlsscan/constants.py` (`MOZILLA_*`). 
+- Two orange checks are stricter than Mozilla's wording, which simply leaves these suites out of its lists: CBC and suites without [forward secrecy](https://en.wikipedia.org/wiki/Forward_secrecy#). 
+- The certificate checks follow the profile's `certificate_types`, `certificate_curves`, `rsa_key_size`, `certificate_signatures` and `maximum_certificate_lifespan`; the 30-day expiry countdown is `CERT_EXPIRY_WARN_DAYS`, next to them in `tlsscan/constants.py`, shortened to a third of the lifespan for short-lived certificates.
 
 The rules live in `tlsscan/findings.py`, one small function each, so thresholds and wording are easy to change.
 
@@ -130,7 +187,9 @@ The rules live in `tlsscan/findings.py`, one small function each, so thresholds 
 
 - **DH size**: when DHE suites are accepted, the handshake is read up to the ServerKeyExchange to measure the prime.
 
-- **Response headers**: one HTTPS `GET /` (certificate not verified, redirects not followed). Only the response head is read, and only the four headers above are kept, so cookies and page content never reach the report. Header values and the status line come from the server, so before any report sees them, non-printable characters become visible `\xNN` escapes and each value is cut to 200 characters (at most 16 such headers are kept). 
+- **Certificate**: two handshakes with Python's `ssl` module, using the same protocol and cipher settings as the header check, so a legacy-only server can be checked too. The first verifies nothing: it fetches the server certificate, which tlsscan parses itself (a small DER reader in `tlsscan/x509.py`, no third-party code). The second verifies the chain against the system CA store, or `--cafile`, with host-name checking off: tlsscan matches the host name itself (subjectAltName only, wildcards covering exactly one label, RFC 9525). OpenSSL checks validity dates after it has built and trusted the chain, and uses the same error for an expired server certificate and an expired CA certificate. So a date error while the server's own certificate is within its dates means an intermediate or root has expired (red), and an expired server certificate on a trusted chain counts as trusted, its expiry being reported once, by the expiry check. A server that requires a client certificate aborts both handshakes: up to TLS 1.2 its certificate is sent unencrypted before that point, so tlsscan reads it from the raw handshake messages, runs the other checks on it, and reports trust as **unknown**. A `--cafile` that holds no certificate stops the scan with exit code 3. If Python has no CA certificates at all (a python.org macOS build before "Install Certificates.command", or a minimal container), trust is reported as **unknown** rather than red, except for a self-signed server certificate, which no CA store would trust. Names from the certificate are cleaned like the response headers below, except that subjectAltName DNS names are cut at 255 characters rather than 200, so that no valid name is shortened before it is matched. Expiry is counted from the start of the scan.
+
+- **Response headers**: for `https://` and `wss://` targets only, one HTTPS `GET /` (certificate not verified, redirects not followed). Only the response head is read, and only the four headers above are kept, so cookies and page content never reach the report. Header values and the status line come from the server, so before any report sees them, non-printable characters become visible `\xNN` escapes and each value is cut to 200 characters (at most 16 such headers are kept). 
 
   This stops a hostile server or proxy from sending terminal escape sequences that retitle the terminal or overwrite report lines. Removing the `Server` header and setting it to a generic value are both green. A 502, 503 or 504 response is a gateway error (RFC 9110): a proxy answered because the application did not, so a missing or generic header proves nothing and the result is reported as unknown, in a separate section that does not change the verdict. A product name or version on such a response is still reported. If the HTTPS request fails, or the port does not answer HTTP, the result is also unknown. CDN values such as `cloudflare` are not product names in this sense and stay green. The list of recognised products is `_PRODUCT_RE` in `tlsscan/findings.py`.
 
@@ -140,10 +199,12 @@ The rules live in `tlsscan/findings.py`, one small function each, so thresholds 
 
 ## Limitations
 
-- (Coming soon) No certificate checks (chain, expiry, hostname, key type and size, lifetime), and no HSTS or OCSP stapling checks, though Mozilla's profile covers those. It only tests what is negotiated.
+- Only one certificate is checked: the one the server picks for Python's ClientHello. A server with both an RSA and an ECDSA certificate shows one of them. The intermediate certificates are used to verify the chain, but their own keys, signatures and dates are not checked.
+- No revocation (OCSP, CRL), OCSP stapling, Certificate Transparency or HSTS checks yet, though Mozilla's profile covers stapling and HSTS.
+- Chain trust depends on Python's CA store, which may differ from the stores of browsers and other clients.
 - The server's preferred order of key exchange groups is not measured; each group is probed on its own.
 - The header check sees only the response to `GET /` on the scanned port. Behind a load balancer or CDN, that is the front end's header; error pages, other paths and the backend are not checked.
-- No SSLv2, STARTTLS (SMTP/IMAP/etc.), or vulnerability probes such as Heartbleed or ROBOT. You can use [testssh](https://testssl.sh) for that.
+- No SSLv2, STARTTLS (explicit FTPS, SMTP, IMAP, LDAP and so on: see [Targets](#targets)), or vulnerability probes such as Heartbleed or ROBOT. You can use [testssh](https://testssl.sh) for that.
 - PSK, SRP and Kerberos suites (which need client credentials or tickets) and GOST suites (which need GOST server keys) are not tested.
 - Results reflect one IP address from one vantage point. Behind a load balancer, other backends may be configured differently.
 - Only scan servers you own or are authorised to test.
@@ -160,11 +221,20 @@ Where to put the folder depends on the client (each one documents its own skills
 
 ## Development
 
+This tool was entirely developed using Claude Code. Why deny it. But:
+
+- Architecture was carefully crafted to be extensible (KB and new tests). It should be easy for anyone to extend this tool. 
+- KB only contains verified, referenced information (i.e. not assumed from the models memory)
+- Every addition to the code has gone through several code reviews and security reviews, using different sessions and models (and each review found something...) 
+- Skills are built in such as way that all actions must be approved. If you want the agent to be autonomous, you can edit the skill, but be careful depending on the system you're editing. Better approve than blindy trust configuration changes in a critical system. In any case, agent is instructed to always take a backup (do verify!)
+
+#### Running Unit Tests
+
 ```sh
 .venv/bin/python -m unittest discover tests
 ```
 
-Unit tests cover ClientHello encoding, ServerHello / HelloRetryRequest / alert parsing, cipher classification, every findings rule, the three renderers, and the knowledge base. Knowledge-base tests check that every built-in file validates, that each WSO2 product has a fix for every actionable finding, and cover override order, `extends`, component selection, error messages and HTML escaping. Skill tests check the frontmatter and size limits of the Agent Skills specification, and that the skill's references match the tool (every finding id, and the product and component ids). Compare tests cover baseline loading and the classification of changes. They need no network.
+Unit tests cover ClientHello encoding, ServerHello / HelloRetryRequest / alert parsing, cipher classification, certificate parsing (certificates built in the test, plus truncated and corrupted ones) and host-name matching, every findings rule, the three renderers, and the knowledge base. One certificate test starts a local TLS server with a throwaway self-signed certificate; it needs the `openssl` command and is skipped without it. Knowledge-base tests check that every built-in file validates, that each WSO2 product has a fix for every actionable finding, and cover override order, `extends`, component selection, error messages and HTML escaping. Skill tests check the frontmatter and size limits of the Agent Skills specification, and that the skill's references match the tool (every finding id, and the product and component ids). Compare tests cover baseline loading and the classification of changes. They need no network: the local TLS server listens on 127.0.0.1.
 
 ## License
 

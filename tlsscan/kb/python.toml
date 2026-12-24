@@ -8,7 +8,7 @@
 id = "python"
 name = "Python programs (ssl module: http.server, uvicorn, gunicorn and others)"
 versions = "Python 3.10+, OpenSSL 3.x"
-reviewed = "2026-12-23"
+reviewed = "2026-12-24"
 description = "Settings follow Mozilla Server Side TLS 6.0, Intermediate profile."
 docs = [
   "https://docs.python.org/3/library/ssl.html",
@@ -200,3 +200,50 @@ applies_to = "gunicorn"
 steps = "gunicorn sends \"Server: gunicorn\" (no version) on every response, and its settings have no option to change it. If gunicorn sits behind nginx, nginx does not pass the upstream Server header by default; apply the nginx entry's Server-header fix for nginx's own header. With HAProxy in front, use http-response del-header Server."
 source = "https://github.com/benoitc/gunicorn/blob/master/gunicorn/http/wsgi.py"
 notes = "From gunicorn's source (27.0.1): SERVER = \"gunicorn\" in gunicorn/__init__.py, and the response writes \"Server: %s\" with it in gunicorn/http/wsgi.py. No setting for it in gunicorn/config.py. nginx: https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_hide_header . HAProxy: https://www.haproxy.com/documentation/haproxy-configuration-tutorials/proxying-essentials/http-rewrites/"
+
+[[fixes]]
+id = "py-cert-chain"
+component = "stdlib"
+findings = ["cert-trust", "cert-hostname", "cert-expiry", "cert-lifespan", "cert-key",
+            "cert-signature"]
+title = "Load the CA-signed certificate with its intermediates into the SSLContext"
+file = "The module that creates the ssl.SSLContext"
+steps = "Put the server certificate and its intermediate certificates in one PEM file, server certificate first, and load it together with the private key. Restart the program. What to ask the CA for: every host name clients use, in subjectAltName; an ECDSA P-256 key (recommended) or RSA of 2048 bits or more; a SHA-256 signature; a lifespan of at most 366 days (90 recommended)."
+snippet = '''
+context.load_cert_chain(certfile="fullchain.pem", keyfile="privkey.pem")
+'''
+lang = "python"
+source = "https://docs.python.org/3/library/ssl.html#ssl.SSLContext.load_cert_chain"
+notes = "From the Python docs: certfile must be a single PEM file \"containing the certificate as well as any number of CA certificates needed to establish the certificate's authenticity\"; keyfile points to the private key, and password may be a callable that returns the key's passphrase. Mozilla Server Side TLS 6.0 Intermediate: certificate type ECDSA (P-256) recommended, or RSA (2048 bits); lifespan 90 days (recommended) to 366 days; \"90 days is the recommended maximum certificate lifespan, to encourage certificate issuance automation\" (https://docs.tlsref.org/server-side-tls.html)."
+
+[[fixes]]
+id = "uvicorn-cert"
+component = "uvicorn"
+findings = ["cert-trust", "cert-hostname", "cert-expiry", "cert-lifespan", "cert-key",
+            "cert-signature"]
+title = "uvicorn: serve the CA-signed certificate chain with --ssl-certfile and --ssl-keyfile"
+file = "The uvicorn command line, or the ssl_certfile / ssl_keyfile arguments of uvicorn.run()"
+steps = "Put the server certificate and its intermediates in one PEM file, server certificate first, and pass it with the key. Restart uvicorn. What to ask the CA for: every host name clients use, in subjectAltName; an ECDSA P-256 key (recommended) or RSA of 2048 bits or more; a SHA-256 signature; a lifespan of at most 366 days (90 recommended)."
+snippet = '''
+uvicorn main:app --host 0.0.0.0 --port 8443 \
+    --ssl-certfile fullchain.pem --ssl-keyfile privkey.pem
+'''
+lang = "shell"
+source = "https://uvicorn.dev/settings/#https"
+notes = "The settings page lists --ssl-keyfile, --ssl-keyfile-password, --ssl-certfile and --ssl-ca-certs, but does not describe the file contents; uvicorn's default SSL context passes the files to SSLContext.load_cert_chain, whose PEM file holds the certificate followed by its CA certificates (https://docs.python.org/3/library/ssl.html#ssl.SSLContext.load_cert_chain). With the ssl_context_factory launcher from the uvicorn TLS fix, keep ssl_certfile / ssl_keyfile there. Mozilla Server Side TLS 6.0 Intermediate: certificate type ECDSA (P-256) recommended, or RSA (2048 bits); lifespan 90 days (recommended) to 366 days; \"90 days is the recommended maximum certificate lifespan, to encourage certificate issuance automation\" (https://docs.tlsref.org/server-side-tls.html)."
+
+[[fixes]]
+id = "gunicorn-cert"
+component = "gunicorn"
+findings = ["cert-trust", "cert-hostname", "cert-expiry", "cert-lifespan", "cert-key",
+            "cert-signature"]
+title = "gunicorn: serve the CA-signed certificate chain with certfile and keyfile"
+file = "gunicorn.conf.py, or the --certfile / --keyfile command-line options"
+steps = "Put the server certificate and its intermediates in one PEM file, server certificate first, and set both settings. Restart gunicorn. What to ask the CA for: every host name clients use, in subjectAltName; an ECDSA P-256 key (recommended) or RSA of 2048 bits or more; a SHA-256 signature; a lifespan of at most 366 days (90 recommended)."
+snippet = '''
+certfile = "fullchain.pem"
+keyfile = "privkey.pem"
+'''
+lang = "python"
+source = "https://github.com/benoitc/gunicorn/blob/master/gunicorn/config.py"
+notes = "config.py defines the settings certfile (--certfile, \"SSL certificate file\") and keyfile (--keyfile, \"SSL key file\") in the SSL section. gunicorn builds its context with Python's ssl module, whose load_cert_chain takes the certificate followed by its CA certificates in one PEM file (https://docs.python.org/3/library/ssl.html#ssl.SSLContext.load_cert_chain). Mozilla Server Side TLS 6.0 Intermediate: certificate type ECDSA (P-256) recommended, or RSA (2048 bits); lifespan 90 days (recommended) to 366 days; \"90 days is the recommended maximum certificate lifespan, to encourage certificate issuance automation\" (https://docs.tlsref.org/server-side-tls.html)."

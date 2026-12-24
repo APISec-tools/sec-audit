@@ -2,7 +2,7 @@
 id = "apache-httpd"
 name = "Apache HTTP Server (mod_ssl)"
 versions = "2.4 with OpenSSL 3.x"
-reviewed = "2026-12-23"
+reviewed = "2026-12-24"
 description = "Settings follow Mozilla Server Side TLS 6.0, Intermediate profile."
 docs = [
   "https://httpd.apache.org/docs/2.4/mod/mod_ssl.html",
@@ -79,3 +79,18 @@ Header unset X-Powered-By
 lang = "apache"
 source = "https://httpd.apache.org/docs/2.4/mod/core.html#servertokens"
 notes = "Header unset needs mod_headers (https://httpd.apache.org/docs/2.4/mod/mod_headers.html). SecServerSignature, which needs ServerTokens Full: https://github.com/owasp-modsecurity/ModSecurity/wiki/Reference-Manual-(v2.x)#secserversignature . PHP: https://www.php.net/manual/en/ini.core.php#ini.expose-php . The httpd ServerTokens documentation itself says that disabling the Server header does nothing to make the server more secure."
+
+[[fixes]]
+id = "httpd-cert"
+findings = ["cert-trust", "cert-hostname", "cert-expiry", "cert-lifespan", "cert-key",
+            "cert-signature"]
+title = "Serve a CA-signed certificate with its intermediates (SSLCertificateFile)"
+file = "ssl.conf or the VirtualHost"
+steps = "Put the server certificate and the intermediate CA certificates in one PEM file, sorted from leaf to root, and point SSLCertificateFile at it. Run `apachectl configtest` and reload. What to ask the CA for: every host name clients use, in subjectAltName; an ECDSA P-256 key (recommended) or RSA of 2048 bits or more; a SHA-256 signature; a lifespan of at most 366 days (90 recommended)."
+snippet = '''
+SSLCertificateFile    /etc/httpd/tls/fullchain.pem
+SSLCertificateKeyFile /etc/httpd/tls/privkey.pem
+'''
+lang = "apache"
+source = "https://httpd.apache.org/docs/2.4/mod/mod_ssl.html#sslcertificatefile"
+notes = "From the mod_ssl docs: the file may include intermediate CA certificates, sorted from leaf to root, since httpd 2.4.8, which makes SSLCertificateChainFile obsolete. SSLCertificateFile and SSLCertificateKeyFile can each be given several times (in matching pairs) to serve certificates of different algorithms; tlsscan checks only the certificate it is served. Mozilla Server Side TLS 6.0 Intermediate: certificate type ECDSA (P-256) recommended, or RSA (2048 bits); lifespan 90 days (recommended) to 366 days; \"90 days is the recommended maximum certificate lifespan, to encourage certificate issuance automation\" (https://docs.tlsref.org/server-side-tls.html)."
