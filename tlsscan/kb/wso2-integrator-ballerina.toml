@@ -73,3 +73,40 @@ listener http:Listener securedEP = new (9443, secureSocket = {
 lang = "ballerina"
 source = "https://github.com/ballerina-platform/module-ballerina-http/blob/master/ballerina/http_service_endpoint.bal"
 notes = "In http_service_endpoint.bal, ListenerSecureSocket.key is crypto:KeyStore|CertKey, and CertKey has certFile (\"A file containing the certificate\"), keyFile (\"A file containing the private key in PKCS8 format\") and an optional keyPassword. The source does not say whether certFile may hold intermediates: rescan and check that cert-trust is green; if it reports a missing intermediate, use a crypto:KeyStore that holds the full chain instead. Keep the protocol and ciphers settings from the listener TLS fix in the same secureSocket. Mozilla Server Side TLS 6.0 Intermediate: certificate type ECDSA (P-256) recommended, or RSA (2048 bits); lifespan 90 days (recommended) to 366 days; \"90 days is the recommended maximum certificate lifespan, to encourage certificate issuance automation\" (https://docs.tlsref.org/server-side-tls.html)."
+
+[[fixes]]
+id = "bal-renegotiation-compression"
+findings = ["renegotiation", "compression"]
+title = "The listener's TLS (BoringSSL) always signals secure renegotiation and never compresses"
+steps = "The ballerina/http listener uses BoringSSL through netty-tcnative. BoringSSL sends renegotiation_info in every TLS 1.2 (or older) ServerHello and supports only null compression, so the listener does not cause these findings. If tlsscan reports one on the listener's port, something else terminates TLS there, such as a load balancer or a TLS proxy: fix it there."
+source = "https://github.com/google/boringssl/blob/main/ssl/handshake_server.cc"
+notes = "BoringSSL source (main branch, read 2026-12-24): handshake_server.cc says \"Only null compression is supported\" and writes compression 0 in its ServerHello; in extensions.cc, ext_ri_add_serverhello adds an empty renegotiation_info for every version below TLS 1.3 (https://github.com/google/boringssl/blob/main/ssl/extensions.cc). PORTING.md: BoringSSL has \"no support for renegotiation as a server\" (https://github.com/google/boringssl/blob/main/PORTING.md). That ballerina/http ships netty-tcnative-boringssl-static is noted at the top of this file. The conclusion that the cause is in front of the listener is inferred, not tested."
+
+[[fixes]]
+id = "bal-hsts"
+findings = ["hsts"]
+title = "Add Strict-Transport-Security in a ResponseInterceptor"
+file = "The .bal file that declares the service"
+steps = "Make the service an http:InterceptableService whose createInterceptors() returns a ResponseInterceptor that sets the header, then rebuild and redeploy. Interceptors engaged this way run for that service only: add it to every service browsers reach, including the one on the base path / that tlsscan requests. First make sure the certificate is trusted by browsers, and try a short max-age such as 300 first."
+snippet = '''
+service class HstsInterceptor {
+    *http:ResponseInterceptor;
+
+    remote function interceptResponse(http:RequestContext ctx, http:Response res)
+            returns http:NextService|error? {
+        res.setHeader("Strict-Transport-Security", "max-age=63072000");
+        return ctx.next();
+    }
+}
+
+service http:InterceptableService / on securedEP {
+    public function createInterceptors() returns HstsInterceptor {
+        return new HstsInterceptor();
+    }
+
+    // your resource functions
+}
+'''
+lang = "ballerina"
+source = "https://github.com/ballerina-platform/ballerina-distribution/blob/master/examples/http-response-interceptor/http_response_interceptor.bal"
+notes = "From the http-response-interceptor example (read 2026-12-24): interceptResponse \"will be executed for all the responses\", res.setHeader sets a header, and the interceptors of an http:InterceptableService \"will be executed only for this particular service\". Not tested: whether the interceptor also runs for a 404 to a path no resource matches, or for a response built by an error interceptor. Rescan to check. max-age 63072000 (2 years) is Mozilla's hsts_min_age (https://data.tlsref.org/guidelines/6.0.json)."

@@ -20,7 +20,7 @@ def scan(info=None, **check):
              groups={0x11EC: True}, weak_first={TLS12: 0xC02F})
     if info is None:
         info = good(r.started)
-    r.cert = CertCheck(info=info, **{"trusted": True, **check})
+    r.cert = CertCheck(info=info, **{"trusted": True, "intermediates_checked": True, **check})
     return r
 
 
@@ -425,6 +425,121 @@ class ThirdReviewRegressionTests(unittest.TestCase):
         self.assertEqual(len(set(columns.values())), 1, columns)
 
 
+class RsaExponentRuleTests(unittest.TestCase):
+    def key(self, exponent, bits=2048):
+        r = scan(info=parse_certificate(b.certificate(key=b.spki("rsa", bits, exponent=exponent))))
+        return r, cert_findings(r)["cert-key"]
+
+    def test_exponent_one_is_red(self):
+        r, f = self.key(1)
+        self.assertEqual(f.severity, Severity.MUST)
+        self.assertIn("exponent 1", f.title)
+        self.assertIn("anyone can forge", f.detail)
+        self.assertEqual(verdict(evaluate(r)), Severity.MUST)
+
+    def test_invalid_exponents_are_red(self):
+        for e in (0, -3, 2, 65536):
+            with self.subTest(e=e):
+                f = self.key(e)[1]
+                self.assertEqual(f.severity, Severity.MUST)
+                self.assertIn("RFC 8017", f.detail)
+                self.assertNotIn("forge", f.detail)
+
+    def test_usual_and_unknown_exponents_stay_green(self):
+        for e in (65537, 3, 1 << 64 | 1):  # the last is too big to store: unknown
+            with self.subTest(e=e):
+                self.assertEqual(self.key(e)[1].severity, Severity.OK)
+
+    def test_invalid_exponents_too_big_to_store_are_red(self):
+        for e in (1 << 64, 1 << 20000, -(1 << 64) - 1):
+            with self.subTest(bits=e.bit_length()):
+                r, f = self.key(e)
+                self.assertEqual(f.severity, Severity.MUST)
+                self.assertIn("invalid public exponent of over 64 bits", f.title)
+                json.dumps(to_json(r, evaluate(r)))
+
+    def test_exponent_one_on_a_short_key_names_the_exponent(self):
+        self.assertIn("exponent 1", self.key(1, bits=1024)[1].title)
+
+    def test_exponent_in_reports(self):
+        r, _ = self.key(65537)
+        findings = evaluate(r)
+        self.assertEqual(to_json(r, findings)["certificate"]["key_exponent"], 65537)
+        self.assertIn("RSA 2048 bits, exponent 65537", render_text(r, findings, colour=False))
+        r, _ = self.key(1 << 20000)
+        self.assertIsNone(to_json(r, evaluate(r))["certificate"]["key_exponent"])
+        json.dumps(to_json(r, evaluate(r)))
+
+
+def intermediate(**kw):
+    """A CA certificate between the server's and the root: RSA 2048, SHA-256."""
+    return parse_certificate(b.certificate(cn=kw.pop("cn", "Test Intermediate CA"),
+                                           san_dns=(), **kw))
+
+
+class IntermediateCertificateTests(unittest.TestCase):
+    def findings(self, *cas, leaf=None):
+        return cert_findings(scan(info=leaf, intermediates=list(cas)))
+
+    def test_sha1_intermediate_is_red(self):
+        f = self.findings(intermediate(sig=b.SHA1_RSA))["cert-signature"]
+        self.assertEqual(f.severity, Severity.MUST)
+        self.assertIn("Intermediate certificate signed with a broken hash", f.title)
+        self.assertIn("Intermediate certificate: CN=Test Intermediate CA", f.evidence)
+        self.assertIn("intermediate certificate your CA issues now", f.fix)
+        self.assertNotIn("Get a new certificate", f.fix)  # the server's own can stay
+
+    def test_weak_intermediate_key_is_red(self):
+        for key, title in ((b.spki("rsa", 1024), "Weak key in an intermediate certificate"),
+                           (b.spki("rsa", exponent=1), "public exponent 1")):
+            with self.subTest(title):
+                f = self.findings(intermediate(key=key))["cert-key"]
+                self.assertEqual(f.severity, Severity.MUST)
+                self.assertIn(title, f.title)
+                self.assertIn("Intermediate certificate: CN=Test Intermediate CA", f.evidence)
+
+    def test_mozilla_leaf_lists_do_not_apply_to_cas(self):
+        """sha384WithRSAEncryption and RSA 4096 are normal for CAs: green."""
+        f = self.findings(intermediate(sig=b.SHA384_RSA, key=b.spki("rsa", 4096)),
+                          intermediate(key=b.spki("ec", curve=b.P521), sig=b.ECDSA_SHA384))
+        self.assertEqual(f["cert-signature"].severity, Severity.OK)
+        self.assertEqual(f["cert-key"].severity, Severity.OK)
+
+    def test_red_intermediate_wins_over_an_orange_leaf(self):
+        leaf = replace(good(scan().started), sig_alg="sha384WithRSAEncryption")
+        f = self.findings(intermediate(sig=b.SHA1_RSA), leaf=leaf)["cert-signature"]
+        self.assertEqual(f.severity, Severity.MUST)
+        self.assertIn("Intermediate", f.title)
+
+    def test_red_leaf_and_intermediate_report_both(self):
+        leaf = replace(good(scan().started), sig_alg="sha1WithRSAEncryption")
+        f = self.findings(intermediate(sig=b.SHA1_RSA), leaf=leaf)["cert-signature"]
+        self.assertEqual(f.severity, Severity.MUST)
+        self.assertTrue(f.title.startswith("Certificate signed with a broken hash"))
+        self.assertIn("Intermediate certificate: CN=Test Intermediate CA", f.evidence)
+        self.assertIn("Get a new certificate", f.fix)
+        self.assertIn("intermediate certificate your CA issues now", f.fix)
+
+    def test_several_bad_intermediates_are_counted(self):
+        f = self.findings(intermediate(sig=b.SHA1_RSA, cn="A"),
+                          intermediate(sig=b.SHA1_RSA, cn="B"))["cert-signature"]
+        self.assertIn("(and 1 more)", f.title)
+        self.assertIn("Intermediate certificate: CN=B", f.evidence)
+
+    def test_reports_list_intermediates_and_notes(self):
+        r = scan(intermediates=[intermediate(sig=b.SHA1_RSA)],
+                 chain_notes=["an intermediate certificate could not be read (truncated), "
+                              "so it was not checked"])
+        findings = evaluate(r)
+        text = render_text(r, findings, colour=False)
+        self.assertIn("CN=Test Intermediate CA  (RSA 2048 bits, sha1WithRSAEncryption)", text)
+        self.assertIn("could not be read", text)
+        j = to_json(r, findings)["certificate"]
+        self.assertEqual(j["intermediates"][0]["signature_algorithm"], "sha1WithRSAEncryption")
+        self.assertEqual(len(j["chain_notes"]), 1)
+        self.assertIn("Test Intermediate CA", render_html(r, findings))
+
+
 class CertificateRenderTests(unittest.TestCase):
     def test_details_in_every_renderer(self):
         r = scan()
@@ -465,3 +580,267 @@ class CertificateRenderTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FourthReviewRegressionTests(unittest.TestCase):
+    """Intermediates that went unchecked must not pass for checked ones."""
+
+    CAVEAT = "the intermediate certificates were not checked"
+
+    def test_green_and_orange_results_say_the_intermediates_were_not_checked(self):
+        orange = replace(good(scan().started), sig_alg="sha384WithRSAEncryption")
+        for info, colour in ((None, Severity.OK), (orange, Severity.COULD)):
+            with self.subTest(colour):
+                f = cert_findings(scan(info=info, intermediates_checked=False))
+                self.assertEqual(f["cert-signature"].severity, colour)
+                self.assertIn(self.CAVEAT, f["cert-signature"].detail)
+                self.assertIn(self.CAVEAT, f["cert-key"].detail)
+                checked = cert_findings(scan(info=info))
+                self.assertNotIn(self.CAVEAT, checked["cert-signature"].detail)
+                self.assertNotIn(self.CAVEAT, checked["cert-key"].detail)
+
+    def test_a_red_result_needs_no_caveat(self):
+        leaf = replace(good(scan().started), sig_alg="sha1WithRSAEncryption")
+        f = cert_findings(scan(info=leaf, intermediates_checked=False))["cert-signature"]
+        self.assertEqual(f.severity, Severity.MUST)
+        self.assertNotIn(self.CAVEAT, f.detail)
+
+    def compare(self, now, ca_sig=b.SHA1_RSA):
+        """A baseline that saw a weak intermediate, compared with the scan `now`."""
+        before = scan(intermediates=[intermediate(sig=ca_sig)])
+        old = to_json(before, evaluate(before))
+        return compare(old, "before.json", now, evaluate(now))
+
+    def test_compare_does_not_call_an_unchecked_intermediate_fixed(self):
+        cmp = self.compare(scan(intermediates_checked=False))
+        self.assertEqual(cmp.fixed, [])
+        [ch] = cmp.not_rechecked
+        self.assertEqual((ch.id, ch.before, ch.after), ("cert-signature", "red", None))
+        self.assertIn("Intermediate certificate signed with a broken hash", ch.title)
+
+    def test_compare_calls_a_checked_chain_fixed(self):
+        cmp = self.compare(scan())
+        self.assertEqual([c.id for c in cmp.fixed], ["cert-signature"])
+        self.assertEqual(cmp.not_rechecked, [])
+
+    def test_compare_keeps_a_red_result_without_the_intermediates(self):
+        leaf = replace(good(scan().started), sig_alg="sha1WithRSAEncryption")
+        cmp = self.compare(scan(info=leaf, intermediates_checked=False))
+        self.assertEqual([c.id for c in cmp.unchanged], ["cert-signature"])
+        self.assertEqual(cmp.not_rechecked, [])
+
+    def test_json_says_whether_the_intermediates_were_checked(self):
+        for checked in (True, False):
+            r = scan(intermediates_checked=checked)
+            self.assertIs(to_json(r, evaluate(r))["certificate"]["intermediates_checked"],
+                          checked)
+
+
+class FifthReviewRegressionTests(unittest.TestCase):
+    """A baseline that could not check its intermediates did not see their problems:
+    finding one now is a new check, not a regression."""
+
+    SHA1_CA = staticmethod(lambda: intermediate(sig=b.SHA1_RSA))
+
+    def compare(self, before, now, edit=None):
+        old = to_json(before, evaluate(before))
+        if edit:
+            edit(old)
+        return compare(old, "before.json", now, evaluate(now))
+
+    @staticmethod
+    def lists(cmp):
+        return {name: [c.id for c in getattr(cmp, name)] for name in ("worse", "new_checks")
+                if getattr(cmp, name)}
+
+    def test_renewed_certificate_on_a_weak_chain_is_a_new_check(self):
+        """The review's case: an expired certificate hid the SHA-1 intermediate, then
+        a renewal let the chain be read."""
+        expired = scan(intermediates_checked=False)
+        renewed = scan(intermediates=[self.SHA1_CA()])
+        cmp = self.compare(expired, renewed)
+        self.assertEqual(self.lists(cmp), {"new_checks": ["cert-signature"]})
+        [ch] = cmp.new_checks
+        self.assertEqual((ch.before, ch.after), ("green", "red"))
+
+    def test_server_certificate_that_got_worse_stays_worse(self):
+        sha1_leaf = replace(good(scan().started), sig_alg="sha1WithRSAEncryption")
+        for cas in ([], [self.SHA1_CA()]):
+            with self.subTest(intermediates=len(cas)):
+                cmp = self.compare(scan(intermediates_checked=False),
+                                   scan(info=sha1_leaf, intermediates=cas))
+                self.assertEqual(self.lists(cmp), {"worse": ["cert-signature"]})
+
+    def test_orange_server_certificate_and_a_red_intermediate_is_a_new_check(self):
+        orange = replace(good(scan().started), sig_alg="sha384WithRSAEncryption")
+        cmp = self.compare(scan(info=orange, intermediates_checked=False),
+                           scan(info=orange, intermediates=[self.SHA1_CA()]))
+        self.assertEqual(self.lists(cmp), {"new_checks": ["cert-signature"]})
+
+    def test_a_baseline_that_checked_its_chain_sees_a_regression(self):
+        cmp = self.compare(scan(), scan(intermediates=[self.SHA1_CA()]))
+        self.assertEqual(self.lists(cmp), {"worse": ["cert-signature"]})
+
+    def test_only_an_explicit_true_says_the_baseline_saw_its_chain(self):
+        """Sixth review: reports from the previous tlsscan have no such field and never
+        checked intermediates, so an upgrade must not look like a server regression
+        (the skill would propose restoring backups). Anything but `true` counts as
+        not checked, so a malformed value cannot turn an old problem into a
+        regression either."""
+        def drop(old):
+            old["certificate"].pop("intermediates_checked")
+        edits = {"older tlsscan": drop,
+                 "string": lambda old: old["certificate"].update(intermediates_checked="true"),
+                 "null": lambda old: old["certificate"].update(intermediates_checked=None),
+                 "certificate not an object": lambda old: old.update(certificate=["x"])}
+        for name, edit in edits.items():
+            with self.subTest(name):
+                cmp = self.compare(scan(), scan(intermediates=[self.SHA1_CA()]), edit)
+                self.assertEqual(self.lists(cmp), {"new_checks": ["cert-signature"]})
+
+    def test_other_findings_are_unaffected(self):
+        cmp = self.compare(scan(intermediates_checked=False),
+                           scan(trusted=False, verify_code=20, intermediates_checked=False,
+                                verify_message="unable to get local issuer certificate"))
+        self.assertEqual(self.lists(cmp), {"worse": ["cert-trust"]})
+
+    def test_expired_chain_note_reads_as_one_sentence(self):
+        from tlsscan.scanner import _unchecked_chain_note
+        note = _unchecked_chain_note(CertCheck(trusted=True))
+        self.assertEqual(note.count(", so "), 1)
+        self.assertIn("outside its validity dates", note)
+
+
+class SixthReviewRegressionTests(unittest.TestCase):
+    def compare(self, before, now, edit=None):
+        old = to_json(before, evaluate(before))
+        if edit:
+            edit(old)
+        return compare(old, "before.json", now, evaluate(now))
+
+    @staticmethod
+    def lists(cmp):
+        names = ("fixed", "improved", "unchanged", "worse", "not_rechecked", "new_checks")
+        return {n: [c.id for c in getattr(cmp, n)] for n in names if getattr(cmp, n)}
+
+    # 1. The trust anchor's key counts; its signature does not.
+
+    def test_weak_trust_anchor_key_is_red(self):
+        root = intermediate(cn="Weak Root", key=b.spki("rsa", 1024), sig=b.SHA1_RSA)
+        f = cert_findings(scan(trust_anchor=root))
+        key = f["cert-key"]
+        self.assertEqual(key.severity, Severity.MUST)
+        self.assertEqual(key.title, "Weak key in the trust anchor: RSA 1024 bits")
+        self.assertIn("Trust anchor: CN=Weak Root", key.evidence)
+        self.assertIn("Replace the trust anchor", key.fix)
+        self.assertNotIn("Install the intermediate", key.fix)
+        # A root's own SHA-1 self-signature is not relied on by anyone.
+        self.assertEqual(f["cert-signature"].severity, Severity.OK)
+
+    def test_weak_intermediate_and_anchor_give_both_fixes(self):
+        root = intermediate(cn="Weak Root", key=b.spki("rsa", 1024))
+        ca = intermediate(key=b.spki("rsa", 1024))
+        key = cert_findings(scan(intermediates=[ca], trust_anchor=root))["cert-key"]
+        self.assertIn("intermediate certificate", key.title)
+        self.assertIn("(and 1 more)", key.title)
+        self.assertIn("Install the intermediate", key.fix)
+        self.assertIn("Replace the trust anchor", key.fix)
+
+    def test_strong_trust_anchor_is_shown_and_green(self):
+        r = scan(trust_anchor=intermediate(cn="Good Root"))
+        self.assertEqual(cert_findings(r)["cert-key"].severity, Severity.OK)
+        anchor = to_json(r, evaluate(r))["certificate"]["trust_anchor"]
+        self.assertEqual((anchor["subject"], anchor["key_bits"]), ("CN=Good Root", 2048))
+        self.assertIn("Trust anchor", render_text(r, evaluate(r), colour=False))
+        self.assertIsNone(to_json(scan(), evaluate(scan()))["certificate"]["trust_anchor"])
+
+    # 3. A real fix of the server's own certificate on an unverified chain.
+
+    def test_fix_on_an_unverified_chain_is_fixed_when_the_baseline_saw_no_ca(self):
+        weak = replace(good(scan().started), key_type="RSA", key_bits=1024, curve=None)
+        strong = replace(weak, key_bits=2048)
+        untrusted = {"trusted": False, "verify_code": 20, "intermediates_checked": False}
+        cmp = self.compare(scan(info=weak, **untrusted), scan(info=strong, **untrusted))
+        self.assertEqual(self.lists(cmp), {"fixed": ["cert-key"], "unchanged": ["cert-trust"]})
+
+    def test_orange_baseline_comes_from_the_server_certificate(self):
+        orange = replace(good(scan().started), sig_alg="sha384WithRSAEncryption")
+        cmp = self.compare(scan(info=orange, intermediates=[intermediate()]),
+                           scan(intermediates_checked=False))
+        self.assertEqual(self.lists(cmp), {"fixed": ["cert-signature"]})
+
+    def test_red_baseline_that_read_a_weak_ca_still_is_not_rechecked(self):
+        for name, cas in (("intermediate", {"intermediates": [intermediate(sig=b.SHA1_RSA)]}),
+                          ("anchor", {"trust_anchor": intermediate(key=b.spki("rsa", 1024))})):
+            with self.subTest(name):
+                cmp = self.compare(scan(**cas), scan(intermediates_checked=False))
+                self.assertNotIn("fixed", self.lists(cmp))
+                self.assertTrue(self.lists(cmp)["not_rechecked"])
+
+    def test_fixed_server_key_is_not_hidden_by_a_weak_ca_the_baseline_did_not_see(self):
+        weak = replace(good(scan().started), key_type="RSA", key_bits=1024, curve=None)
+        weak_ca = intermediate(key=b.spki("rsa", 1024))
+        cmp = self.compare(scan(info=weak, intermediates_checked=False),
+                           scan(intermediates=[weak_ca]))
+        self.assertEqual(self.lists(cmp), {"fixed": ["cert-key"], "new_checks": ["cert-key"]})
+
+    def test_weak_ca_a_partly_checked_baseline_did_read_is_unchanged(self):
+        """The baseline read this CA certificate but not all of the chain: the red may
+        have come from it, so nothing says it was fixed."""
+        weak_ca = intermediate(key=b.spki("rsa", 1024))
+        cmp = self.compare(scan(intermediates=[weak_ca], intermediates_checked=False),
+                           scan(intermediates=[weak_ca]))
+        self.assertEqual(self.lists(cmp), {"unchanged": ["cert-key"]})
+
+    # 4. and 5. What the baseline could not see is never "worse".
+
+    def full_scan(self, groups=None, tls12=STRONG12):
+        return make({TLS12, TLS13}, {TLS13: TLS13_SUITES, TLS12: tls12},
+                    groups=groups or {0x11EC: True}, weak_first={TLS12: 0xC02F})
+
+    def test_groups_section_missing_from_the_baseline_is_a_new_check(self):
+        def ciphers_only(old):
+            old["sections"] = ["versions", "ciphers"]
+        cmp = self.compare(self.full_scan(), self.full_scan({0x11EC: True, 0x001E: True}),
+                           ciphers_only)
+        self.assertEqual(self.lists(cmp), {"new_checks": ["mozilla-intermediate"]})
+
+    def drop_checks(self, old):
+        """A report from the tlsscan before this one: no `checks` list, no
+        intermediates_checked or trust_anchor fields."""
+        old.pop("checks")
+        old["certificate"].pop("intermediates_checked")
+        old["certificate"].pop("trust_anchor")
+
+    def test_previous_tlsscan_did_not_flag_curves_or_exponents(self):
+        exponent_one = replace(good(scan().started), key_type="RSA", key_bits=2048,
+                               curve=None, key_exponent=1)
+        cases = {"x448": (self.full_scan(), self.full_scan({0x11EC: True, 0x001E: True}),
+                          "mozilla-intermediate"),
+                 "exponent 1": (scan(), scan(info=exponent_one), "cert-key"),
+                 "weak anchor": (scan(), scan(trust_anchor=intermediate(
+                     key=b.spki("rsa", 1024))), "cert-key")}
+        for name, (before, now, fid) in cases.items():
+            with self.subTest(name):
+                before.cert = before.cert or scan().cert
+                now.cert = now.cert or scan().cert
+                cmp = self.compare(before, now, self.drop_checks)
+                self.assertEqual(self.lists(cmp), {"new_checks": [fid]})
+
+    def test_real_regressions_against_the_previous_tlsscan_stay_worse(self):
+        before, aria = self.full_scan(), self.full_scan(tls12=STRONG12 + [0xC061])
+        before.cert = aria.cert = scan().cert
+        cmp = self.compare(before, aria, self.drop_checks)
+        self.assertEqual(self.lists(cmp), {"worse": ["mozilla-intermediate"]})
+        weak = replace(good(scan().started), key_type="RSA", key_bits=1024, curve=None)
+        cmp = self.compare(scan(), scan(info=weak), self.drop_checks)
+        self.assertEqual(self.lists(cmp), {"worse": ["cert-key"]})
+
+    def test_anchor_unseen_by_a_baseline_without_the_field_is_a_new_check(self):
+        weak_root = intermediate(key=b.spki("rsa", 1024))
+        def no_anchor_field(old):
+            old["certificate"].pop("trust_anchor")
+        cmp = self.compare(scan(), scan(trust_anchor=weak_root), no_anchor_field)
+        self.assertEqual(self.lists(cmp), {"new_checks": ["cert-key"]})
+        cmp = self.compare(scan(), scan(trust_anchor=weak_root))  # it had one: a regression
+        self.assertEqual(self.lists(cmp), {"worse": ["cert-key"]})

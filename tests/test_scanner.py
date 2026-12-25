@@ -6,6 +6,7 @@ import os
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import tempfile
 import threading
@@ -15,7 +16,7 @@ from unittest import mock
 
 from tlsscan.constants import LEGACY_CIPHERS, TLS12, TLS13
 from tlsscan.findings import Severity, evaluate, unknowns
-from tlsscan.probe import Alert, ServerHello
+from tlsscan.probe import MAX_CERTIFICATES, Alert, ServerHello
 from tlsscan.report import render_text, to_json
 from tlsscan.scanner import (
     CHUNK,
@@ -26,6 +27,9 @@ from tlsscan.scanner import (
     _permissive_context,
     clean_server_text,
     parse_response_head,
+    read_intermediates,
+    read_trust_anchor,
+    verified_chain,
 )
 
 from tests.test_findings import make
@@ -210,6 +214,10 @@ class CertificateScanTests(unittest.TestCase):
         self.assertTrue(info.self_issued)
         self.assertEqual(f["cert-trust"].severity, Severity.MUST)
         self.assertEqual(result.cert.verify_code, 18)  # self-signed leaf
+        # No CA certificate vouches for it, so there are no intermediates to miss.
+        self.assertTrue(result.cert.intermediates_checked)
+        self.assertEqual(result.cert.chain_notes, [])
+        self.assertNotIn("not checked", f["cert-signature"].detail)
         self.assertEqual(f["cert-hostname"].severity, Severity.OK)
         self.assertEqual(f["cert-key"].severity, Severity.OK)
         self.assertEqual(f["cert-lifespan"].severity, Severity.OK)
@@ -295,7 +303,7 @@ class CertificateScanTests(unittest.TestCase):
         hello = ServerHello(TLS12, 0xC02B, certificates=[der], cert_request=True)
         calls = []
 
-        def handshake(ctx):
+        def handshake(ctx, on_open=None):
             calls.append(ctx.verify_mode)
             if len(calls) == 1:
                 raise ConnectionResetError(54, "Connection reset by peer")
@@ -396,6 +404,374 @@ class SecondReviewScannerTests(unittest.TestCase):
                         mock.patch("tlsscan.scanner.ssl.get_default_verify_paths",
                                    return_value=paths):
                     self.assertIs(_no_system_cas(ctx), expected)
+
+
+class VerifiedChainTests(unittest.TestCase):
+    def setUp(self):
+        from tests import x509_builder as b
+        self.leaf = b.certificate()
+        self.ca = b.certificate(cn="Intermediate", san_dns=(), sig=b.SHA1_RSA)
+        self.root = b.certificate(cn="Root", issuer=None, san_dns=(), sig=b.SHA1_RSA)
+
+    def test_server_certificate_and_trust_anchor_are_left_out(self):
+        """A SHA-1 root is fine: nothing relies on its signature."""
+        infos, notes = read_intermediates([self.leaf, self.ca, self.root])
+        self.assertEqual([i.subject_cn for i in infos], ["Intermediate"])
+        self.assertEqual(notes, [])
+        for chain in ([self.leaf], [self.leaf, self.root], []):
+            self.assertEqual(read_intermediates(chain), ([], []))
+
+    def test_trust_anchor_is_read_for_its_key(self):
+        anchor, notes = read_trust_anchor([self.leaf, self.ca, self.root])
+        self.assertEqual((anchor.subject_cn, notes), ("Root", []))
+        anchor, _ = read_trust_anchor([self.leaf, self.root])
+        self.assertEqual(anchor.subject_cn, "Root")
+        for chain in ([self.leaf], [], None):  # a lone server certificate is judged anyway
+            self.assertEqual(read_trust_anchor(chain), (None, []))
+        anchor, notes = read_trust_anchor([self.leaf, self.root[:40]])
+        self.assertIsNone(anchor)
+        self.assertIn("trust anchor could not be read", notes[0])
+
+    def test_unreadable_intermediate_becomes_a_note(self):
+        infos, notes = read_intermediates([self.leaf, self.ca[:40], self.ca, self.root])
+        self.assertEqual(len(infos), 1)
+        self.assertIn("could not be read", notes[0])
+
+    def test_number_of_intermediates_is_capped(self):
+        infos, notes = read_intermediates([self.leaf] + [self.ca] * 40 + [self.root])
+        self.assertEqual(len(infos), MAX_CERTIFICATES)
+        self.assertIn(f"first {MAX_CERTIFICATES} of 40", notes[0])
+
+    def test_no_chain_api_is_a_note_not_an_error(self):
+        infos, notes = read_intermediates(None)
+        self.assertEqual(infos, [])
+        self.assertIn("not checked", notes[0])
+
+    def test_verified_chain_from_each_python_api(self):
+        class Cert:  # the certificate objects of the private API (3.10 to 3.12)
+            def __init__(self, der):
+                self.der = der
+
+            def public_bytes(self, fmt):
+                return self.der
+        public = mock.Mock(spec=["get_verified_chain"])
+        public.get_verified_chain.return_value = [self.leaf, self.root]
+        self.assertEqual(verified_chain(public), [self.leaf, self.root])
+        private = mock.Mock(spec=["_sslobj"])
+        private._sslobj.get_verified_chain.return_value = [Cert(self.leaf), Cert(self.root)]
+        self.assertEqual(verified_chain(private), [self.leaf, self.root])
+        self.assertIsNone(verified_chain(mock.Mock(spec=[])))
+        empty = mock.Mock(spec=["get_verified_chain"])
+        empty.get_verified_chain.return_value = []  # Python 3.13+ when there is no chain
+        self.assertIsNone(verified_chain(empty))  # not checked, rather than nothing to check
+        broken = mock.Mock(spec=["get_verified_chain"])
+        broken.get_verified_chain.side_effect = ssl.SSLError("no chain")
+        self.assertIsNone(verified_chain(broken))
+        odd = mock.Mock(spec=["get_verified_chain"])
+        odd.get_verified_chain.return_value = [object()]
+        self.assertIsNone(verified_chain(odd))
+
+@unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
+class IntermediateChainLocalTests(unittest.TestCase):
+    """Root, an intermediate signed with SHA-1, a leaf: tlsscan must flag the
+    intermediate, which @SECLEVEL=0 lets the verifying handshake accept."""
+
+    @staticmethod
+    def openssl(*args, cwd):
+        subprocess.run(["openssl", *args], check=True, capture_output=True, cwd=cwd)
+
+    def make_chain(self, d: str, intermediate_digest: str, expired_leaf: bool = False,
+                   weak_root: bool = False, ca_name: str = "Test Intermediate",
+                   weak_int: bool = False) -> tuple[str, str, str]:
+        o = self.openssl
+        if weak_root:
+            o("genrsa", "-out", "root.key", "1024", cwd=d)
+        else:
+            o("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "root.key", cwd=d)
+        o("req", "-new", "-x509", "-key", "root.key", "-out", "root.pem", "-days", "30",
+          "-subj", "/CN=Test Root", "-addext", "basicConstraints=critical,CA:TRUE",
+          "-addext", "keyUsage=critical,keyCertSign,cRLSign", cwd=d)
+        if weak_int:
+            o("genrsa", "-out", "int.key", "1024", cwd=d)
+        else:
+            o("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "int.key", cwd=d)
+        o("req", "-new", "-key", "int.key", "-out", "int.csr", "-subj", f"/CN={ca_name}",
+          cwd=d)
+        Path(d, "int.ext").write_text("basicConstraints=critical,CA:TRUE,pathlen:0\n"
+                                      "keyUsage=critical,keyCertSign,cRLSign\n")
+        o("x509", "-req", "-in", "int.csr", "-CA", "root.pem", "-CAkey", "root.key",
+          "-CAcreateserial", "-out", "int.pem", "-days", "30", f"-{intermediate_digest}",
+          "-extfile", "int.ext", cwd=d)
+        o("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "leaf.key", cwd=d)
+        o("req", "-new", "-key", "leaf.key", "-out", "leaf.csr", "-subj", "/CN=localhost", cwd=d)
+        Path(d, "leaf.ext").write_text("subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n")
+        if expired_leaf:
+            # `openssl ca` can backdate a certificate in LibreSSL and OpenSSL alike.
+            Path(d, "index.txt").write_text("")
+            Path(d, "serial").write_text("1000\n")
+            Path(d, "ca.cnf").write_text(
+                "[ca]\ndefault_ca = test\n[test]\ndatabase = index.txt\nnew_certs_dir = .\n"
+                "serial = serial\ndefault_md = sha256\npolicy = any\n"
+                "[any]\ncommonName = supplied\n")
+            o("ca", "-batch", "-config", "ca.cnf", "-cert", "int.pem", "-keyfile", "int.key",
+              "-in", "leaf.csr", "-out", "leaf.pem", "-notext", "-extfile", "leaf.ext",
+              "-startdate", "20200101000000Z", "-enddate", "20200201000000Z", cwd=d)
+        else:
+            o("x509", "-req", "-in", "leaf.csr", "-CA", "int.pem", "-CAkey", "int.key",
+              "-CAcreateserial", "-out", "leaf.pem", "-days", "20", "-sha256",
+              "-extfile", "leaf.ext", cwd=d)
+        o("req", "-new", "-x509", "-key", "root.key", "-out", "other-root.pem", "-days", "30",
+          "-subj", "/CN=Unrelated Root", "-addext", "basicConstraints=critical,CA:TRUE", cwd=d)
+        chain = Path(d, "chain.pem")
+        chain.write_text(Path(d, "leaf.pem").read_text() + Path(d, "int.pem").read_text())
+        return str(chain), str(Path(d, "leaf.key")), str(Path(d, "root.pem"))
+
+    def scan(self, digest, expired_leaf=False, trust_anchor="root.pem", weak_root=False,
+             **chain_options):
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                chain, key, _ = self.make_chain(d, digest, expired_leaf, weak_root,
+                                                **chain_options)
+            except subprocess.CalledProcessError as e:
+                self.skipTest(f"openssl could not make the test chain: {e.stderr!r}")
+            root = str(Path(d, trust_anchor))
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.set_ciphers("DEFAULT:@SECLEVEL=0")  # or it refuses to send a weak CA
+            ctx.load_cert_chain(chain, key)
+            server = LocalServer("", "", contexts=[ctx])
+            try:
+                result = Scanner("localhost", server.port, timeout=3, workers=1,
+                                 cafile=root).scan(["certs"])
+            finally:
+                server.close()
+        return result, {f.id: f for f in evaluate(result)}
+
+    def test_sha1_intermediate_is_red(self):
+        result, f = self.scan("sha1")
+        self.assertTrue(result.cert.trusted)
+        self.assertEqual([i.subject_cn for i in result.cert.intermediates], ["Test Intermediate"])
+        self.assertEqual(f["cert-trust"].severity, Severity.OK)
+        self.assertEqual(f["cert-signature"].severity, Severity.MUST)
+        self.assertIn("Intermediate", f["cert-signature"].title)
+
+    def test_scan_goes_on_without_the_chain_api(self):
+        for patched in (mock.patch("tlsscan.scanner.verified_chain", return_value=None),
+                        mock.patch.object(ssl.SSLSocket, "get_verified_chain",
+                                          side_effect=RuntimeError("private API changed"),
+                                          create=True)):
+            with self.subTest(patched), patched:
+                result, f = self.scan("sha1")
+                self.assertTrue(result.cert.trusted)
+                self.assertEqual(result.cert.intermediates, [])
+                self.assertIn("not checked", result.cert.chain_notes[0])
+                self.assertEqual(f["cert-signature"].severity, Severity.OK)
+
+    def test_expired_leaf_does_not_hide_a_sha1_intermediate(self):
+        """OpenSSL fails the verifying handshake on the leaf's dates before tlsscan can
+        read the chain: the intermediates are unchecked, and the report says so."""
+        result, f = self.scan("sha1", expired_leaf=True)
+        self.assertTrue(result.cert.trusted)  # chain trusted, leaf expired
+        self.assertEqual(result.cert.verify_code, 10)
+        self.assertEqual(result.cert.intermediates, [])
+        self.assertFalse(result.cert.intermediates_checked)
+        self.assertEqual(len(result.cert.chain_notes), 1)
+        self.assertIn("outside its validity dates", result.cert.chain_notes[0])
+        self.assertIn("intermediate certificates were not checked", result.cert.chain_notes[0])
+        self.assertEqual(f["cert-expiry"].severity, Severity.MUST)
+        self.assertEqual(f["cert-signature"].severity, Severity.OK)
+        self.assertIn("intermediate certificates were not checked", f["cert-signature"].detail)
+
+    def test_ca_with_the_name_of_the_certificate_it_signed_is_not_overlooked(self):
+        """Issuer and subject are the same name, but another certificate signed it:
+        the weak CA must be flagged, or the report must say that it was not checked."""
+        same_name = {"ca_name": "localhost", "weak_int": True, "trust_anchor": "int.pem"}
+        result, f = self.scan("sha256", **same_name)
+        self.assertTrue(result.cert.info.self_issued)
+        self.assertTrue(result.cert.trusted, result.cert.trust_error)
+        self.assertEqual(f["cert-key"].severity, Severity.MUST)
+
+        result, f = self.scan("sha256", expired_leaf=True, **same_name)
+        self.assertTrue(result.cert.info.self_issued)
+        self.assertEqual((result.cert.trusted, result.cert.verify_code), (True, 10))
+        self.assertFalse(result.cert.intermediates_checked)
+        self.assertEqual(len(result.cert.chain_notes), 1)
+        self.assertIn("were not checked", f["cert-key"].detail)
+
+    def test_untrusted_chain_says_the_intermediates_were_not_checked(self):
+        result, f = self.scan("sha1", trust_anchor="other-root.pem")
+        self.assertIs(result.cert.trusted, False)
+        self.assertFalse(result.cert.intermediates_checked)
+        self.assertEqual(result.cert.chain_notes,
+                         ["the chain did not verify, so the intermediate certificates "
+                          "were not checked"])
+        self.assertEqual(f["cert-trust"].severity, Severity.MUST)
+        self.assertIn("intermediate certificates were not checked", f["cert-signature"].detail)
+
+    def test_verified_chain_counts_as_checked(self):
+        result, _ = self.scan("sha256")
+        self.assertTrue(result.cert.intermediates_checked)
+        self.assertEqual(result.cert.chain_notes, [])
+        self.assertEqual(result.cert.trust_anchor.subject_cn, "Test Root")
+
+    def test_weak_trust_anchor_is_red(self):
+        """Sixth review: an RSA-1024 root given with --cafile came out green."""
+        result, f = self.scan("sha256", weak_root=True)
+        self.assertTrue(result.cert.trusted)
+        self.assertEqual((result.cert.trust_anchor.key_type, result.cert.trust_anchor.key_bits),
+                         ("RSA", 1024))
+        self.assertEqual(f["cert-key"].severity, Severity.MUST)
+        self.assertIn("trust anchor", f["cert-key"].title)
+        self.assertIn("Trust anchor: CN=Test Root", f["cert-key"].evidence)
+
+    def test_sha256_intermediate_is_green(self):
+        result, f = self.scan("sha256")
+        self.assertEqual(len(result.cert.intermediates), 1)
+        self.assertEqual(f["cert-signature"].severity, Severity.OK)
+        self.assertEqual(f["cert-key"].severity, Severity.OK)
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
+class CutOffHttpResponseLocalTests(unittest.TestCase):
+    """Sixth review: a server that stops mid-headers gave "No HSTS header" (orange)
+    and "No Server header" (green). Both must be unknown."""
+
+    HEAD = b"HTTP/1.1 200 OK\r\nStrict-Transport-Security: max-age=6307"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        cls.cert, cls.key = CertificateScanTests.make_certificate(Path(cls.dir.name), "cert")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dir.cleanup()
+
+    def serve(self, ending: str) -> HttpInfo:
+        ctx = server_context(self.cert, self.key)
+        sock = socket.create_server(("127.0.0.1", 0))
+        done = threading.Event()
+
+        def handle():
+            conn, _ = sock.accept()
+            with conn, ctx.wrap_socket(conn, server_side=True) as tls:
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    data += tls.recv(4096)
+                tls.sendall(self.HEAD)
+                if ending == "stall":
+                    done.wait(10)
+                elif ending == "reset":
+                    tls.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        thread = threading.Thread(target=handle, daemon=True)
+        thread.start()
+        try:
+            scanner = Scanner("localhost", sock.getsockname()[1], timeout=1, workers=1)
+            return scanner.check_http()
+        finally:
+            done.set()
+            thread.join(5)
+            sock.close()
+
+    def test_cut_off_response_is_an_error(self):
+        for ending in ("close", "stall", "reset"):
+            with self.subTest(ending):
+                info = self.serve(ending)
+                self.assertTrue(info.cut_off, info)
+                self.assertIn("cut off before the end of its headers", info.error)
+                self.assertIsNone(info.hsts_policy)
+                r = make({TLS12, TLS13}, http=info)
+                ids = {f.id for f in evaluate(r)}
+                self.assertFalse({"hsts", "server-header"} & ids)
+                self.assertEqual({u.id for u in unknowns(r)}, {"server-header", "hsts"})
+
+
+def offline_scanner() -> Scanner:
+    with mock.patch.object(Scanner, "_resolve", return_value="127.0.0.1"):
+        return Scanner("example.test", 443)
+
+
+class RenegotiationCompressionScannerTests(unittest.TestCase):
+    """Hand-built replies: a modern OpenSSL cannot be made to misbehave reliably."""
+
+    def check(self, answer):
+        """check_renegotiation_and_compression against `answer(compression)`, which
+        returns the ServerHello (or Alert) for the methods offered."""
+        offered = []
+
+        def send(version, codes, **kw):
+            methods = tuple(kw.get("compression", (0,)))
+            offered.append(methods)
+            reply = answer(methods)
+            if isinstance(reply, ServerHello):
+                reply.version, reply.cipher = version, codes[0]
+            return reply
+        scanner = offline_scanner()
+        with mock.patch.object(scanner, "_send", send):
+            return scanner.check_renegotiation_and_compression(TLS12), offered
+
+    def test_compressing_server_without_renegotiation_info(self):
+        result, offered = self.check(lambda m: ServerHello(0, 0, compression=1))
+        self.assertEqual(result, (False, 1))
+        self.assertEqual(offered, [(1, 64, 0)])
+
+    def test_modern_server(self):
+        result, _ = self.check(lambda m: ServerHello(0, 0, secure_renegotiation=True))
+        self.assertEqual(result, (True, 0))
+
+    def test_hello_with_compression_refused_then_retried_with_null_only(self):
+        def answer(methods):
+            if methods != (0,):
+                return Alert(2, 47)  # illegal_parameter
+            return ServerHello(0, 0, secure_renegotiation=True)
+        result, offered = self.check(answer)
+        self.assertEqual(result, (True, None))
+        self.assertEqual(offered[0], (1, 64, 0))
+        self.assertEqual(offered[-1], (0,))
+
+    def test_no_answer_at_all(self):
+        result, _ = self.check(lambda m: Alert(2, 40))
+        self.assertEqual(result, (None, None))
+
+    def test_method_that_was_not_offered_is_passed_on_as_chosen(self):
+        """Not as "refused": findings explains an unoffered method on its own."""
+        result, offered = self.check(lambda m: ServerHello(0, 0, compression=99,
+                                                           secure_renegotiation=True))
+        self.assertEqual(result, (True, 99))
+        self.assertEqual(offered, [(1, 64, 0)])  # no retry: the first hello was answered
+
+    def test_scan_runs_it_only_for_versions_and_a_legacy_version(self):
+        def scan(sections, protocols):
+            scanner = offline_scanner()
+            first = ServerHello(TLS13, 0x1301)
+            with mock.patch.object(scanner, "_send", return_value=first), \
+                    mock.patch.object(scanner, "check_version", lambda v: protocols.get(v, False)), \
+                    mock.patch.object(scanner, "check_renegotiation_and_compression",
+                                      return_value=(False, 1)) as check:
+                result = scanner.scan(sections)
+            return result, check
+        result, check = scan(["versions"], {TLS13: True, TLS12: True})
+        check.assert_called_once_with(TLS12)
+        self.assertEqual((result.secure_renegotiation, result.compression), (False, 1))
+        _, check = scan(["versions"], {TLS13: True})  # TLS 1.3 only
+        check.assert_not_called()
+        _, check = scan(["certs"], {TLS12: True})
+        check.assert_not_called()
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
+class RenegotiationCompressionLocalTests(unittest.TestCase):
+    def test_python_ssl_server_is_green(self):
+        with tempfile.TemporaryDirectory() as d:
+            cert, key = CertificateScanTests.make_certificate(Path(d), "cert")
+            server = LocalServer(cert, key)
+        try:
+            result = Scanner("localhost", server.port, timeout=3, workers=1).scan(["versions"])
+        finally:
+            server.close()
+        self.assertEqual((result.secure_renegotiation, result.compression), (True, 0))
+        f = {x.id: x for x in evaluate(result)}
+        self.assertEqual(f["renegotiation"].severity, Severity.OK)
+        self.assertEqual(f["compression"].severity, Severity.OK)
 
 
 if __name__ == "__main__":

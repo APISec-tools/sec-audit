@@ -125,3 +125,45 @@ key_password = "<keystore password>"
 lang = "toml"
 source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-keystores/configuring-keystores-in-wso2-api-manager/"
 notes = "The docs say wso2carbon.jks is the default keystore for all functions and recommend creating new keystores with new keys and certificates for production; [keystore.tls] is their \"Secondary Keystore for TLS connections\". A separate TLS keystore lets the TLS certificate be renewed often without touching [keystore.internal], whose key encrypts stored data (the docs warn that a new internal keystore makes encrypted data unusable). The docs state that the key password and the keystore password must be the same and that \"The only supported keystore type is JKS\"; their CA-signed path builds a PKCS12 file with openssl and converts it with keytool -importkeystore ... -deststoretype JKS (checked 2026-12-24 in wso2/docs-apim, master). keytool has created PKCS12 keystores by default since JDK 9 (https://docs.oracle.com/en/java/javase/21/docs/specs/man/keytool.html), so a keystore made with it must be converted too. Keystore steps and the client-truststore.jks import: https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-keystores/keystore-basics/creating-new-keystores/ ; renewal: https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-keystores/keystore-basics/renewing-a-ca-signed-certificate-in-a-keystore/ . The docs' keytool example creates an RSA 2048 key, which Mozilla allows. Rescan both the management port (9443) and the gateway port (8243) afterwards: this entry has not been tested on the gateway's PassThrough transport. Mask the passwords in any plan or diff. Mozilla Server Side TLS 6.0 Intermediate: certificate type ECDSA (P-256) recommended, or RSA (2048 bits); lifespan 90 days (recommended) to 366 days; \"90 days is the recommended maximum certificate lifespan, to encourage certificate issuance automation\" (https://docs.tlsref.org/server-side-tls.html)."
+
+[[fixes]]
+id = "apim-hsts"
+component = "management"
+findings = ["hsts"]
+title = "Enable HSTS for the Tomcat web applications (Publisher, DevPortal, Admin, Carbon console)"
+file = "<APIM_HOME>/repository/conf/deployment.toml"
+steps = "Add Tomcat's HttpHeaderSecurityFilter for all Tomcat web applications as below, then restart. API Manager ships with HSTS off. First make sure the certificate on this port is trusted by browsers: once they have the policy, they refuse certificate errors without a way to click through. Try a short hstsMaxAgeSeconds such as 300 first, then raise it. The docs' example also sets hstsIncludeSubDomains = true: leave it off unless every subdomain of this host serves HTTPS with a trusted certificate."
+snippet = '''
+[[tomcat.filter]]
+name = "httpHeaderSecurity"
+class = "org.apache.catalina.filters.HttpHeaderSecurityFilter"
+async_supported = true
+
+[tomcat.filter.init_params]
+hstsEnabled = true
+hstsMaxAgeSeconds = 63072000
+hstsIncludeSubDomains = false
+
+[[tomcat.filter_mapping]]
+name = "httpHeaderSecurity"
+url_pattern = "/*"
+dispatchers = "REQUEST"
+'''
+lang = "toml"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/"
+notes = "From the docs' section \"Enable HTTP Strict Transport Security (HSTS) Headers\" (read in the wso2/docs-apim source, master branch, 2026-12-24): this deployment.toml block enables HSTS \"for all the Tomcat deployed webapps including Management console, Publisher, Developer and Admin portals\", and HSTS \"is disabled for the applications with which the product is shipped by default\". The docs use hstsMaxAgeSeconds = 31536000 with hstsIncludeSubDomains = true; this fix uses Mozilla's 63072000 (https://data.tlsref.org/guidelines/6.0.json) and turns subdomains off. The docs' alternative, the filter in one web application's web.xml without init-param, sends max-age=0: Tomcat's hstsMaxAgeSeconds defaults to 0. Tomcat's filter also sets X-Frame-Options (default DENY) and X-Content-Type-Options: nosniff unless antiClickJackingEnabled or blockContentTypeSniffingEnabled is false (https://tomcat.apache.org/tomcat-9.0-doc/config/filter.html#HTTP_Header_Security_Filter). Not tested here on API Manager."
+
+[[fixes]]
+id = "apim-gateway-hsts"
+component = "gateway"
+findings = ["hsts"]
+title = "API Gateway: add Strict-Transport-Security at the load balancer"
+steps = "The API Manager docs describe HSTS only for the Tomcat web applications, not for the Gateway's PassThrough transport (checked 2026-12-24). Add the header on the load balancer or ingress in front of the Gateway, then rescan. First make sure the certificate clients see there is trusted, and start with a short max-age such as 300."
+snippet = '''
+# HAProxy, in the frontend or backend that serves the Gateway
+http-response set-header Strict-Transport-Security "max-age=63072000"
+'''
+lang = "haproxy"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/"
+notes = "Not from the API Manager docs, which recommend the load balancer for another response header (Content-Security-Policy) on the same page. That the Tomcat filter of the management fix does not apply to the Gateway's PassThrough transport is inferred from the docs naming only Tomcat web applications, not tested. HAProxy documents http-response set-header: https://www.haproxy.com/documentation/haproxy-configuration-tutorials/proxying-essentials/http-rewrites/ . With nginx in front, use the nginx entry's HSTS fix."
+

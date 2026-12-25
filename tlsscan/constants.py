@@ -384,6 +384,12 @@ MOZILLA_RECOMMENDED_CERT_LIFESPAN = 90
 # Start the expiry countdown (orange) this many days before notAfter.
 CERT_EXPIRY_WARN_DAYS = 30
 
+# HSTS max-age, in seconds. Below HSTS_MIN_AGE (tlsscan's own floor, 180 days) is
+# orange. Mozilla's hsts_min_age (same JSON as above) is 2 years: between the two,
+# the finding stays green and says so.
+HSTS_MIN_AGE = 180 * 86400            # 15552000
+MOZILLA_HSTS_MIN_AGE = 63072000       # 730 days
+
 
 # --- X.509 object identifiers -----------------------------------------------
 # Names follow OpenSSL's short names, which are also the names Mozilla's JSON uses.

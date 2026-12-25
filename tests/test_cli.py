@@ -135,5 +135,49 @@ class ExitCodeTests(unittest.TestCase):
         self.assertIn("internal error", err.getvalue())
 
 
+class ReferenceReportTests(unittest.TestCase):
+    """The configuration of a third-party reference report, built by hand: that
+    server belongs to a third party, so it is never scanned."""
+
+    def result(self):
+        from datetime import timedelta
+
+        from tests import x509_builder as b
+        from tests.test_findings import TLS13_SUITES, http_info, make
+        from tlsscan.constants import TLS12, TLS13
+        from tlsscan.scanner import CertCheck
+        from tlsscan.x509 import parse_certificate
+        r = make({TLS12, TLS13}, {TLS13: TLS13_SUITES, TLS12: [0xC02F, 0xC030, 0xCCA8]},
+                 groups={0x11EC: False, 0x001D: True, 0x0017: True, 0x0018: True,
+                         0x0019: True, 0x001E: False, 0x0100: False},
+                 weak_first={TLS12: 0xC02F},
+                 http=http_info(hsts="max-age=31536000"))
+        leaf = parse_certificate(b.certificate(key=b.spki("rsa", 2048), days=365,
+                                               not_before=r.started - timedelta(days=100)))
+        ca = parse_certificate(b.certificate(cn="Reference CA", san_dns=(),
+                                             sig=b.SHA384_RSA, key=b.spki("rsa", 4096)))
+        r.cert = CertCheck(info=leaf, trusted=True, intermediates=[ca])
+        return r
+
+    def test_findings_and_exit_code(self):
+        from unittest import mock
+
+        from tlsscan.cli import EXIT_COULD, main
+        from tlsscan.findings import evaluate
+        r = self.result()
+        colours = {f.id: f.severity.colour for f in evaluate(r)}
+        self.assertEqual({fid for fid, c in colours.items() if c != "green"},
+                         {"pqc", "mozilla-intermediate"})
+        for fid in ("hsts", "renegotiation", "compression", "cert-signature", "cert-key"):
+            self.assertEqual(colours[fid], "green", fid)
+        moz = {f.id: f for f in evaluate(r)}["mozilla-intermediate"]
+        self.assertEqual(moz.evidence, ["TLS 1.3 group: secp521r1"])
+        scanner = mock.Mock()
+        scanner.scan.return_value = r
+        with contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch("tlsscan.cli.Scanner", return_value=scanner):
+            self.assertEqual(main(["https://example.test", "--no-color"]), EXIT_COULD)
+
+
 if __name__ == "__main__":
     unittest.main()

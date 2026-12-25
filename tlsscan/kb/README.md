@@ -64,21 +64,24 @@ A fix needs `id`, `title`, `findings`, `source`, and at least one of `steps` or 
 | `legacy-protocols` | SSL 3.0, TLS 1.0 or TLS 1.1 accepted |
 | `tls12` | neither TLS 1.2 nor TLS 1.3 accepted |
 | `tls13` | TLS 1.3 not supported |
+| `renegotiation` | the TLS 1.2 (or older) ServerHello has no renegotiation_info: no RFC 5746 secure renegotiation |
+| `compression` | the server compresses TLS records (CRIME) |
 | `insecure-ciphers` | NULL, anonymous, EXPORT, RC4 or DES suites |
 | `3des` | 3DES suites (Sweet32) |
 | `forward-secrecy` | static RSA/DH key exchange suites |
 | `cbc` | CBC suites in TLS 1.2 |
 | `server-order` | a client can end up with a weak suite although a strong one is available |
 | `dh-params` | DHE prime under 2048 bits |
-| `mozilla-intermediate` | strong suites or groups that Mozilla Intermediate 6.0 leaves out: DHE suites, ffdhe groups in TLS 1.3, ARIA, Camellia, SEED, AES-CCM |
+| `mozilla-intermediate` | strong suites or groups that Mozilla Intermediate 6.0 leaves out: DHE suites, ARIA, Camellia, SEED, AES-CCM, and TLS 1.3 groups other than X25519MLKEM768, x25519, secp256r1 and secp384r1 (ffdhe groups, secp521r1, x448) |
 | `pqc` | no post-quantum (ML-KEM) key exchange, or only the obsolete Kyber draft |
 | `server-header` | `Server`, `X-Powered-By` or `X-AspNet*` response header reveals the product name (orange) or version (red) |
+| `hsts` | no Strict-Transport-Security header, an invalid one, max-age=0, or max-age under 180 days |
 | `cert-trust` | the certificate chain does not verify: self-signed, unknown issuer, intermediate certificates not sent, or an expired intermediate or root |
 | `cert-hostname` | no subjectAltName matches the scanned host name |
 | `cert-expiry` | the certificate has expired or is not valid yet (red), or expires within 30 days, or a third of its lifespan if shorter (orange) |
 | `cert-lifespan` | the certificate is valid for more than 366 days |
-| `cert-key` | RSA key under 2048 bits, elliptic curve under 224 bits, or DSA (red); a key Mozilla leaves out, such as P-521 or Ed25519 (orange) |
-| `cert-signature` | MD5 or SHA-1 signature (red); a signature outside Mozilla's list, such as sha384WithRSAEncryption (orange) |
+| `cert-key` | RSA key under 2048 bits or with a public exponent of 1 (or another invalid one), elliptic curve under 224 bits, or DSA, on the server's certificate, an intermediate or the trust anchor (red); a server key Mozilla leaves out, such as P-521 or Ed25519 (orange) |
+| `cert-signature` | MD5 or SHA-1 signature on the server's certificate or an intermediate (red); a server certificate signature outside Mozilla's list, such as sha384WithRSAEncryption (orange) |
 | `no-tls` | no TLS handshake at all (rarely product-specific) |
 
 ### Writing good entries

@@ -43,7 +43,9 @@ def parse_client_hello(record: bytes) -> dict:
     cs_len = struct.unpack("!H", body[pos:pos + 2])[0]; pos += 2
     out["ciphers"] = [struct.unpack("!H", body[pos + i:pos + i + 2])[0] for i in range(0, cs_len, 2)]
     pos += cs_len
-    comp_len = body[pos]; pos += 1 + comp_len
+    comp_len = body[pos]
+    out["compression"] = list(body[pos + 1:pos + 1 + comp_len])
+    pos += 1 + comp_len
     exts = {}
     if pos < len(body):
         ext_total = struct.unpack("!H", body[pos:pos + 2])[0]; pos += 2
@@ -55,9 +57,10 @@ def parse_client_hello(record: bytes) -> dict:
     return out
 
 
-def server_hello_body(version=0x0303, cipher=0x1301, random=b"\x11" * 32, exts=b"") -> bytes:
+def server_hello_body(version=0x0303, cipher=0x1301, random=b"\x11" * 32, exts=b"",
+                      compression=0) -> bytes:
     body = struct.pack("!H", version) + random + b"\x20" + b"\x00" * 32
-    body += struct.pack("!H", cipher) + b"\x00"
+    body += struct.pack("!H", cipher) + bytes([compression])
     if exts:
         body += struct.pack("!H", len(exts)) + exts
     return body
@@ -204,6 +207,47 @@ class WarningAlertTests(unittest.TestCase):
         reply = self.reply_to_hello(self.alert(1, 0))
         self.assertIsInstance(reply, Alert)
         self.assertEqual(reply.name, "close_notify")
+
+
+class RenegotiationAndCompressionTests(unittest.TestCase):
+    def test_default_hellos_offer_null_compression_only(self):
+        for version in (SSL3, TLS12, TLS13):
+            with self.subTest(version=hex(version)):
+                pool = TLS13_CIPHERS if version == TLS13 else LEGACY_CIPHERS
+                rec = build_client_hello(version, [c.code for c in pool], "example.com")
+                self.assertEqual(parse_client_hello(rec)["compression"], [0])
+
+    def test_legacy_hello_offers_the_compression_methods_asked_for(self):
+        for version in (SSL3, TLS12):
+            with self.subTest(version=hex(version)):
+                rec = build_client_hello(version, [0xC02F], "example.com",
+                                         compression=(1, 64, 0))
+                h = parse_client_hello(rec)
+                self.assertEqual(h["compression"], [1, 64, 0])
+                self.assertEqual(h["ciphers"][-1], TLS_EMPTY_RENEGOTIATION_INFO_SCSV)
+
+    def test_tls13_hello_never_offers_compression(self):
+        """RFC 9846 4.2.2: exactly one byte, zero; a server must abort otherwise."""
+        rec = build_client_hello(TLS13, [0x1301], "example.com", compression=(1, 64, 0))
+        self.assertEqual(parse_client_hello(rec)["compression"], [0])
+
+    def test_bad_compression_lists_are_refused(self):
+        for methods in ((), (256,), (-1,)):
+            with self.subTest(methods), self.assertRaises(ValueError):
+                build_client_hello(TLS12, [0xC02F], None, compression=methods)
+
+    def test_server_hello_renegotiation_info(self):
+        with_ri = parse_server_hello(server_hello_body(cipher=0xC02F, exts=ext(0xFF01, b"\x00")))
+        self.assertTrue(with_ri.secure_renegotiation)
+        without = parse_server_hello(server_hello_body(cipher=0xC02F, exts=ext(11, b"\x01\x00")))
+        self.assertFalse(without.secure_renegotiation)
+        self.assertFalse(parse_server_hello(server_hello_body(cipher=0xC02F)).secure_renegotiation)
+
+    def test_server_hello_compression_method(self):
+        for method in (0, 1, 64):
+            with self.subTest(method=method):
+                hello = parse_server_hello(server_hello_body(cipher=0xC02F, compression=method))
+                self.assertEqual((hello.cipher, hello.compression), (0xC02F, method))
 
 
 class CipherClassificationTests(unittest.TestCase):

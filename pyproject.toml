@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tlsscan"
 dynamic = ["version"]
-description = "SSL Labs-style TLS scanner: protocol versions, cipher suites, post-quantum key exchange, red/orange/green report"
+description = "TLS server scanner: protocol versions, cipher suites, post-quantum key exchange, certificates, red/orange/green report"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE"]

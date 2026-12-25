@@ -3,12 +3,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.test_findings import STRONG12, TLS13_SUITES, make
-from tlsscan.compare import CompareError, compare, load_baseline
+from tests.test_findings import STRONG12, TLS13_SUITES, http_info, make
+from tlsscan.compare import ADDED_WITH_CHECKS_LIST, CompareError, compare, load_baseline
 from tlsscan.constants import TLS12, TLS13
-from tlsscan.findings import evaluate
+from tlsscan.findings import FINDING_IDS, Finding, Severity, evaluate
 from tlsscan.report import render_html, render_text, to_json
-from tlsscan.scanner import HttpInfo
 
 
 def report(r):
@@ -19,7 +18,7 @@ class CompareTests(unittest.TestCase):
     def setUp(self):
         self.before = make({TLS12, TLS13}, {TLS13: TLS13_SUITES, TLS12: STRONG12 + [0xC013]},
                            groups={0x11EC: False, 0x001D: True},
-                           http=HttpInfo("HTTP/1.1 200 OK", [("Server", "nginx/1.25.3")]))
+                           http=http_info(headers=[("Server", "nginx/1.25.3")]))
 
     def changes(self, after, baseline=None):
         return compare(baseline or report(self.before), "base.json", after, evaluate(after))
@@ -27,7 +26,7 @@ class CompareTests(unittest.TestCase):
     def test_fixed_improved_unchanged(self):
         after = make({TLS12, TLS13}, {TLS13: TLS13_SUITES, TLS12: STRONG12},
                      groups={0x11EC: False, 0x001D: True},
-                     http=HttpInfo("HTTP/1.1 200 OK", [("Server", "nginx")]))
+                     http=http_info(headers=[("Server", "nginx")]))
         c = self.changes(after)
         self.assertEqual([x.id for x in c.fixed], ["cbc"])
         self.assertEqual([(x.id, x.before, x.after) for x in c.improved],
@@ -39,7 +38,7 @@ class CompareTests(unittest.TestCase):
         after = make({TLS10 := 0x0301, TLS12, TLS13},
                      {TLS13: TLS13_SUITES, TLS12: STRONG12 + [0xC013], TLS10: [0xC013]},
                      groups={0x11EC: False, 0x001D: True},
-                     http=HttpInfo("HTTP/1.1 200 OK", [("Server", "nginx/1.25.3")]))
+                     http=http_info(headers=[("Server", "nginx/1.25.3")]))
         c = self.changes(after)
         self.assertIn(("legacy-protocols", "green", "red"),
                       [(x.id, x.before, x.after) for x in c.worse])
@@ -98,6 +97,131 @@ class CompareTests(unittest.TestCase):
                          {f.id for f in evaluate(self.before) if f.severity.colour != "green"})
         self.assertEqual([(x.id, x.before, x.after) for x in c.fixed], [("no-tls", "red", "green")])
         self.assertIn("reached no TLS handshake", c.warnings[0])
+
+    # --- checks the tlsscan that wrote the baseline did not have --------------------
+
+    def _with_new_finding(self, fid="hsts"):
+        """This scan's findings with `fid` orange, as a newer rule would give."""
+        return [f for f in evaluate(self.before) if f.id != fid] + \
+            [Finding(fid, Severity.COULD, f"{fid} problem")]
+
+    def _old_baseline(self):
+        """A report from a tlsscan before the `checks` list: none of its ids either."""
+        baseline = report(self.before)
+        del baseline["checks"]
+        baseline["findings"] = [f for f in baseline["findings"]
+                                if f["id"] not in ADDED_WITH_CHECKS_LIST]
+        return baseline
+
+    def test_report_lists_the_checks_it_can_evaluate(self):
+        self.assertEqual(report(self.before)["checks"], sorted(FINDING_IDS))
+
+    def test_baseline_without_checks_list_did_not_have_the_new_checks(self):
+        baseline = self._old_baseline()
+        for fid in ADDED_WITH_CHECKS_LIST:
+            with self.subTest(fid=fid):
+                c = compare(baseline, "base.json", self.before, self._with_new_finding(fid))
+                self.assertEqual(c.worse, [])
+                self.assertEqual([x.id for x in c.new_checks], [fid])
+
+    def test_baseline_whose_checks_list_names_the_id_makes_it_worse(self):
+        baseline = report(self.before)
+        baseline["checks"] = sorted(FINDING_IDS | {"hsts"})
+        c = compare(baseline, "base.json", self.before, self._with_new_finding())
+        self.assertEqual([x.id for x in c.worse], ["hsts"])
+        self.assertEqual(c.new_checks, [])
+
+    def test_id_missing_from_the_baseline_checks_list_is_a_new_check(self):
+        """A check added after the baseline was written, whatever its id."""
+        baseline = report(self.before)
+        c = compare(baseline, "base.json", self.before, self._with_new_finding("future-check"))
+        self.assertEqual([x.id for x in c.new_checks], ["future-check"])
+        baseline["checks"].append("future-check")
+        c = compare(baseline, "base.json", self.before, self._with_new_finding("future-check"))
+        self.assertEqual([x.id for x in c.worse], ["future-check"])
+
+    def test_malformed_baseline_lists_do_not_raise(self):
+        for field, value in [("checks", "hsts"), ("checks", {"hsts": 1}), ("checks", [["hsts"], 1]),
+                             ("checks", None), ("sections", [{"http": 1}, ["certs"]]),
+                             ("sections", "http"), ("unknown", [{"id": ["x"]}, "y", 3]),
+                             ("unknown", {"id": "x"})]:
+            with self.subTest(field=field, value=value):
+                baseline = report(self.before)
+                baseline[field] = value
+                c = compare(baseline, "base.json", self.before, self._with_new_finding())
+                self.assertIn("hsts", [x.id for x in c.worse + c.new_checks])
+
+    # --- parts of a finding the baseline did or did not see --------------------------
+
+    DHE = STRONG12 + [0x009E]
+    X448 = {0x11EC: True, 0x001D: True, 0x001E: True}
+    GOOD_GROUPS = {0x11EC: True, 0x001D: True}
+
+    def mozilla(self, before, after):
+        """Which lists hold mozilla-intermediate, as {list: (before, after)}. Each scan
+        is (TLS 1.2 suites, groups, sections or None for all, has a checks list)."""
+        def scan(ciphers, groups, sections):
+            r = make({TLS12, TLS13}, {TLS13: TLS13_SUITES, TLS12: ciphers}, groups=groups)
+            if sections:
+                r.sections = set(sections)
+                r.ciphers = r.ciphers if "ciphers" in sections else {}
+                r.groups = r.groups if "groups" in sections else {}
+            return r
+        baseline = report(scan(*before[:3]))
+        if not before[3]:
+            del baseline["checks"]
+        c = self.changes(scan(*after), baseline).to_dict()
+        return {name: (x["before"], x["after"]) for name, items in c.items()
+                if isinstance(items, list) for x in items
+                if isinstance(x, dict) and x["id"] == "mozilla-intermediate"}
+
+    def test_regression_in_the_part_a_partial_baseline_checked_is_worse(self):
+        good = self.GOOD_GROUPS
+        self.assertEqual(self.mozilla((STRONG12, good, ["ciphers"], True), (self.DHE, good, None)),
+                         {"worse": ("green", "orange")})
+        self.assertEqual(self.mozilla((STRONG12, good, ["groups"], True),
+                                      (STRONG12, self.X448, None)), {"worse": (None, "orange")})
+        # The part it did not check is still a new check.
+        self.assertEqual(self.mozilla((STRONG12, good, ["ciphers"], True),
+                                      (STRONG12, self.X448, None)),
+                         {"new_checks": ("green", "orange")})
+
+    def test_fixed_problem_is_not_hidden_by_one_the_baseline_could_not_see(self):
+        both = {"fixed": ("orange", "green"), "new_checks": (None, "orange")}
+        self.assertEqual(self.mozilla((self.DHE, self.GOOD_GROUPS, None, False),
+                                      (STRONG12, self.X448, None)), both)
+        self.assertEqual(self.mozilla((self.DHE, self.GOOD_GROUPS, ["ciphers"], True),
+                                      (STRONG12, self.X448, None)), both)
+        # Not fixed: DHE is still there, or the baseline did check the groups.
+        for before, after in (((self.DHE, self.GOOD_GROUPS, None, False), (self.DHE, self.X448, None)),
+                              ((self.DHE, self.X448, None, True), (STRONG12, self.X448, None))):
+            self.assertEqual(self.mozilla(before, after), {"unchanged": ("orange", "orange")})
+
+    def test_problem_whose_test_did_not_run_again_is_not_called_fixed(self):
+        self.assertEqual(self.mozilla((self.DHE, self.GOOD_GROUPS, ["ciphers"], True),
+                                      (STRONG12, self.X448, ["groups"])),
+                         {"not_rechecked": ("orange", None), "new_checks": (None, "orange")})
+
+    def test_better_only_because_a_test_did_not_run_is_not_fixed(self):
+        """The baseline flagged x448; a rescan without the groups test is green."""
+        for checks_list in (True, False):
+            self.assertEqual(self.mozilla((STRONG12, self.X448, None, checks_list),
+                                          (STRONG12, self.X448, ["ciphers"])),
+                             {"not_rechecked": ("orange", None)})
+        # Every test it was built from ran again: fixed.
+        self.assertEqual(self.mozilla((STRONG12, self.X448, None, True),
+                                      (STRONG12, self.GOOD_GROUPS, None)),
+                         {"fixed": ("orange", "green")})
+        self.assertEqual(self.mozilla((self.DHE, self.GOOD_GROUPS, ["ciphers"], True),
+                                      (STRONG12, self.GOOD_GROUPS, ["ciphers"])),
+                         {"fixed": ("orange", "green")})
+
+    def test_unanswered_compression_check_is_not_a_baseline(self):
+        suites = {TLS13: TLS13_SUITES, TLS12: STRONG12}
+        silent = make({TLS12, TLS13}, suites, renegotiation=None, compression=None)
+        c = self.changes(make({TLS12, TLS13}, suites, compression=1), report(silent))
+        self.assertEqual(c.worse, [])
+        self.assertIn("compression", [x.id for x in c.new_checks])
 
     def test_bad_baseline_files(self):
         with tempfile.TemporaryDirectory() as d:

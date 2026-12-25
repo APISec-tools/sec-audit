@@ -4,6 +4,7 @@ certificate."""
 
 from __future__ import annotations
 
+import _ssl
 import hashlib
 import os
 import re
@@ -27,8 +28,9 @@ from .constants import (
     cipher_by_code,
     version_name,
 )
-from .hello import build_client_hello
-from .probe import Alert, Failure, Reply, ServerHello, probe
+from .hello import COMPRESSION_NULL, COMPRESSION_OFFERED, build_client_hello
+from .hsts import HstsPolicy, parse_hsts
+from .probe import MAX_CERTIFICATES, Alert, Failure, Reply, ServerHello, probe
 from .text import clean_server_text  # noqa: F401 - also imported from here
 from .x509 import CertInfo, X509Error, parse_certificate
 
@@ -61,29 +63,92 @@ def trust_from_verify_error(code: int, leaf: CertInfo, now: datetime,
     return None if store_empty else False
 
 # Response headers that name or version the server software (lower case).
-# Only these are kept: cookies and other headers never enter the report.
+# Only these and Strict-Transport-Security are kept: cookies and other headers
+# never enter the report.
 LEAKY_HEADERS = ("server", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version")
+_OWS = " \t"  # optional whitespace around a header value (RFC 9110, 5.6.3)
 _MAX_HEAD = 64 * 1024
+_HEAD_END = re.compile(rb"\r?\n\r?\n")  # the empty line that ends the response head
+# An interim response, which the final one follows (RFC 9110, section 15.2). 101 is
+# left out: after it the connection no longer carries HTTP.
+_INTERIM = re.compile(rb"HTTP/\d\.\d 1(?!01)\d\d[ \r\n]")
 _MAX_HEADERS = 16     # leaky header lines kept from one response
 
 
-def parse_response_head(data: bytes) -> HttpInfo:
-    """Status line and leaky headers from the bytes of an HTTP response.
+def _final_head(data: bytes | bytearray, start: int = 0,
+                scanned: int = 0) -> tuple[int, re.Match | None]:
+    """Skip complete interim (1xx) response heads from `start` on. Returns where the
+    next head starts, and the match of the empty line that ends it (None if it has not
+    ended). The first `scanned` bytes are known to hold no such line."""
+    pos = max(start, scanned)
+    while (end := _HEAD_END.search(data, pos)) and _INTERIM.match(data, start):
+        start = pos = end.end()
+    return start, end
+
+
+def read_response_head(recv: Callable[[int], bytes], data: bytearray) -> None:
+    """Append to `data` from `recv` until it holds the head of the final response, the
+    peer closes, or the size limit. `data` is the caller's, so that what arrived before
+    an exception is kept. Each byte is searched about once, however small the pieces."""
+    start = 0
+    while len(data) < _MAX_HEAD:
+        chunk = recv(4096)
+        if not chunk:
+            return
+        scanned = max(0, len(data) - 3)  # the empty line may straddle two pieces
+        data += chunk
+        start, end = _final_head(data, start, scanned)
+        if end:
+            return
+
+
+def parse_response_head(data: bytes, failure: str | None = None) -> HttpInfo:
+    """Status line, leaky headers and HSTS policy from the bytes of an HTTP response.
+
+    A head cut off by a timeout or reset (`failure`, the error, cleaned), an early
+    close or the size limit sets `error` and `cut_off`: it could have lost exactly the
+    headers that are looked for, so a header missing from it proves nothing. The
+    complete lines that did arrive are kept. Interim (1xx) responses are skipped.
+    Lines may end with CRLF or a bare LF (RFC 9112, section 2.2).
 
     Everything here came from the server, so it is cleaned before any report or
-    tool sees it.
+    tool sees it. The HSTS value is parsed as sent, and shown cleaned.
     """
-    head = data.split(b"\r\n\r\n", 1)[0].decode("iso-8859-1")
-    lines = head.split("\r\n")
-    if not lines[0].startswith("HTTP/"):
-        return HttpInfo(error="no HTTP response to GET / (the port may not serve HTTPS)")
-    headers = []
+    start, end = _final_head(data)
+    if not data.startswith(b"HTTP/", start):
+        if start == 0:
+            return HttpInfo(error="no HTTP response to GET / (the port may not serve HTTPS)")
+        if not b"HTTP/".startswith(data[start:]):
+            return HttpInfo(error="the server sent an interim (1xx) response to GET /, then "
+                                  "something that is not HTTP")
+        start, end = len(data), None  # interim responses only, or the next one's first bytes
+    error = None
+    if end is None:
+        if failure:
+            why = f"the connection failed after {len(data)} bytes ({failure})"
+        elif len(data) >= _MAX_HEAD:
+            why = f"they were longer than {_MAX_HEAD // 1024} KB, so tlsscan stopped reading"
+        else:
+            why = f"the server closed the connection after {len(data)} bytes"
+        error = f"the response to GET / was cut off before the end of its headers: {why}"
+        # The last line may be incomplete ("max-age=6307" of 63072000): leave it out.
+        head = data[start:max(start, data.rfind(b"\n"))].removesuffix(b"\r")
+    else:
+        head = data[start:end.start()]
+    lines = re.split(r"\r?\n", head.decode("iso-8859-1"))
+    headers, hsts = [], None
     for line in lines[1:]:
         k, sep, v = line.partition(":")
-        if sep and k.strip().lower() in LEAKY_HEADERS and len(headers) < _MAX_HEADERS:
+        name = k.strip().lower()
+        if sep and name in LEAKY_HEADERS and len(headers) < _MAX_HEADERS:
             # The name matched LEAKY_HEADERS, so it is plain ASCII; only the value needs cleaning.
             headers.append((k.strip(), clean_server_text(v.strip())))
-    return HttpInfo(status=clean_server_text(lines[0].strip()), headers=headers)
+        elif sep and name == "strict-transport-security" and hsts is None:
+            hsts = v.strip(_OWS)  # browsers process only the first one (RFC 6797, 8.1)
+    return HttpInfo(status=clean_server_text(lines[0].strip()), headers=headers,
+                    hsts=None if hsts is None else clean_server_text(hsts),
+                    hsts_policy=None if hsts is None else parse_hsts(hsts),
+                    error=error, cut_off=error is not None)
 
 
 class ScanError(Exception):
@@ -159,6 +224,72 @@ def _refuses_without_cert(e: Exception) -> bool:
         tuple("ALERT_" + a for a in _CLIENT_CERT_ALERTS))
 
 
+def verified_chain(tls: ssl.SSLSocket) -> list[bytes] | None:
+    """The chain OpenSSL verified, as DER: the server's certificate first, the trust
+    anchor last. Unlike what the server sent, it holds no unused certificates. None
+    when this Python cannot give it: the public method is new in 3.13, and 3.11 and
+    3.12 have only the private one, whose entries are certificate objects."""
+    getter = getattr(tls, "get_verified_chain", None) or \
+        getattr(getattr(tls, "_sslobj", None), "get_verified_chain", None)
+    der_format = getattr(_ssl, "ENCODING_DER", None)
+    if getter is None:
+        return None
+    try:
+        chain = getter()
+        if not chain:  # the public method returns [] when OpenSSL has no chain
+            return None
+        return [c if isinstance(c, bytes) else c.public_bytes(der_format) for c in chain]
+    except Exception:  # noqa: BLE001 - a private API: whatever it raises, skip the check
+        return None
+
+
+def read_intermediates(chain: list[bytes] | None) -> tuple[list[CertInfo], list[str]]:
+    """The intermediate certificates of a verified chain, and notes on what could not
+    be checked. The first entry is the server's own certificate and the last the
+    trust anchor, whose signature nothing relies on: both are left out here
+    (read_trust_anchor reads the anchor, for its key)."""
+    if chain is None:
+        return [], ["this Python cannot read the verified chain, so the intermediate "
+                    "certificates were not checked"]
+    infos, notes = [], []
+    middle = chain[1:-1]
+    if len(middle) > MAX_CERTIFICATES:
+        notes.append(f"only the first {MAX_CERTIFICATES} of {len(middle)} intermediate "
+                     "certificates were checked")
+    for der in middle[:MAX_CERTIFICATES]:
+        try:
+            infos.append(parse_certificate(der))
+        except X509Error as e:
+            notes.append(f"an intermediate certificate could not be read ({e}), so it was "
+                         "not checked")
+    return infos, notes
+
+
+def read_trust_anchor(chain: list[bytes] | None) -> tuple[CertInfo | None, list[str]]:
+    """The last certificate of a verified chain, and notes on what could not be
+    checked. Clients rely on its key, not on its signature. A chain of one entry
+    has no anchor apart from the server's own certificate, which is judged anyway."""
+    if chain is None or len(chain) < 2:
+        return None, []
+    try:
+        return parse_certificate(chain[-1]), []
+    except X509Error as e:
+        return None, [f"the trust anchor could not be read ({e}), so its key was not checked"]
+
+
+def _unchecked_chain_note(c: CertCheck) -> str:
+    """Why the intermediate certificates of `c` were not checked: OpenSSL hands over
+    the chain it verified only when the verifying handshake succeeds."""
+    if c.trusted:
+        why = ("the server certificate is outside its validity dates, which stopped the "
+               "handshake that verifies the chain before the chain could be read")
+    elif c.trusted is False:
+        why = "the chain did not verify"
+    else:
+        why = "the chain could not be verified"
+    return f"{why}, so the intermediate certificates were not checked"
+
+
 def _fingerprint(der: bytes | None) -> str:
     if not der:
         return "none"
@@ -167,10 +298,16 @@ def _fingerprint(der: bytes | None) -> str:
 
 @dataclass
 class HttpInfo:
-    """First response to `GET /`: status line and the LEAKY_HEADERS present."""
+    """First response to `GET /`: status line, the LEAKY_HEADERS present, and the
+    first Strict-Transport-Security header."""
     status: str = ""
     headers: list[tuple[str, str]] = field(default_factory=list)  # (name as sent, value)
     error: str | None = None
+    # error: the response head never ended. status, headers and hsts then hold what
+    # arrived in complete lines; what is missing from them may have been lost
+    cut_off: bool = False
+    hsts: str | None = None                 # the header's value, cleaned; None if absent
+    hsts_policy: HstsPolicy | None = None   # what browsers make of it
 
     @property
     def code(self) -> int | None:
@@ -193,6 +330,16 @@ class CertCheck:
     # trust_error comes from the CA store (empty, or unreadable), not from the server
     store_problem: bool = False
     client_cert_required: bool = False  # the handshake failed after a CertificateRequest
+    # The CA certificates between the server's and the trust anchor, from the chain
+    # OpenSSL verified; filled only when it verified the certificate checked here
+    intermediates: list[CertInfo] = field(default_factory=list)
+    chain_notes: list[str] = field(default_factory=list)  # what of the chain was not checked
+    # The last certificate of that chain: clients rely on its key (not its signature)
+    trust_anchor: CertInfo | None = None
+    # Every intermediate, and the trust anchor's key, was read and checked
+    # (vacuously when OpenSSL found the server certificate to be self-signed). False:
+    # cert-key and cert-signature judged the server's own certificate only.
+    intermediates_checked: bool = False
 
 
 @dataclass
@@ -216,6 +363,10 @@ class ScanResult:
     # group code -> supported? (TLS 1.3 only; empty if TLS 1.3 is off)
     groups: dict[int, bool] = field(default_factory=dict)
     dh_bits: int | None = None
+    # From one hello at the highest TLS <= 1.2 version ("versions" section); None
+    # when not checked, not answered, or the server speaks TLS 1.3 only
+    secure_renegotiation: bool | None = None  # renegotiation_info in the ServerHello
+    compression: int | None = None            # compression method chosen, 0 = none
     http: HttpInfo | None = None
     cert: CertCheck | None = None
     notes: list[str] = field(default_factory=list)
@@ -262,8 +413,10 @@ class Scanner:
     # --- low level ------------------------------------------------------
 
     def _send(self, version: int, ciphers: Sequence[int], *, groups=None,
-              key_share_groups=None, want_key_exchange=None, want_certificate=False) -> Reply:
-        hello = build_client_hello(version, ciphers, self.sni, groups, key_share_groups)
+              key_share_groups=None, want_key_exchange=None, want_certificate=False,
+              compression=(COMPRESSION_NULL,)) -> Reply:
+        hello = build_client_hello(version, ciphers, self.sni, groups, key_share_groups,
+                                   compression)
         reply = probe(self.ip, self.port, hello, self.timeout, want_key_exchange,
                       want_certificate)
         if isinstance(reply, Failure) and reply.reason.startswith("connect"):
@@ -337,6 +490,26 @@ class Scanner:
         return (isinstance(reply, ServerHello) and reply.version == TLS13
                 and reply.group == code)
 
+    def check_renegotiation_and_compression(self, version: int) -> tuple[bool | None, int | None]:
+        """One TLS <= 1.2 hello offering DEFLATE, LZS and null compression, and the
+        renegotiation SCSV (as every legacy hello does). Returns (secure_renegotiation,
+        compression method the server chose); None where no answer was had. The
+        method is returned as chosen, even one that was not offered (findings
+        reports that as unknown).
+
+        A server that does not accept a hello with compression methods (it refuses, or
+        the connection drops) is asked again with null only: its renegotiation answer still counts, compression stays unknown.
+        tlsscan never renegotiates: it only reads what the ServerHello signals.
+        """
+        self.progress("renegotiation and compression")
+        hello = self._try(version, LEGACY_CIPHERS, compression=COMPRESSION_OFFERED)
+        if hello is not None:
+            return hello.secure_renegotiation, hello.compression
+        hello = self._try(version, LEGACY_CIPHERS)
+        if hello is not None:
+            return hello.secure_renegotiation, None
+        return None, None
+
     def check_dh_size(self, version: int, dhe: list[Cipher]) -> int | None:
         self.progress("DH parameters")
         codes = [c.code for c in dhe]
@@ -358,24 +531,23 @@ class Scanner:
         host = name if self.port == 443 else f"{name}:{self.port}"
         request = (f"GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: tlsscan/{__version__}\r\n"
                    "Accept: */*\r\nConnection: close\r\n\r\n").encode("ascii", "replace")
-        data = b""
+        data, failure = bytearray(), None
         try:
             with socket.create_connection((self.ip, self.port), timeout=self.timeout) as raw, \
                     ctx.wrap_socket(raw, server_hostname=self.sni or None) as tls:
                 tls.sendall(request)
-                while b"\r\n\r\n" not in data and len(data) < _MAX_HEAD:
-                    chunk = tls.recv(4096)
-                    if not chunk:
-                        break
-                    data += chunk
+                read_response_head(tls.recv, data)
         except (OSError, ValueError) as e:  # ssl.SSLError is an OSError
+            # OpenSSL messages quote what the server sent (alert text, names)
+            failure = clean_server_text(str(e))
             if not data:
-                # OpenSSL messages quote what the server sent (alert text, names)
-                return HttpInfo(error=f"HTTPS request failed: {clean_server_text(str(e))}")
-        return parse_response_head(data)
+                return HttpInfo(error=f"HTTPS request failed: {failure}")
+        return parse_response_head(bytes(data), failure)
 
-    def _handshake(self, ctx: ssl.SSLContext) -> bytes | None:
+    def _handshake(self, ctx: ssl.SSLContext,
+                   on_open: Callable[[ssl.SSLSocket], None] | None = None) -> bytes | None:
         """Complete a handshake with `ctx`; return the server's certificate (DER).
+        `on_open`, if given, is called with the TLS socket before it closes.
 
         One retry after a reset or timeout: after the protocol probes, a busy server or
         a rate limiter may drop the connection.
@@ -384,6 +556,8 @@ class Scanner:
             try:
                 with socket.create_connection((self.ip, self.port), timeout=self.timeout) as raw, \
                         ctx.wrap_socket(raw, server_hostname=self.sni or None) as tls:
+                    if on_open is not None:
+                        on_open(tls)
                     return tls.getpeercert(binary_form=True)
             except (ConnectionError, TimeoutError):
                 if attempt == 2:
@@ -442,8 +616,19 @@ class Scanner:
         if out.client_cert_required:
             out.trust_error = (f"the server asks for a client certificate and {failure}, so no "
                                "handshake could complete to verify the chain")
-            return out
+        else:
+            self._verify_chain(out, der)
+        if out.info.self_issued and out.verify_code == V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT:
+            # No CA certificate vouches for it. The names alone do not show that: a CA
+            # can have the same name as the certificate it signed.
+            out.intermediates_checked = True
+        elif not out.intermediates_checked and not out.chain_notes:
+            out.chain_notes.append(_unchecked_chain_note(out))
+        return out
 
+    def _verify_chain(self, out: CertCheck, der: bytes) -> None:
+        """Second handshake of check_certificate: verify the chain of `der` and, if it
+        verifies, read its intermediate certificates."""
         ctx = _permissive_context()
         ctx.verify_mode = ssl.CERT_REQUIRED
         try:
@@ -456,11 +641,17 @@ class Scanner:
         except (OSError, ssl.SSLError) as e:
             out.trust_error = f"cannot load {out.trust_store}: {e}"
             out.store_problem = True
-            return out
+            return
+        seen: dict[str, list[bytes] | None] = {}
         try:
-            verified = self._handshake(ctx)
+            verified = self._handshake(ctx, lambda tls: seen.update(chain=verified_chain(tls)))
             if verified == der:
                 out.trusted = True
+                out.intermediates, out.chain_notes = read_intermediates(seen.get("chain"))
+                if seen.get("chain") is not None:
+                    out.trust_anchor, notes = read_trust_anchor(seen["chain"])
+                    out.chain_notes += notes
+                out.intermediates_checked = not out.chain_notes
             else:
                 out.trust_error = (
                     "the verifying handshake got a different certificate "
@@ -480,7 +671,6 @@ class Scanner:
                     f"\"{out.verify_message}\" may only mean that the CA store is empty")
         except (OSError, ValueError) as e:
             out.trust_error = f"the verifying handshake failed: {clean_server_text(str(e))}"
-        return out
 
     # --- orchestration --------------------------------------------------
 
@@ -520,11 +710,15 @@ class Scanner:
                     result.dh_bits = self.check_dh_size(v, dhe)
                     break
 
+        legacy = next((v for v in reversed(LEGACY_VERSIONS) if supported.get(v)), None)
+        if "versions" in sections and legacy is not None:
+            result.secure_renegotiation, result.compression = \
+                self.check_renegotiation_and_compression(legacy)
+
         if "http" in sections and any(supported.values()):
             result.http = self.check_http()
 
         if "certs" in sections and any(supported.values()):
-            legacy = next((v for v in reversed(LEGACY_VERSIONS) if supported.get(v)), None)
             result.cert = self.check_certificate(legacy)
 
         if not any(supported.values()):

@@ -104,3 +104,29 @@ key_password = "<tls-keystore-password>"
 lang = "toml"
 source = "https://is.docs.wso2.com/en/latest/deploy/security/keystores/configure-keystores/"
 notes = "The [keystore.tls] block is the docs' \"Configure TLS keystore\" example (JKS and PKCS12 variants); the docs recommend distinct primary, internal and TLS keystores in production. Checked against the docs source for Identity Server 7.3 (wso2/docs-is), where the default keystore is wso2carbon.p12. The default certificate of that keystore is self-signed for CN=localhost (checked 2026-12-24 in wso2/product-is), so it fails both the trust and the host-name checks. Creating keystores and importing into the truststore: https://is.docs.wso2.com/en/latest/deploy/security/keystores/create-new-keystores/ . Mask the passwords in any plan or diff. Mozilla Server Side TLS 6.0 Intermediate: certificate type ECDSA (P-256) recommended, or RSA (2048 bits); lifespan 90 days (recommended) to 366 days; \"90 days is the recommended maximum certificate lifespan, to encourage certificate issuance automation\" (https://docs.tlsref.org/server-side-tls.html)."
+
+[[fixes]]
+id = "is-hsts"
+component = "https"
+findings = ["hsts"]
+title = "Enable HSTS with Tomcat's HttpHeaderSecurityFilter in each web application's web.xml"
+file = "<IS_HOME>/repository/deployment/server/webapps/<WEBAPP_NAME>/WEB-INF/web.xml"
+steps = "Identity Server ships with HSTS off. Add the filter below to the web.xml of the Console (webapps/console) and of every other web application that browsers reach, then restart. First make sure the certificate on this port is trusted by browsers: once they have the policy, they refuse certificate errors without a way to click through. Try a short hstsMaxAgeSeconds such as 300 first, then raise it. Leave out hstsIncludeSubDomains unless every subdomain of this host serves HTTPS with a trusted certificate."
+snippet = '''
+<filter>
+    <filter-name>HttpHeaderSecurityFilter</filter-name>
+    <filter-class>org.apache.catalina.filters.HttpHeaderSecurityFilter</filter-class>
+    <init-param>
+        <param-name>hstsMaxAgeSeconds</param-name>
+        <param-value>63072000</param-value>
+    </init-param>
+</filter>
+
+<filter-mapping>
+    <filter-name>HttpHeaderSecurityFilter</filter-name>
+    <url-pattern>*</url-pattern>
+</filter-mapping>
+'''
+lang = "xml"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/enable-hsts/"
+notes = "From \"Enable HTTP Strict Transport Security (HSTS) Headers\" for Identity Server 7.1, 7.2 and 7.3, which have the same text (read in the wso2/docs-is source, master branch, 2026-12-24): \"HSTS is not enabled for applications in the WSO2 Identity Server by default\"; the filter goes in each web application's web.xml; the docs use hstsMaxAgeSeconds 15768000, raised here to Mozilla's 63072000 (https://data.tlsref.org/guidelines/6.0.json); the filter mapping is the docs' own. Keep the init-param: Tomcat's hstsMaxAgeSeconds defaults to 0, which tells browsers to drop the policy. Tomcat's filter also sets X-Frame-Options (default DENY) and X-Content-Type-Options: nosniff unless antiClickJackingEnabled or blockContentTypeSniffingEnabled is false (https://tomcat.apache.org/tomcat-9.0-doc/config/filter.html#HTTP_Header_Security_Filter). Inferred, not tested: tlsscan requests GET /, so the finding stays orange until the web application that answers / (or redirects from it) has the filter. Check which one with curl -k -I https://<host>:9443/ ."

@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 
 from tlsscan.constants import SSL3, TLS10, TLS11, TLS12, TLS13, cipher_by_code
 from tlsscan.findings import Severity, evaluate, unknowns, verdict
+from tlsscan.hsts import parse_hsts
 from tlsscan.report import render_html, render_text, to_json
 from tlsscan.scanner import SECTIONS, HttpInfo, ScanResult
 
@@ -11,10 +12,14 @@ TLS13_SUITES = [0x1301, 0x1302, 0x1303]
 
 
 def make(protocols, ciphers=None, groups=None, weak_first=None, dh_bits=None, order=None,
-         http=None, cert=None):
+         http=None, cert=None, renegotiation=True, compression=0):
+    """A ScanResult. renegotiation and compression are what the TLS <= 1.2 hello saw,
+    and are dropped (as the scanner does) when the server speaks TLS 1.3 only."""
     r = ScanResult("example.test", 443, "192.0.2.1", "example.test", set(SECTIONS),
                    started=datetime.now(timezone.utc), finished=datetime.now(timezone.utc))
     r.protocols = {v: v in protocols for v in (TLS13, TLS12, TLS11, TLS10, SSL3)}
+    if any(r.protocols[v] for v in (TLS12, TLS11, TLS10, SSL3)):
+        r.secure_renegotiation, r.compression = renegotiation, compression
     r.ciphers = {v: [cipher_by_code(c) for c in cs] for v, cs in (ciphers or {}).items()}
     r.server_order = order or {v: True for v in r.ciphers}
     r.weak_first_pick = {v: cipher_by_code(c) for v, c in (weak_first or {}).items()}
@@ -23,6 +28,17 @@ def make(protocols, ciphers=None, groups=None, weak_first=None, dh_bits=None, or
     r.http = http
     r.cert = cert
     return r
+
+
+GOOD_HSTS = "max-age=63072000"
+
+
+def http_info(status="HTTP/1.1 200 OK", headers=(), error=None, hsts=GOOD_HSTS):
+    """An HTTP response as the scanner records it; by default with a green HSTS header."""
+    if error is not None:
+        return HttpInfo(error=error)
+    return HttpInfo(status, list(headers), hsts=hsts,
+                    hsts_policy=None if hsts is None else parse_hsts(hsts))
 
 
 def by_id(findings):
@@ -139,6 +155,35 @@ class MozillaProfileTests(unittest.TestCase):
         self.assertEqual(m.severity, Severity.COULD)
         self.assertEqual(m.evidence, ["TLS 1.3 group: ffdhe2048"])
 
+    def test_curves_outside_the_profile_are_orange_but_not_called_dhe(self):
+        for code, name in ((0x0019, "secp521r1"), (0x001E, "x448")):
+            with self.subTest(name):
+                r = make({TLS12, TLS13}, {TLS13: TLS13_SUITES, TLS12: self.MOZ12},
+                         groups={0x11EC: True, 0x001D: True, code: True})
+                m = by_id(evaluate(r))["mozilla-intermediate"]
+                self.assertEqual(m.severity, Severity.COULD)
+                self.assertEqual(m.evidence, [f"TLS 1.3 group: {name}"])
+                self.assertNotIn("DHE", m.detail)
+                self.assertIn("not weak", m.detail)
+
+    def test_curve_and_ffdhe_give_both_reasons(self):
+        r = make({TLS12, TLS13}, {TLS13: TLS13_SUITES, TLS12: self.MOZ12},
+                 groups={0x11EC: True, 0x0019: True, 0x0100: True})
+        m = by_id(evaluate(r))["mozilla-intermediate"]
+        self.assertEqual(len(m.evidence), 2)
+        self.assertIn("D(HE)at", m.detail)
+        self.assertIn("not weak", m.detail)
+
+    def test_post_quantum_groups_are_left_to_the_pqc_rule(self):
+        r = make({TLS12, TLS13}, {TLS13: TLS13_SUITES, TLS12: self.MOZ12},
+                 groups={0x11EC: False, 0x11EB: True, 0x6399: True, 0x001D: True})
+        self.assertEqual(by_id(evaluate(r))["mozilla-intermediate"].severity, Severity.OK)
+
+    def test_unsupported_groups_do_not_count(self):
+        r = make({TLS12, TLS13}, {TLS13: TLS13_SUITES, TLS12: self.MOZ12},
+                 groups={0x11EC: True, 0x0019: False, 0x001E: False})
+        self.assertEqual(by_id(evaluate(r))["mozilla-intermediate"].severity, Severity.OK)
+
     def test_rare_ciphers_and_ccm8_explained(self):
         r = make({TLS12, TLS13}, {TLS13: TLS13_SUITES + [0x1305], TLS12: STRONG12 + [0xC061]})
         m = by_id(evaluate(r))["mozilla-intermediate"]
@@ -153,9 +198,105 @@ class MozillaProfileTests(unittest.TestCase):
         self.assertNotIn("mozilla-intermediate", f)
 
 
+class RenegotiationCompressionRuleTests(unittest.TestCase):
+    def findings(self, protocols=(TLS12, TLS13), **kw):
+        r = make(set(protocols), {TLS13: TLS13_SUITES, TLS12: STRONG12},
+                 groups={0x11EC: True}, **kw)
+        return r, by_id(evaluate(r))
+
+    def test_modern_server_is_green(self):
+        r, f = self.findings()
+        self.assertEqual(f["renegotiation"].severity, Severity.OK)
+        self.assertEqual(f["compression"].severity, Severity.OK)
+        self.assertEqual(unknowns(r), [])
+
+    def test_unaccepted_compression_hello_is_not_called_a_refusal(self):
+        """The first hello may only have timed out."""
+        r, _ = self.findings(renegotiation=True, compression=None)
+        u, = unknowns(r)
+        self.assertEqual(u.id, "compression")
+        self.assertIn("did not accept", u.detail)
+        self.assertIn("rescan", u.detail)
+        self.assertIn("If it persists, the server refuses", u.detail)
+
+    def test_mozilla_reasons_start_a_sentence(self):
+        r = make({TLS13}, {TLS13: TLS13_SUITES}, groups={0x11EC: True, 0x001E: True})
+        f = {x.id: x for x in evaluate(r)}["mozilla-intermediate"]
+        self.assertIn("leaves them out. The elliptic curves", f.detail)
+
+    def test_no_renegotiation_info_is_red_without_claiming_more(self):
+        _, f = self.findings(renegotiation=False)
+        x = f["renegotiation"]
+        self.assertEqual(x.severity, Severity.MUST)
+        self.assertIn("does not signal", x.title)
+        self.assertIn("CVE-2009-3555", x.detail)
+        self.assertIn("does not attempt a renegotiation", x.detail)
+        self.assertEqual(x.evidence, ["TLS 1.2: no renegotiation_info in the ServerHello"])
+
+    def test_compression_is_red(self):
+        for method, name in ((1, "DEFLATE"), (64, "LZS")):
+            with self.subTest(name):
+                x = self.findings(compression=method)[1]["compression"]
+                self.assertEqual(x.severity, Severity.MUST)
+                self.assertIn(name, x.title)
+                self.assertIn("CVE-2012-4929", x.detail)
+
+    def test_tls13_only_is_green_not_absent(self):
+        """Otherwise --compare reports "not re-checked" once TLS 1.2 is turned off to fix it."""
+        r, f = self.findings(protocols=(TLS13,), renegotiation=None, compression=None)
+        self.assertIn("TLS 1.3 only", f["renegotiation"].title)
+        self.assertIn("TLS 1.3 only", f["compression"].title)
+        self.assertEqual(f["renegotiation"].severity, Severity.OK)
+        self.assertEqual(unknowns(r), [])
+
+    def test_highest_legacy_version_is_named(self):
+        r = make({TLS10}, {TLS10: [0xC013]}, renegotiation=False, compression=1)
+        f = by_id(evaluate(r))
+        self.assertTrue(f["renegotiation"].evidence[0].startswith("TLS 1.0"))
+        self.assertTrue(f["compression"].evidence[0].startswith("TLS 1.0"))
+
+    def test_undetermined_is_unknown(self):
+        r, f = self.findings(renegotiation=None, compression=None)
+        self.assertNotIn("renegotiation", f)
+        self.assertNotIn("compression", f)
+        self.assertEqual([u.id for u in unknowns(r)], ["renegotiation", "compression"])
+        r, f = self.findings(compression=None)
+        self.assertEqual(f["renegotiation"].severity, Severity.OK)
+        self.assertNotIn("compression", f)
+        self.assertEqual([u.id for u in unknowns(r)], ["compression"])
+
+    def test_unoffered_method_is_unknown_and_not_called_a_refusal(self):
+        r, f = self.findings(compression=99)
+        self.assertNotIn("compression", f)
+        self.assertEqual(f["renegotiation"].severity, Severity.OK)
+        [u] = unknowns(r)
+        self.assertEqual(u.id, "compression")
+        self.assertIn("chose compression method 99, which tlsscan did not offer", u.detail)
+        self.assertNotIn("refused", u.detail)
+        self.assertNotIn("accepted", u.detail)
+
+    def test_not_run_without_versions(self):
+        r = make({TLS12}, {TLS12: STRONG12}, renegotiation=False, compression=1)
+        r.sections = {"certs", "http"}
+        f = by_id(evaluate(r))
+        self.assertNotIn("renegotiation", f)
+        self.assertNotIn("compression", f)
+        self.assertEqual(unknowns(r), [])
+
+    def test_disabling_tls12_counts_as_fixed(self):
+        from tlsscan.compare import compare
+        before = make({TLS12, TLS13}, {TLS13: TLS13_SUITES, TLS12: STRONG12},
+                      renegotiation=False, compression=1)
+        after = make({TLS13}, {TLS13: TLS13_SUITES})
+        c = compare(to_json(before, evaluate(before)), "b.json", after, evaluate(after))
+        self.assertEqual({x.id for x in c.fixed} & {"renegotiation", "compression"},
+                         {"renegotiation", "compression"})
+        self.assertEqual(c.not_rechecked, [])
+
+
 class ServerHeaderTests(unittest.TestCase):
-    def scan(self, *headers, error=None, status="HTTP/1.1 200 OK"):
-        http = HttpInfo(status, list(headers), error)
+    def scan(self, *headers, error=None, status="HTTP/1.1 200 OK", hsts=GOOD_HSTS):
+        http = http_info(status, headers, error, hsts)
         return make({TLS12, TLS13}, {TLS13: TLS13_SUITES, TLS12: STRONG12}, http=http)
 
     def finding(self, *headers, error=None, status="HTTP/1.1 200 OK"):
@@ -205,10 +346,11 @@ class ServerHeaderTests(unittest.TestCase):
         self.assertEqual(j["unknown"][0]["id"], "server-header")
 
     def test_only_unknown_results_give_unknown_overall(self):
-        r = self.scan(status="HTTP/1.1 503 Service Unavailable")
+        r = self.scan(status="HTTP/1.1 503 Service Unavailable", hsts=None)
         r.sections = {"http"}
         f = evaluate(r)
         self.assertEqual(f, [])
+        self.assertEqual([u.id for u in unknowns(r)], ["server-header", "hsts"])
         self.assertIn("Overall: UNKNOWN", render_text(r, f, colour=False))
         self.assertEqual(to_json(r, f)["verdict"], "unknown")
         self.assertIn("pill grey", render_html(r, f))
@@ -245,7 +387,7 @@ class ServerHeaderTests(unittest.TestCase):
         self.assertIsNone(self.finding(error="no HTTP response"))
 
     def test_report_escapes_header_values(self):
-        http = HttpInfo("HTTP/1.1 200 OK", [("Server", "<script>x</script>/1.0")])
+        http = http_info(headers=[("Server", "<script>x</script>/1.0")])
         r = make({TLS13}, {TLS13: TLS13_SUITES}, http=http)
         out = render_html(r, evaluate(r))
         self.assertNotIn("<script>x", out)

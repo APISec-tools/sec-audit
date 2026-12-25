@@ -24,6 +24,7 @@ MAX_CERTIFICATES = 16  # certificates kept from a TLS <= 1.2 Certificate message
 
 EXT_SUPPORTED_VERSIONS = 43
 EXT_KEY_SHARE = 51
+EXT_RENEGOTIATION_INFO = 0xFF01  # RFC 5746
 
 # A HelloRetryRequest is a ServerHello with this fixed "random" (RFC 9846 4.2.3).
 HRR_RANDOM = bytes.fromhex(
@@ -43,6 +44,9 @@ class ServerHello:
     ecdhe_group: int | None = None  # TLS <= 1.2 ECDHE: named curve from ServerKeyExchange
     certificates: list[bytes] = field(default_factory=list)  # TLS <= 1.2: DER, server's first
     cert_request: bool = False  # TLS <= 1.2: the server sent a CertificateRequest
+    compression: int = 0        # compression method the server chose (0 = null)
+    # The server sent renegotiation_info: it supports secure renegotiation (RFC 5746)
+    secure_renegotiation: bool = False
 
 
 @dataclass(slots=True)
@@ -99,14 +103,17 @@ def parse_server_hello(body: bytes) -> ServerHello:
     random = r.take(32)
     r.take(r.u8())  # session id
     cipher = r.u16()
-    r.u8()  # compression
-    hello = ServerHello(version=legacy_version, cipher=cipher, hrr=random == HRR_RANDOM)
+    compression = r.u8()
+    hello = ServerHello(version=legacy_version, cipher=cipher, hrr=random == HRR_RANDOM,
+                        compression=compression)
     if r.remaining() >= 2:
         ext_r = _Reader(r.take(r.u16()))
         while ext_r.remaining() >= 4:
             ext_type = ext_r.u16()
             ext_body = ext_r.take(ext_r.u16())
-            if ext_type == EXT_SUPPORTED_VERSIONS and len(ext_body) >= 2:
+            if ext_type == EXT_RENEGOTIATION_INFO:
+                hello.secure_renegotiation = True
+            elif ext_type == EXT_SUPPORTED_VERSIONS and len(ext_body) >= 2:
                 hello.version = struct.unpack("!H", ext_body[:2])[0]
             elif ext_type == EXT_KEY_SHARE and len(ext_body) >= 2:
                 # ServerHello: group + key; HRR: selected_group only

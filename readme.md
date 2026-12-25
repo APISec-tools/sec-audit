@@ -4,7 +4,7 @@
 
 # TLS Auditing and Reporting
 
-tlsscan is a simple SSL Labs-style auditing tool for TLS servers. It reports which protocol versions a server accepts, which cipher suites it accepts for each version, whether it offers post-quantum (ML-KEM) key exchange, whether its certificate is trusted, valid for the host, far enough from expiry and in line with Mozilla's certificate profile, and whether its HTTP response headers give away the server software. 
+tlsscan is a simple auditing tool for TLS servers. It reports which protocol versions a server accepts, which cipher suites it accepts for each version, whether it offers post-quantum (ML-KEM) key exchange, whether it supports secure renegotiation and refuses TLS compression, whether its certificate chain is trusted, valid for the host, far enough from expiry and in line with Mozilla's certificate profile, whether its HTTP response headers give away the server software, and whether it sends HSTS. 
 
 Every result is sorted into a traffic-light report: **must change** (red), **could change** (orange) and **OK** (green), each with the evidence and a suggested fix. A skills is also available, allowing your favorite coding agent to help you fix the reported issues.
 
@@ -44,7 +44,7 @@ tlsscan https://example.com --json               # machine-readable output
 tlsscan https://example.com --brief              # findings only, no detail tables
 tlsscan https://example.com --tests pqc          # just the key exchange groups / PQC (fast)
 tlsscan https://example.com --tests pqc,versions # combine tests: comma-separated
-tlsscan https://example.com --tests http         # just the Server / X-Powered-By header check
+tlsscan https://example.com --tests http         # just the response headers: Server / X-Powered-By and HSTS
 tlsscan https://example.com --tests certs        # just the certificate checks
 tlsscan https://intranet.local --cafile corp-ca.pem  # verify the chain against an internal CA
 tlsscan https://10.0.0.5 --sni internal.example  # scan an IP but present a host name
@@ -77,7 +77,11 @@ Testing used *implicit* TLS: the TLS handshake starts as soon as the connection 
 
 
 
-`--tests` takes any combination of `versions` (protocol versions), `ciphers` (cipher suites per version, plus cipher order and DH size), `pqc` (TLS 1.3 key exchange groups, including post-quantum), `http` (response headers) and `certs` (the server certificate), or `all`, the default. Protocol versions are always probed, because every test needs to know which versions work; their findings only appear when `versions` or `ciphers` is selected.
+`--tests` takes any combination of `versions` (protocol versions, plus secure renegotiation and TLS compression), `ciphers` (cipher suites per version, plus cipher order and DH size; it includes `versions`), `pqc` (TLS 1.3 key exchange groups, including post-quantum), `http` (response headers: the server software they reveal, and HSTS) and `certs` (the server certificate and its chain), or `all`, the default. Protocol versions are always probed, because every test needs to know which versions work; their findings only appear when `versions` or `ciphers` is selected.
+
+> [!NOTE]
+>
+> The renegotiation, compression and HSTS checks, and the checks of intermediate certificates and the trust anchor, are new in this version, inside the existing `versions`, `http` and `certs` tests. A CI job that runs those tests can get a new exit code on a server that did not change: orange for a missing or short HSTS header, red for no secure renegotiation, TLS compression or a weak CA certificate.
 
 ### Additional options
 
@@ -131,7 +135,7 @@ tlsscan https://app.example.com --product python:uvicorn --json > before.json
 tlsscan https://app.example.com --product python:uvicorn --compare before.json
 ```
 
-The report gains a "Changes since baseline" section, and `comparison` in JSON. Findings are matched by id and sorted into fixed, improved (red to orange), unchanged, worse (worse severity or a new finding), new checks and not re-checked. A finding the rescan did not evaluate, for example because `--tests` left its test out, is "not re-checked", never "fixed". The other way round, a red or orange finding from a check the baseline did not run (fewer `--tests`, an older tlsscan without that check, or no result then) is a "new check", never "worse". A baseline taken from a different host or port gives a warning.
+The report gains a "Changes since baseline" section, and `comparison` in JSON. Findings are matched by id and sorted into fixed, improved (red to orange), unchanged, worse (worse severity or a new finding), new checks and not re-checked. A finding the rescan did not evaluate, for example because `--tests` left its test out, is "not re-checked", never "fixed". So is a certificate key or signature finding that was red in a baseline that had read CA certificates, and looks better while the rescan could not check them, and a Mozilla Intermediate finding that looks better while the rescan left out one of the tests (`ciphers`, `pqc`) the baseline built it from. The other way round, a red or orange finding from a check the baseline did not run (fewer `--tests`, an older tlsscan without that check, or no result then) is a "new check", never "worse". So is a finding that got worse only through what the baseline could not see: an intermediate certificate or trust anchor it could not check (for example because the server's certificate had expired then), a test it depends on that did not run then, or scope an older tlsscan did not have, such as the secp521r1 and x448 groups. When a finding keeps its colour only through such a part, what the baseline flagged is listed as fixed and the rest as a new check. A baseline taken from a different host or port gives a warning.
 
 ### Exit codes
 
@@ -151,27 +155,31 @@ This makes it usable as a CI or monitoring gate, e.g. `tlsscan https://host --br
 | SSL 3.0 / TLS 1.0 / TLS 1.1 | any enabled | | none enabled |
 | TLS 1.2 | neither TLS 1.2 nor 1.3 | | enabled (or TLS 1.3 only) |
 | TLS 1.3 | | not supported | supported |
+| Secure renegotiation (RFC 5746) | the TLS 1.2 (or older) ServerHello has no renegotiation_info (CVE-2009-3555) | | signalled, or TLS 1.3 only |
+| TLS compression | the server compresses records when offered DEFLATE or LZS (CRIME, CVE-2012-4929) | | none, or TLS 1.3 only |
 | NULL, anonymous, EXPORT, RC4, DES suites | any accepted | | none |
 | 3DES (Sweet32) | any accepted | | none |
 | Forward secrecy | | static RSA/DH key exchange accepted | all suites ECDHE/DHE |
 | CBC suites in TLS 1.2 | | any accepted | AEAD only |
 | Cipher choice | | a client listing weak suites first gets a weak one | server picks a strong suite |
 | DHE parameters | prime under 2048 bits | | 2048 bits or more |
-| Mozilla Intermediate (v6.0) | | strong suites or groups Mozilla leaves out: DHE (TLS 1.2 suites and TLS 1.3 ffdhe groups), ARIA, Camellia, SEED, AES-CCM, pre-standard ChaCha20 | cipher suites match Mozilla Intermediate, or Modern for TLS 1.3 only |
+| Mozilla Intermediate (v6.0) | | strong suites or groups Mozilla leaves out: DHE (TLS 1.2 suites and TLS 1.3 ffdhe groups), the secp521r1 and x448 curves, ARIA, Camellia, SEED, AES-CCM, pre-standard ChaCha20 | cipher suites match Mozilla Intermediate, or Modern for TLS 1.3 only |
 | Post-quantum key exchange | | not offered, or only the obsolete Kyber draft | X25519MLKEM768 or another ML-KEM group |
 | Certificate chain | self-signed, unknown issuer, intermediate certificates not sent, or an expired intermediate or root | | verifies against the system CA store, or `--cafile` |
 | Certificate host name | no subjectAltName matches the scanned name (also when only the Common Name does) | | a subjectAltName matches |
 | Certificate expiry | expired, or not valid yet | expires within 30 days, or within a third of its lifespan if that is shorter (a 6-day certificate turns orange 2 days before expiry): "expires in N days" | valid, with the days left |
 | Certificate lifespan | | more than 366 days (Mozilla Intermediate maximum) | 366 days or less (Mozilla recommends 90) |
-| Certificate key | RSA under 2048 bits, elliptic curves under 224 bits (e.g. P-192), DSA | another curve (e.g. P-224, P-521), Ed25519/Ed448 | ECDSA P-256 or P-384, RSA 2048 bits or more |
-| Certificate signature | MD5 or SHA-1 (including the older OIW identifiers and RSA-PSS with SHA-1) | strong but not in Mozilla's list (e.g. sha384WithRSAEncryption, RSA-PSS with SHA-256), or not recognised | sha256WithRSAEncryption, ecdsa-with-SHA256/384/512 |
+| Certificate key | RSA under 2048 bits or with public exponent 1 (or another invalid exponent), elliptic curves under 224 bits (e.g. P-192), DSA; on the server's certificate, an intermediate or the trust anchor (the root, or the CA certificate given to `--cafile`) | another curve (e.g. P-224, P-521), Ed25519/Ed448, on the server's certificate | ECDSA P-256 or P-384, RSA 2048 bits or more |
+| Certificate signature | MD5 or SHA-1 (including the older OIW identifiers and RSA-PSS with SHA-1), on the server's certificate or an intermediate | strong but not in Mozilla's list (e.g. sha384WithRSAEncryption, RSA-PSS with SHA-256), or not recognised, on the server's certificate | sha256WithRSAEncryption, ecdsa-with-SHA256/384/512 |
 | Server software in response headers | `Server`, `X-Powered-By`, `X-AspNet-Version` or `X-AspNetMvc-Version` contains a version number | a recognised product name (e.g. `WSO2 Carbon Server`, `ballerina`, `nginx`), or any `X-Powered-By` / `X-AspNet*` header | no such header, or a generic `Server` value. On a 502, 503 or 504 response this is reported as **unknown** instead |
+| HSTS (`Strict-Transport-Security`) | | missing, invalid (browsers ignore it), `max-age=0`, or `max-age` under 180 days | `max-age` of 180 days or more (Mozilla asks for 2 years: below that, the finding says so). Not checked for an IP address, which browsers never note as an HSTS host. On a 502, 503 or 504 response without the header: **unknown** |
 
 The baseline is [Mozilla Server Side TLS 6.0](https://docs.tlsref.org/server-side-tls.html), Intermediate profile ([JSON](https://data.tlsref.org/guidelines/6.0.json)): 
 
 - TLS 1.2 and 1.3; for TLS 1.2 only ECDHE suites with AES-GCM or ChaCha20-Poly1305; key exchange groups X25519MLKEM768, x25519, secp256r1 and secp384r1; the client chooses the cipher. Its constants are in `tlsscan/constants.py` (`MOZILLA_*`). 
 - Two orange checks are stricter than Mozilla's wording, which simply leaves these suites out of its lists: CBC and suites without [forward secrecy](https://en.wikipedia.org/wiki/Forward_secrecy#). 
-- The certificate checks follow the profile's `certificate_types`, `certificate_curves`, `rsa_key_size`, `certificate_signatures` and `maximum_certificate_lifespan`; the 30-day expiry countdown is `CERT_EXPIRY_WARN_DAYS`, next to them in `tlsscan/constants.py`, shortened to a third of the lifespan for short-lived certificates.
+- The certificate checks follow the profile's `certificate_types`, `certificate_curves`, `rsa_key_size`, `certificate_signatures` and `maximum_certificate_lifespan` for the server's certificate; the 30-day expiry countdown is `CERT_EXPIRY_WARN_DAYS`, next to them in `tlsscan/constants.py`, shortened to a third of the lifespan for short-lived certificates. Intermediate certificates are held only to the red conditions (broken hash, weak key): CAs commonly use sha384WithRSAEncryption, which is fine. The trust anchor is held to the weak-key condition only: clients rely on its key, not on its signature.
+- The HSTS minimum, `HSTS_MIN_AGE` (180 days), is tlsscan's own floor. Mozilla's `hsts_min_age` is 2 years (`MOZILLA_HSTS_MIN_AGE`): between the two, the finding stays green and mentions it.
 
 The rules live in `tlsscan/findings.py`, one small function each, so thresholds and wording are easy to change.
 
@@ -187,9 +195,11 @@ The rules live in `tlsscan/findings.py`, one small function each, so thresholds 
 
 - **DH size**: when DHE suites are accepted, the handshake is read up to the ServerKeyExchange to measure the prime.
 
-- **Certificate**: two handshakes with Python's `ssl` module, using the same protocol and cipher settings as the header check, so a legacy-only server can be checked too. The first verifies nothing: it fetches the server certificate, which tlsscan parses itself (a small DER reader in `tlsscan/x509.py`, no third-party code). The second verifies the chain against the system CA store, or `--cafile`, with host-name checking off: tlsscan matches the host name itself (subjectAltName only, wildcards covering exactly one label, RFC 9525). OpenSSL checks validity dates after it has built and trusted the chain, and uses the same error for an expired server certificate and an expired CA certificate. So a date error while the server's own certificate is within its dates means an intermediate or root has expired (red), and an expired server certificate on a trusted chain counts as trusted, its expiry being reported once, by the expiry check. A server that requires a client certificate aborts both handshakes: up to TLS 1.2 its certificate is sent unencrypted before that point, so tlsscan reads it from the raw handshake messages, runs the other checks on it, and reports trust as **unknown**. A `--cafile` that holds no certificate stops the scan with exit code 3. If Python has no CA certificates at all (a python.org macOS build before "Install Certificates.command", or a minimal container), trust is reported as **unknown** rather than red, except for a self-signed server certificate, which no CA store would trust. Names from the certificate are cleaned like the response headers below, except that subjectAltName DNS names are cut at 255 characters rather than 200, so that no valid name is shortened before it is matched. Expiry is counted from the start of the scan.
+- **Renegotiation and compression**: one more hello at the highest TLS 1.2 (or older) version, offering DEFLATE, LZS and null compression. Every legacy hello carries the renegotiation signal (TLS_EMPTY_RENEGOTIATION_INFO_SCSV), so the ServerHello shows whether the server supports RFC 5746 (it then answers with a renegotiation_info extension) and whether it compresses. If the server does not accept a hello with compression methods, tlsscan asks again with null only: the renegotiation answer still counts, and compression is reported as unknown. tlsscan never renegotiates, so it cannot tell whether a server that lacks RFC 5746 allows renegotiation at all. TLS 1.3 has neither feature, so a TLS 1.3-only server is green for both.
 
-- **Response headers**: for `https://` and `wss://` targets only, one HTTPS `GET /` (certificate not verified, redirects not followed). Only the response head is read, and only the four headers above are kept, so cookies and page content never reach the report. Header values and the status line come from the server, so before any report sees them, non-printable characters become visible `\xNN` escapes and each value is cut to 200 characters (at most 16 such headers are kept). 
+- **Certificate**: two handshakes with Python's `ssl` module, using the same protocol and cipher settings as the header check, so a legacy-only server can be checked too. The first verifies nothing: it fetches the server certificate, which tlsscan parses itself (a small DER reader in `tlsscan/x509.py`, no third-party code). The second verifies the chain against the system CA store, or `--cafile`, with host-name checking off, and reads the chain OpenSSL verified (Python 3.13+ has a public method for it; on 3.11 and 3.12 tlsscan uses the private one, and reports the intermediates as not checked if neither works). The certificates between the server's and the trust anchor are checked for broken signatures and weak keys, and the trust anchor for a weak key only, as nothing relies on its signature. tlsscan matches the host name itself (subjectAltName only, wildcards covering exactly one label, RFC 9525). OpenSSL checks validity dates after it has built and trusted the chain, and uses the same error for an expired server certificate and an expired CA certificate. So a date error while the server's own certificate is within its dates means an intermediate or root has expired (red), and an expired server certificate on a trusted chain counts as trusted, its expiry being reported once, by the expiry check. A server that requires a client certificate aborts both handshakes: up to TLS 1.2 its certificate is sent unencrypted before that point, so tlsscan reads it from the raw handshake messages, runs the other checks on it, and reports trust as **unknown**. A `--cafile` that holds no certificate stops the scan with exit code 3. If Python has no CA certificates at all (a python.org macOS build before "Install Certificates.command", or a minimal container), trust is reported as **unknown** rather than red, except for a self-signed server certificate, which no CA store would trust. Names from the certificate are cleaned like the response headers below, except that subjectAltName DNS names are cut at 255 characters rather than 200, so that no valid name is shortened before it is matched. Expiry is counted from the start of the scan.
+
+- **Response headers**: for `https://` and `wss://` targets only, one HTTPS `GET /` (certificate not verified, redirects not followed). Only the response head is read, and only the four headers above and the first `Strict-Transport-Security` header (the only one browsers use, RFC 6797) are kept, so cookies and page content never reach the report. A response head that never ends (a timeout, reset or close before the blank line after the headers, or more than 64 KB of headers) proves nothing about the headers it lost: the complete header lines that arrived are still judged (a disclosed version stays red), and a check whose header is missing is reported as unknown. Interim responses (1xx, such as `103 Early Hints`) are skipped; lines may end with CRLF or a bare LF (RFC 9112, section 2.2). The HSTS value is parsed as RFC 6797 section 6.1 defines it: directives separated by `;`, `max-age` required and made of digits, each directive at most once, unknown directives ignored. Header values and the status line come from the server, so before any report sees them, non-printable characters become visible `\xNN` escapes and each value is cut to 200 characters (at most 16 such headers are kept). 
 
   This stops a hostile server or proxy from sending terminal escape sequences that retitle the terminal or overwrite report lines. Removing the `Server` header and setting it to a generic value are both green. A 502, 503 or 504 response is a gateway error (RFC 9110): a proxy answered because the application did not, so a missing or generic header proves nothing and the result is reported as unknown, in a separate section that does not change the verdict. A product name or version on such a response is still reported. If the HTTPS request fails, or the port does not answer HTTP, the result is also unknown. CDN values such as `cloudflare` are not product names in this sense and stay green. The list of recognised products is `_PRODUCT_RE` in `tlsscan/findings.py`.
 
@@ -199,8 +209,8 @@ The rules live in `tlsscan/findings.py`, one small function each, so thresholds 
 
 ## Limitations
 
-- Only one certificate is checked: the one the server picks for Python's ClientHello. A server with both an RSA and an ECDSA certificate shows one of them. The intermediate certificates are used to verify the chain, but their own keys, signatures and dates are not checked.
-- No revocation (OCSP, CRL), OCSP stapling, Certificate Transparency or HSTS checks yet, though Mozilla's profile covers stapling and HSTS.
+- Only one certificate is checked: the one the server picks for Python's ClientHello. A server with both an RSA and an ECDSA certificate shows one of them. Intermediate certificates are checked for broken signatures and weak keys only when the chain verifies, and their dates only through OpenSSL's chain verification. OpenSSL hands over the chain only after a successful verification, so an untrusted chain or an expired server certificate leaves the intermediates and the trust anchor unchecked: the certificate details and the key and signature findings then say so.
+- No revocation (OCSP, CRL), OCSP stapling or Certificate Transparency checks yet, though Mozilla's profile covers stapling. HSTS preload status is not checked.
 - Chain trust depends on Python's CA store, which may differ from the stores of browsers and other clients.
 - The server's preferred order of key exchange groups is not measured; each group is probed on its own.
 - The header check sees only the response to `GET /` on the scanned port. Behind a load balancer or CDN, that is the front end's header; error pages, other paths and the backend are not checked.
@@ -221,11 +231,11 @@ Where to put the folder depends on the client (each one documents its own skills
 
 ## Development
 
-This tool was entirely developed using Claude Code. Why deny it. But:
+This tool was entirely developed using Claude Code.
 
 - Architecture was carefully crafted to be extensible (KB and new tests). It should be easy for anyone to extend this tool. 
 - KB only contains verified, referenced information (i.e. not assumed from the models memory)
-- Every addition to the code has gone through several code reviews and security reviews, using different sessions and models (and each review found something...) 
+- Every addition to the code has gone through several code reviews and security reviews, using different sessions and models
 - Skills are built in such as way that all actions must be approved. If you want the agent to be autonomous, you can edit the skill, but be careful depending on the system you're editing. Better approve than blindy trust configuration changes in a critical system. In any case, agent is instructed to always take a backup (do verify!)
 
 #### Running Unit Tests

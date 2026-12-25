@@ -146,6 +146,33 @@ class SecondReviewRegressionTests(unittest.TestCase):
                              ("EC", "explicit parameters", bits))
 
 
+class RsaExponentTests(unittest.TestCase):
+    def exponent(self, e):
+        return parse_certificate(b.certificate(key=b.spki("rsa", exponent=e))).key_exponent
+
+    def test_exponent_is_read(self):
+        for e in (65537, 3, 1, (1 << 64) - 1):
+            with self.subTest(e=e):
+                self.assertEqual(self.exponent(e), e)
+
+    def test_huge_exponent_is_not_stored(self):
+        """It would reach the JSON report: Python refuses to print an integer of more
+        than 4300 digits (ValueError), which would crash the scan."""
+        for e in (1 << 64, 1 << 20000):
+            with self.subTest(bits=e.bit_length()):
+                c = parse_certificate(b.certificate(key=b.spki("rsa", exponent=e)))
+                self.assertIsNone(c.key_exponent)
+                self.assertEqual((c.key_type, c.key_bits), ("RSA", 2048))
+
+    def test_missing_exponent_raises_x509error(self):
+        with self.assertRaises(X509Error):
+            parse_certificate(b.certificate(key=b.spki("rsa", exponent=None)))
+
+    def test_other_key_types_have_no_exponent(self):
+        for key in (b.spki("ec"), b.spki("ed25519"), b.spki("dsa", 2048)):
+            self.assertIsNone(parse_certificate(b.certificate(key=key)).key_exponent)
+
+
 class MalformedInputTests(unittest.TestCase):
     """Bytes from the server: anything malformed must raise X509Error, nothing else."""
 

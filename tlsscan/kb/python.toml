@@ -247,3 +247,73 @@ keyfile = "privkey.pem"
 lang = "python"
 source = "https://github.com/benoitc/gunicorn/blob/master/gunicorn/config.py"
 notes = "config.py defines the settings certfile (--certfile, \"SSL certificate file\") and keyfile (--keyfile, \"SSL key file\") in the SSL section. gunicorn builds its context with Python's ssl module, whose load_cert_chain takes the certificate followed by its CA certificates in one PEM file (https://docs.python.org/3/library/ssl.html#ssl.SSLContext.load_cert_chain). Mozilla Server Side TLS 6.0 Intermediate: certificate type ECDSA (P-256) recommended, or RSA (2048 bits); lifespan 90 days (recommended) to 366 days; \"90 days is the recommended maximum certificate lifespan, to encourage certificate issuance automation\" (https://docs.tlsref.org/server-side-tls.html)."
+
+[[fixes]]
+id = "py-renegotiation-compression"
+findings = ["renegotiation", "compression"]
+title = "Keep ssl.OP_NO_COMPRESSION set, and use an OpenSSL with RFC 5746"
+steps = "Every ssl.SSLContext starts with OP_NO_COMPRESSION set: look for code that clears it (`options &= ~ssl.OP_NO_COMPRESSION`) and remove that line. The renegotiation_info extension comes from OpenSSL, which supports RFC 5746 from 0.9.8m: check `python -c \"import ssl; print(ssl.OPENSSL_VERSION)\"`. If both are fine and tlsscan still reports a finding, a proxy or load balancer in front terminates TLS: fix it there."
+snippet = '''
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.options |= ssl.OP_NO_COMPRESSION  # set by default already: never clear it
+'''
+lang = "python"
+source = "https://docs.python.org/3/library/ssl.html#ssl.OP_NO_COMPRESSION"
+notes = "Python ssl docs, SSLContext: \"The options OP_NO_COMPRESSION, OP_CIPHER_SERVER_PREFERENCE, OP_SINGLE_DH_USE, OP_SINGLE_ECDH_USE, OP_NO_SSLv2, and OP_NO_SSLv3 (except for PROTOCOL_SSLv3) are set by default.\" OpenSSL SSL_CTX_set_options(3): SSL_OP_NO_COMPRESSION \"is set by default\", and compression \"is not available at security level 2 or above\", the default from OpenSSL 3.2 (https://docs.openssl.org/3.5/man3/SSL_CTX_set_options/). OpenSSL 0.9.8m for RFC 5746 is from Apache's mod_ssl reference (https://httpd.apache.org/docs/2.4/mod/mod_ssl.html#sslinsecurerenegotiation). Tested locally with Python 3.11.18 and OpenSSL 3.5.10: an http.server on a default SSLContext signalled secure renegotiation and chose no compression when offered DEFLATE and LZS."
+
+[[fixes]]
+id = "py-http-server-hsts"
+component = "stdlib"
+findings = ["hsts"]
+title = "http.server: send Strict-Transport-Security from end_headers()"
+applies_to = "http.server.BaseHTTPRequestHandler and its subclasses"
+file = "The module that defines the request handler"
+steps = "Override end_headers() in your handler to add the header before the headers are sent. send_error() goes through end_headers() too, so error responses get it as well. First make sure the certificate is trusted by browsers, and try a short max-age such as 300 first."
+snippet = '''
+class Handler(http.server.BaseHTTPRequestHandler):
+    def end_headers(self):
+        self.send_header("Strict-Transport-Security", "max-age=63072000")
+        super().end_headers()
+'''
+lang = "python"
+source = "https://docs.python.org/3/library/http.server.html#http.server.BaseHTTPRequestHandler.end_headers"
+notes = "From the http.server docs: send_header() \"Adds the HTTP header to an internal buffer which will be written to the output stream when either end_headers() or flush_headers() is invoked\". Tested locally with Python 3.11.18: with this override, tlsscan rated HSTS green, and a 404 from send_error() also carried the header. max-age 63072000 (2 years) is Mozilla's hsts_min_age (https://data.tlsref.org/guidelines/6.0.json)."
+
+[[fixes]]
+id = "uvicorn-hsts"
+component = "uvicorn"
+findings = ["hsts"]
+title = "uvicorn: add Strict-Transport-Security as a default response header (--header)"
+file = "The uvicorn start command (or uvicorn.run(..., headers=[...]))"
+steps = "Start uvicorn with the --header option below, which adds the header to the responses it sends, then rescan. If the application sets the header itself (framework middleware), configure it there instead, not in both places. First make sure the certificate is trusted by browsers, and try a short max-age such as 300 first."
+snippet = '''
+uvicorn app:app --ssl-certfile fullchain.pem --ssl-keyfile privkey.pem \
+    --header "Strict-Transport-Security:max-age=63072000"
+'''
+lang = "shell"
+source = "https://uvicorn.dev/settings/"
+notes = "uvicorn settings: \"--header <name:value> - Specify custom default HTTP response headers as a Name:Value pair. May be used multiple times.\" Not tested here: the local uvicorn ran on a Python whose TLS could not serve the test certificate. Rescan to check that the header also reaches error responses."
+
+[[fixes]]
+id = "gunicorn-hsts"
+component = "gunicorn"
+findings = ["hsts"]
+title = "gunicorn: add Strict-Transport-Security with a small WSGI middleware"
+file = "The module that gunicorn loads (the WSGI application)"
+steps = "gunicorn has no setting for response headers, so wrap the WSGI application: the middleware below adds the header to every response, including errors that the application itself returns. Point gunicorn at the wrapped application, then rescan. If the web framework can set HSTS itself, use that instead, not both. First make sure the certificate is trusted by browsers, and try a short max-age such as 300 first."
+snippet = '''
+def hsts(app, value="max-age=63072000"):
+    """Add Strict-Transport-Security to every response of the WSGI app."""
+    def wrapped(environ, start_response):
+        def start(status, headers, exc_info=None):
+            headers = [h for h in headers if h[0].lower() != "strict-transport-security"]
+            headers.append(("Strict-Transport-Security", value))
+            return start_response(status, headers, exc_info)
+        return app(environ, start)
+    return wrapped
+
+application = hsts(application)
+'''
+lang = "python"
+source = "https://peps.python.org/pep-3333/#the-start-response-callable"
+notes = "PEP 3333: the server calls the application with environ and start_response(status, response_headers, exc_info=None), where response_headers is a list of (name, value) tuples, and the arguments must be passed positionally, as here. Tested locally with wsgiref only: the wrapped application's 404 carried the header. Not tested with gunicorn, which was not installed. gunicorn/config.py (master, read 2026-12-24) has no setting that adds response headers (https://github.com/benoitc/gunicorn/blob/master/gunicorn/config.py)."

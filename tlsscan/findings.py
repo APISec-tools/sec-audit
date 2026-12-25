@@ -6,8 +6,9 @@ the rule; RULES at the bottom lists them in report order.
 
 from __future__ import annotations
 
+import ipaddress
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import IntEnum
 
@@ -16,9 +17,13 @@ from .constants import (
     CERT_EXPIRY_WARN_DAYS,
     DEPRECATED_VERSIONS,
     GROUPS_BY_CODE,
+    HSTS_MIN_AGE,
+    LEGACY_VERSIONS,
     MIN_EC_KEY_BITS,
     MOZILLA_CERT_CURVES,
     MOZILLA_CERT_SIGNATURES,
+    MOZILLA_GROUPS,
+    MOZILLA_HSTS_MIN_AGE,
     MOZILLA_MAX_CERT_LIFESPAN,
     MOZILLA_RECOMMENDED_CERT_LIFESPAN,
     MOZILLA_RSA_KEY_SIZE,
@@ -32,6 +37,7 @@ from .constants import (
     Strength,
     version_name,
 )
+from .hello import COMPRESSION_OFFERED
 from .scanner import ScanResult
 from .x509 import CertInfo, matches_hostname
 
@@ -135,6 +141,78 @@ def rule_tls13(r: ScanResult) -> Finding | None:
         "post-quantum groups such as X25519MLKEM768 are defined for TLS 1.3 only.",
         fix="Enable TLS 1.3 (OpenSSL 1.1.1+, Java 11+); upgrade the TLS stack if it lacks it.",
     )
+
+
+def _legacy_hello_checked(r: ScanResult) -> bool | None:
+    """Whether the renegotiation / compression hello applies: None when the versions
+    test did not run, False for a TLS 1.3-only server (nothing to check)."""
+    if "versions" not in r.sections:
+        return None
+    return any(r.protocols.get(v) for v in LEGACY_VERSIONS)
+
+
+def rule_renegotiation(r: ScanResult) -> Finding | None:
+    applies = _legacy_hello_checked(r)
+    if applies is None:
+        return None
+    if not applies:
+        return Finding("renegotiation", Severity.OK, "No renegotiation: TLS 1.3 only",
+                       "TLS 1.3 has no renegotiation (RFC 9846).")
+    if r.secure_renegotiation is None:
+        return None  # see unknowns()
+    if r.secure_renegotiation:
+        return Finding("renegotiation", Severity.OK,
+                       "Secure renegotiation supported (RFC 5746)")
+    return Finding(
+        "renegotiation", Severity.MUST,
+        "Server does not signal secure renegotiation (RFC 5746)",
+        "tlsscan's hello carried the renegotiation signal (TLS_EMPTY_RENEGOTIATION_INFO_SCSV) "
+        "and the server's reply had no renegotiation_info extension, so the server does not "
+        "support RFC 5746. Without it, renegotiation lets a man in the middle inject data "
+        "at the start of the client's session (CVE-2009-3555). RFC 9325 (section 3.5) says "
+        "TLS 1.2 servers MUST implement it and clients MUST abort the handshake without "
+        "it, whether or not either side renegotiates; OpenSSL 3 clients refuse such "
+        "servers by default. tlsscan does not attempt a renegotiation, "
+        "so whether this server allows one was not tested.",
+        [f"{version_name(_highest_legacy(r))}: no renegotiation_info in the ServerHello"],
+        "Upgrade the TLS library or server: every maintained TLS stack supports RFC 5746. "
+        "If an old load balancer or TLS proxy terminates TLS in front of the server, "
+        "upgrade or replace it.",
+    )
+
+
+COMPRESSION_NAMES = {1: "DEFLATE", 64: "LZS"}
+
+
+def rule_compression(r: ScanResult) -> Finding | None:
+    applies = _legacy_hello_checked(r)
+    if applies is None:
+        return None
+    if not applies:
+        return Finding("compression", Severity.OK, "No TLS compression: TLS 1.3 only",
+                       "TLS 1.3 has no compression (RFC 9846).")
+    if r.compression is None or r.compression not in COMPRESSION_OFFERED:
+        return None  # see unknowns()
+    if r.compression == 0:
+        return Finding("compression", Severity.OK, "TLS compression disabled")
+    name = COMPRESSION_NAMES.get(r.compression, f"method {r.compression}")
+    return Finding(
+        "compression", Severity.MUST, f"TLS compression enabled ({name})",
+        "The server chose to compress TLS records. An attacker who can make the client "
+        "send chosen data next to a secret, such as a cookie, then learns the secret from "
+        "the size of the encrypted records (CRIME, CVE-2012-4929). RFC 9325 (section 3.3) "
+        "says TLS 1.2 deployments SHOULD NOT support TLS-level compression, and TLS 1.3 "
+        "removed it.",
+        [f"{version_name(_highest_legacy(r))}: server chose {name} compression when offered "
+         "DEFLATE, LZS and none"],
+        "Disable TLS compression in the server's TLS configuration. With OpenSSL, do not "
+        "clear SSL_OP_NO_COMPRESSION, which it sets by default; OpenSSL 3.2 and later do "
+        "not compress at their default security level either.",
+    )
+
+
+def _highest_legacy(r: ScanResult) -> int:
+    return next(v for v in reversed(LEGACY_VERSIONS) if r.protocols.get(v))
 
 
 def rule_insecure_ciphers(r: ScanResult) -> Finding | None:
@@ -278,6 +356,8 @@ _MOZILLA_REASONS = {
     "rare": "Mozilla disables ARIA, Camellia and SEED for low client support",
     "draft": "the ChaCha20 suites ending in _OLD use pre-standard codepoints, not the "
              "ones RFC 7905 assigns",
+    "curve": "the elliptic curves listed are not weak, only outside the profile, whose "
+             "groups are X25519MLKEM768, x25519, secp256r1 and secp384r1",
 }
 
 
@@ -299,7 +379,8 @@ def rule_mozilla(r: ScanResult) -> Finding | None:
     """Strong-but-unneeded algorithms that Mozilla's Intermediate profile leaves out.
 
     Weak and insecure suites are reported by the rules above, so only suites that
-    pass them (forward secret + AEAD) are listed here, plus FFDHE groups in TLS 1.3.
+    pass them (forward secret + AEAD) are listed here, plus TLS 1.3 groups outside
+    MOZILLA_GROUPS. Post-quantum groups are left to rule_pqc.
     """
     has_ciphers = "ciphers" in r.sections
     if not has_ciphers and "groups" not in r.sections:
@@ -313,14 +394,14 @@ def rule_mozilla(r: ScanResult) -> Finding | None:
                 extras.append((f"{version_name(v)}: {c.name}", key))
     for code, ok in r.groups.items():
         g = GROUPS_BY_CODE[code]
-        if ok and g.bits:
-            extras.append((f"TLS 1.3 group: {g.name}", "DHE"))
+        if ok and code not in MOZILLA_GROUPS and not g.pqc:
+            extras.append((f"TLS 1.3 group: {g.name}", "DHE" if g.bits else "curve"))
     ref = f"Server Side TLS {MOZILLA_VERSION}"
     if extras:
         keys = [k for k in _MOZILLA_REASONS if any(k == e[1] for e in extras)]
+        reasons = "; ".join(_MOZILLA_REASONS[k] for k in keys)
         detail = ("These pass the checks above, but Mozilla's Intermediate profile ("
-                  + ref + ") leaves them out. " + "; ".join(_MOZILLA_REASONS[k] for k in keys)
-                  + ".")
+                  + ref + ") leaves them out. " + reasons[:1].upper() + reasons[1:] + ".")
         return Finding(
             "mozilla-intermediate", Severity.COULD,
             f"{len(extras)} cipher suite(s) or group(s) outside Mozilla Intermediate",
@@ -586,7 +667,137 @@ def rule_cert_lifespan(r: ScanResult) -> Finding | None:
     return Finding("cert-lifespan", Severity.OK, f"Certificate lifespan is {days} days", detail)
 
 
+def broken_key(c: CertInfo) -> tuple[str, str, str] | None:
+    """(kind, key, why) when the key of `c` is broken or too weak to rely on (red),
+    else None: kind is Broken, Weak or Obsolete, key describes it. For the server's
+    certificate and its intermediates alike."""
+    label = c.key_label()
+    e = c.key_exponent
+    if c.key_type in ("RSA", "RSA-PSS") and (
+            c.bad_huge_exponent or e is not None and (e < 3 or e % 2 == 0)):
+        why = ("RFC 8017 (section 3.1) requires an RSA public exponent that is odd and at "
+               "least 3.")
+        if e == 1:
+            why += (" With exponent 1, RSA does nothing: a valid signature is the padded "
+                    "hash of the message itself, so anyone can forge one.")
+        what = "an invalid public exponent of over 64 bits" if e is None else \
+            f"public exponent {e}"
+        return "Broken", f"{label} with {what}", why
+    if c.key_type in ("RSA", "RSA-PSS") and (c.key_bits or 0) < MOZILLA_RSA_KEY_SIZE:
+        return ("Weak", label,
+                "RSA keys under 2048 bits are within reach of well-funded attackers, and "
+                "NIST disallowed them for signatures after 2013 (SP 800-131A).")
+    if c.key_type == "EC" and c.key_bits and c.key_bits < MIN_EC_KEY_BITS:
+        return ("Weak", label,
+                f"Elliptic-curve keys under {MIN_EC_KEY_BITS} bits give less than the "
+                "112-bit security that NIST requires (SP 800-131A), the level of RSA 2048.")
+    if c.key_type == "DSA":
+        return ("Obsolete", label,
+                "TLS 1.3 removed DSA (RFC 9846, section 1.3), and publicly trusted CAs no "
+                "longer issue DSA certificates.")
+    return None
+
+
+_BROKEN_HASH_WHY = ("MD5 and SHA-1 have practical collision attacks (for SHA-1: SHAttered, "
+                    "https://shattered.io/), so a certificate with the same signature can be "
+                    "forged. Browsers reject SHA-1 certificates.")
+
+
+def broken_signature(c: CertInfo) -> bool:
+    """The signature on `c` uses a hash with practical collisions (red)."""
+    return c.sig_alg in BROKEN_SIGNATURES
+
+
+_INTERMEDIATE_FIX = ("Install the intermediate certificate your CA issues now in place of "
+                     "this one: the server sends it after its own certificate, in the same "
+                     "file or keystore entry. The server's key and certificate can stay. If "
+                     "the CA issues only this intermediate, move to a CA that does not.")
+
+
+_ANCHOR_FIX = ("Replace the trust anchor (the root, or the CA certificate given to --cafile) "
+               "with one whose key is ECDSA P-256 or P-384, or RSA "
+               f"{MOZILLA_RSA_KEY_SIZE} bits or more, reissue the certificates below it, and "
+               "have clients trust the new one. A public CA's root this weak should no "
+               "longer be in any trust store: check the CA store the scan used.")
+
+_INTERMEDIATE = "Intermediate certificate"
+_ANCHOR = "Trust anchor"
+
+
+def _ca_problems(r: ScanResult, test, anchor: bool) -> list[tuple[str, CertInfo, object]]:
+    """(role, CA certificate, result of `test`) for each CA certificate of the chain
+    that `test` flags: the intermediates, and with `anchor` the trust anchor."""
+    cas = [(_INTERMEDIATE, i) for i in r.cert.intermediates]
+    if anchor and r.cert.trust_anchor is not None:
+        cas.append((_ANCHOR, r.cert.trust_anchor))
+    return [(role, i, res) for role, i in cas if (res := test(i))]
+
+
+def _ca_evidence(role: str, i: CertInfo, what: str) -> list[str]:
+    return [f"{role}: {i.subject}", what, f"Issued by: {i.issuer}"]
+
+
+def _ca_fix(problems: list[tuple[str, CertInfo, object]]) -> str:
+    roles = {role for role, _, _ in problems}
+    return " ".join(fix for role, fix in ((_INTERMEDIATE, _INTERMEDIATE_FIX),
+                                          (_ANCHOR, _ANCHOR_FIX)) if role in roles)
+
+
+def _chain_caveat(r: ScanResult, f: Finding | None) -> Finding | None:
+    """A green or orange cert-key / cert-signature finding judged the server's own
+    certificate only when the intermediates went unchecked: say so. A red one
+    stands whatever the intermediates hold."""
+    if f is not None and f.severity != Severity.MUST and not r.cert.intermediates_checked:
+        f.detail = (f.detail + " " if f.detail else "") + (
+            "This covers the server's certificate only: the intermediate certificates "
+            "were not checked, nor the trust anchor's key (see the certificate's chain "
+            "notes).")
+    return f
+
+
+# Findings whose scope grew without a new id (see judged_with_less).
+RESCOPED_FINDING_IDS = frozenset({"cert-key", "cert-signature", "mozilla-intermediate"})
+
+
+def judged_with_less(r: ScanResult, fid: str, *, intermediates: bool = True,
+                     trust_anchor: bool = True, newer_scope: bool = True,
+                     sections: set[str] | None = None) -> Finding | None:
+    """`fid` (one of RESCOPED_FINDING_IDS) as a scan that saw less would have judged
+    it: without the intermediate certificates, without the trust anchor, or, with
+    newer_scope False, as tlsscan judged it before the report had a `checks` list
+    (no RSA exponent check, no elliptic curve groups outside the profile). `sections`,
+    if given, are those the other scan ran (for mozilla-intermediate). --compare
+    uses it to tell what a baseline could not have seen from a real change."""
+    if fid == "mozilla-intermediate":
+        if sections is not None:
+            r = replace(r, sections=r.sections & sections,
+                        groups=r.groups if "groups" in sections else {})
+        if not newer_scope:
+            r = replace(r, groups={code: ok for code, ok in r.groups.items()
+                                   if not _curve_outside_profile(code)})
+        return rule_mozilla(r)
+    rule = {"cert-key": _cert_key, "cert-signature": _cert_signature}[fid]
+    if r.cert is None or r.cert.info is None:
+        return None
+    cert = replace(r.cert, intermediates=r.cert.intermediates if intermediates else [],
+                   trust_anchor=r.cert.trust_anchor if trust_anchor else None)
+    if not newer_scope:
+        cert = replace(cert, info=replace(cert.info, key_exponent=None,
+                                               bad_huge_exponent=False))
+    return rule(replace(r, cert=cert))
+
+
+def _curve_outside_profile(code: int) -> bool:
+    """An elliptic curve group (not DHE, not post-quantum) outside MOZILLA_GROUPS."""
+    g = GROUPS_BY_CODE[code]
+    return code not in MOZILLA_GROUPS and not g.pqc and not g.bits
+
+
 def rule_cert_key(r: ScanResult) -> Finding | None:
+    return _chain_caveat(r, _cert_key(r))
+
+
+def _cert_key(r: ScanResult) -> Finding | None:
     c = _cert(r)
     if c is None:
         return None
@@ -595,33 +806,31 @@ def rule_cert_key(r: ScanResult) -> Finding | None:
           f"and RSA keys of at least {MOZILLA_RSA_KEY_SIZE} bits, and recommends ECDSA P-256."
     fix = _REISSUE + ("Generate the new key as ECDSA P-256 (recommended) or RSA "
                       f"{MOZILLA_RSA_KEY_SIZE} bits or more.")
+    weak_cas = _ca_problems(r, broken_key, anchor=True)
+    ca_evidence = [line for role, i, (_, key, _) in weak_cas
+                   for line in _ca_evidence(role, i, f"Key: {key}")]
+    broken = broken_key(c)
+    if broken is not None:
+        kind, key, why = broken
+        return Finding("cert-key", Severity.MUST, f"{kind} certificate key: {key}",
+                       ref + " " + why, [f"Subject: {c.subject}", f"Key: {label}"] + ca_evidence,
+                       fix + (" " + _ca_fix(weak_cas) if weak_cas else ""))
+    if weak_cas:
+        role, _, (kind, key, why) = weak_cas[0]
+        more = f" (and {len(weak_cas) - 1} more)" if len(weak_cas) > 1 else ""
+        where = "an intermediate certificate" if role == _INTERMEDIATE else "the trust anchor"
+        return Finding(
+            "cert-key", Severity.MUST, f"{kind} key in {where}: {key}{more}",
+            why + " A client that trusts the chain relies on the key of every certificate "
+            "in it, the trust anchor's included: whoever recovers one of these keys can "
+            "issue a certificate for any server that the client accepts.",
+            ca_evidence, _ca_fix(weak_cas))
     if c.key_type == "RSA" and c.key_bits and c.key_bits >= MOZILLA_RSA_KEY_SIZE:
         return Finding("cert-key", Severity.OK, f"Certificate key: {label}",
                        "Allowed by Mozilla Intermediate. Mozilla recommends ECDSA P-256 keys, "
                        "which make smaller certificates and faster handshakes.")
     if c.key_type == "EC" and c.curve in MOZILLA_CERT_CURVES:
         return Finding("cert-key", Severity.OK, f"Certificate key: {label}")
-    if c.key_type in ("RSA", "RSA-PSS") and (c.key_bits or 0) < MOZILLA_RSA_KEY_SIZE:
-        return Finding(
-            "cert-key", Severity.MUST, f"Weak certificate key: {label}",
-            ref + " RSA keys under 2048 bits are within reach of well-funded attackers, and "
-            "NIST disallowed them for signatures after 2013 (SP 800-131A).",
-            [f"Subject: {c.subject}", f"Key: {label}"], fix,
-        )
-    if c.key_type == "EC" and c.key_bits and c.key_bits < MIN_EC_KEY_BITS:
-        return Finding(
-            "cert-key", Severity.MUST, f"Weak certificate key: {label}",
-            ref + f" Elliptic-curve keys under {MIN_EC_KEY_BITS} bits give less than the "
-            "112-bit security that NIST requires (SP 800-131A), the level of RSA 2048.",
-            [f"Subject: {c.subject}", f"Key: {label}"], fix,
-        )
-    if c.key_type == "DSA":
-        return Finding(
-            "cert-key", Severity.MUST, f"Obsolete certificate key: {label}",
-            ref + " TLS 1.3 removed DSA (RFC 9846, section 1.3), and publicly trusted "
-            "CAs no longer issue DSA certificates.",
-            [f"Subject: {c.subject}", f"Key: {label}"], fix,
-        )
     if c.key_type in ("Ed25519", "Ed448"):
         why = (" Mozilla leaves EdDSA certificates out because client support is still "
                "limited: web browsers do not accept them.")
@@ -642,6 +851,10 @@ def rule_cert_key(r: ScanResult) -> Finding | None:
 
 
 def rule_cert_signature(r: ScanResult) -> Finding | None:
+    return _chain_caveat(r, _cert_signature(r))
+
+
+def _cert_signature(r: ScanResult) -> Finding | None:
     c = _cert(r)
     if c is None:
         return None
@@ -649,17 +862,27 @@ def rule_cert_signature(r: ScanResult) -> Finding | None:
     # A dotted OID, alone or as the hash of RSASSA-PSS: not in constants.SIGNATURE_OIDS
     # or HASH_OIDS, so tlsscan cannot tell whether it is broken.
     unknown = c.sig_alg.rsplit(" ", 1)[-1][:1].isdigit()
-    if c.sig_alg in MOZILLA_CERT_SIGNATURES:
-        return Finding("cert-signature", Severity.OK, f"Certificate signature: {c.sig_alg}")
-    if c.sig_alg in BROKEN_SIGNATURES:
+    weak_cas = _ca_problems(r, broken_signature, anchor=False)  # nothing checks its signature
+    ca_evidence = [line for role, i, _ in weak_cas
+                   for line in _ca_evidence(role, i, f"Signature algorithm: {i.sig_alg}")]
+    if broken_signature(c):
         return Finding(
             "cert-signature", Severity.MUST,
-            f"Certificate signed with a broken hash: {c.sig_alg}",
-            "MD5 and SHA-1 have practical collision attacks (for SHA-1: SHAttered, "
-            "https://shattered.io/), so a certificate with the same signature can be forged. "
-            "Browsers reject SHA-1 certificates.",
-            [f"Signature algorithm: {c.sig_alg}", f"Issuer: {c.issuer}"], fix,
+            f"Certificate signed with a broken hash: {c.sig_alg}", _BROKEN_HASH_WHY,
+            [f"Signature algorithm: {c.sig_alg}", f"Issuer: {c.issuer}"] + ca_evidence,
+            fix + (" " + _INTERMEDIATE_FIX if weak_cas else ""),
         )
+    if weak_cas:
+        more = f" (and {len(weak_cas) - 1} more)" if len(weak_cas) > 1 else ""
+        return Finding(
+            "cert-signature", Severity.MUST,
+            f"Intermediate certificate signed with a broken hash: {weak_cas[0][1].sig_alg}{more}",
+            _BROKEN_HASH_WHY + " A client that trusts the chain relies on every signature "
+            "in it except the root's, so a forged intermediate can vouch for any server.",
+            ca_evidence, _INTERMEDIATE_FIX,
+        )
+    if c.sig_alg in MOZILLA_CERT_SIGNATURES:
+        return Finding("cert-signature", Severity.OK, f"Certificate signature: {c.sig_alg}")
     if unknown:
         title = f"Certificate signature algorithm {c.sig_alg} is not recognised"
         why = ("tlsscan does not know this algorithm, so it cannot say whether it is broken. "
@@ -712,18 +935,56 @@ class Unknown:
 
 def unknowns(r: ScanResult) -> list[Unknown]:
     out: list[Unknown] = []
+    if _legacy_hello_checked(r):
+        version = version_name(_highest_legacy(r))
+        if r.secure_renegotiation is None:
+            out.append(Unknown(
+                "renegotiation", "Secure renegotiation: unknown",
+                f"The server accepted {version} earlier, but not the {version} hello sent "
+                "to check secure renegotiation and compression. Rescan."))
+        if r.secure_renegotiation is None and r.compression is None:
+            # Listed under its own id: --compare must not take it for checked.
+            out.append(Unknown(
+                "compression", "TLS compression: unknown",
+                f"The {version} hello that checks it was not answered. Rescan."))
+        if r.secure_renegotiation is not None and r.compression is None:
+            out.append(Unknown(
+                "compression", "TLS compression: unknown",
+                f"The server did not accept a {version} hello that offered compression "
+                "methods, but accepted one that offered none, so tlsscan could not see "
+                "whether it would compress. A dropped connection or a timeout can cause "
+                "this: rescan. If it persists, the server refuses such hellos."))
+        elif r.compression is not None and r.compression not in COMPRESSION_OFFERED:
+            out.append(Unknown(
+                "compression", "TLS compression: unknown",
+                f"In answer to a {version} hello, the server chose compression method "
+                f"{r.compression}, which tlsscan did not offer. The TLS 1.2 specification "
+                "(RFC 5246, section 7.4.1.3) lets a server choose only a method the client "
+                "offered, so clients abort such a handshake, and tlsscan cannot tell "
+                "whether the server would compress with a method it was offered."))
     h = r.http
-    if h is not None and h.error:
+    if h is not None and h.error and rule_server_header(r) is None:
+        advice = (" The missing part may hold the headers checked here. Rescan; if this "
+                  "persists, the server or a proxy in front of it cuts its responses short."
+                  if h.cut_off else
+                  " If this port does not carry HTTP, scan it with the scheme of its protocol "
+                  "(e.g. ldaps://, smtps://, or tls:// for others): the header check then "
+                  "does not run.")
         out.append(Unknown("server-header", "Server header: not checked",
-                           f"{h.error}. If this port does not carry HTTP, scan it with the "
-                           "scheme of its protocol (e.g. ldaps://, smtps://, or tls:// for "
-                           "others): the header check then does not run."))
-    elif h is not None and h.code in GATEWAY_ERRORS and rule_server_header(r) is None:
-        out.append(Unknown(
-            "server-header", f"Server header: unknown (HTTP {h.code} {GATEWAY_ERRORS[h.code]})",
-            f"GET / returned HTTP {h.code}, a gateway error: a proxy or load balancer "
-            "answered because the application did not, so the application's own "
-            "headers were not seen. Rescan when the application is up."))
+                           f"{h.error}.{advice}"))
+    elif h is not None and not h.error and h.code in GATEWAY_ERRORS:
+        gateway = (f"GET / returned HTTP {h.code}, a gateway error: a proxy or load balancer "
+                   "answered because the application did not, so the application's own "
+                   "headers were not seen. Rescan when the application is up.")
+        if rule_server_header(r) is None:
+            out.append(Unknown(
+                "server-header",
+                f"Server header: unknown (HTTP {h.code} {GATEWAY_ERRORS[h.code]})", gateway))
+        if rule_hsts(r) is None and not _checked_name_is_ip(r):
+            out.append(Unknown("hsts", f"HSTS: unknown (HTTP {h.code} {GATEWAY_ERRORS[h.code]})",
+                               gateway))
+    if h is not None and h.error and rule_hsts(r) is None and not _checked_name_is_ip(r):
+        out.append(Unknown("hsts", "HSTS: not checked", f"{h.error}."))
     c = r.cert if "certs" in r.sections else None
     if c is not None and c.info is None:
         out.append(Unknown("certificate", "Certificate: not checked",
@@ -743,7 +1004,7 @@ def unknowns(r: ScanResult) -> list[Unknown]:
 
 
 def rule_server_header(r: ScanResult) -> Finding | None:
-    if r.http is None or r.http.error:
+    if r.http is None or (r.http.error and not r.http.cut_off):
         return None
     gateway = r.http.code in GATEWAY_ERRORS
     versioned, named, generic = [], [], []
@@ -755,7 +1016,7 @@ def rule_server_header(r: ScanResult) -> Finding | None:
             named.append(line)
         else:
             generic.append(line)
-    if gateway and not (versioned or named):
+    if (gateway or r.http.cut_off) and not (versioned or named):
         return None  # no verdict: see unknowns()
     seen_on = (f" Seen on an HTTP {r.http.code} response, so these headers come from "
                "whatever answered in front of the application." if gateway else "")
@@ -791,10 +1052,83 @@ def rule_server_header(r: ScanResult) -> Finding | None:
                    "No Server or X-Powered-By header in the response")
 
 
+def _checked_name_is_ip(r: ScanResult) -> bool:
+    try:
+        ipaddress.ip_address((r.sni or r.host).strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def _age(seconds: int) -> str:
+    if seconds < 86400:
+        return f"{seconds} second{'s' if seconds != 1 else ''}"
+    return f"{seconds} seconds ({_days(seconds / 86400)} days)"
+
+
+def rule_hsts(r: ScanResult) -> Finding | None:
+    h = r.http
+    # Browsers never note an IP address as an HSTS host (RFC 6797, section 8.1.1).
+    if h is None or (h.error and not h.cut_off) or _checked_name_is_ip(r):
+        return None
+    policy = h.hsts_policy
+    if policy is None and h.cut_off:
+        return None  # the lost part may have held it: see unknowns()
+    if policy is None and h.code in GATEWAY_ERRORS:
+        return None  # no verdict: see unknowns()
+    evidence = ([f"Strict-Transport-Security: {h.hsts}"] if h.hsts is not None else
+                [f"No Strict-Transport-Security header in the response to GET / ({h.status})"])
+    fix = (f"Send `Strict-Transport-Security: max-age={MOZILLA_HSTS_MIN_AGE}` (Mozilla's "
+           f"value; at least {HSTS_MIN_AGE}, 180 days) on every HTTPS response. Browsers then "
+           "use only HTTPS for this host for max-age seconds, and no longer let users click "
+           "through certificate errors: make sure the certificate is trusted and every page "
+           "works over HTTPS first. Start with a short max-age such as 300 and raise it once "
+           "nothing breaks. Leave out includeSubDomains and preload unless every subdomain "
+           "serves HTTPS with a trusted certificate: browsers remember them too, and leaving "
+           "a preload list takes months.")
+    why = ("Without HSTS (RFC 6797), a browser sent to http:// (a typed address, an old "
+           "link) first connects without encryption, where an attacker on the network can "
+           "keep it on HTTP (SSL stripping).")
+    if policy is None:
+        detail = why
+        if h.code is not None and h.code >= 400:
+            detail += (f" The response was HTTP {h.code}: some servers add the header only to "
+                       "successful responses (nginx's add_header without `always`), so check "
+                       "that a page answering 200 sends it.")
+        return Finding("hsts", Severity.COULD, "No HSTS header (Strict-Transport-Security)",
+                       detail, evidence, fix)
+    if not policy.valid:
+        return Finding(
+            "hsts", Severity.COULD, "HSTS header is invalid, so browsers ignore it",
+            f"{policy.problem[:1].upper()}{policy.problem[1:]}. RFC 6797 (section 6.1) tells "
+            "browsers to ignore an HSTS header that does not follow its syntax. " + why,
+            evidence, fix)
+    if policy.max_age == 0:
+        return Finding(
+            "hsts", Severity.COULD, "HSTS is switched off (max-age=0)",
+            "max-age=0 tells browsers to forget this host's HSTS policy (RFC 6797, section "
+            "6.1.1). " + why, evidence, fix)
+    if policy.max_age < HSTS_MIN_AGE:
+        return Finding(
+            "hsts", Severity.COULD, f"HSTS max-age is short: {_age(policy.max_age)}",
+            f"tlsscan asks for at least {HSTS_MIN_AGE // 86400} days, and Mozilla's profile "
+            f"({MOZILLA_URL}) for {MOZILLA_HSTS_MIN_AGE} seconds (2 years). A browser that "
+            "has not visited for longer than max-age is unprotected again on its next "
+            "visit.", evidence, fix)
+    detail = ""
+    if policy.max_age < MOZILLA_HSTS_MIN_AGE:
+        detail = (f"Mozilla's profile ({MOZILLA_URL}) asks for at least "
+                  f"{MOZILLA_HSTS_MIN_AGE} seconds (2 years).")
+    return Finding("hsts", Severity.OK, f"HSTS enabled: max-age {_age(policy.max_age)}",
+                   detail, evidence)
+
+
 RULES = [
     rule_legacy_protocols,
     rule_tls12,
     rule_tls13,
+    rule_renegotiation,
+    rule_compression,
     rule_insecure_ciphers,
     rule_3des,
     rule_forward_secrecy,
@@ -810,6 +1144,7 @@ RULES = [
     rule_cert_key,
     rule_cert_signature,
     rule_server_header,
+    rule_hsts,
 ]
 
 CERT_FINDING_IDS = frozenset({
@@ -821,7 +1156,7 @@ CERT_FINDING_IDS = frozenset({
 FINDING_IDS = frozenset({
     "legacy-protocols", "tls12", "tls13", "insecure-ciphers", "3des",
     "forward-secrecy", "cbc", "server-order", "dh-params", "mozilla-intermediate",
-    "pqc", "server-header", "no-tls",
+    "pqc", "server-header", "no-tls", "renegotiation", "compression", "hsts",
 }) | CERT_FINDING_IDS
 
 # Scanner sections that evaluate each finding id (any one of them is enough), so
@@ -830,10 +1165,11 @@ FINDING_IDS = frozenset({
 FINDING_SECTIONS = {
     "legacy-protocols": {"versions", "ciphers"}, "tls12": {"versions", "ciphers"},
     "tls13": {"versions", "ciphers", "groups"},
+    "renegotiation": {"versions"}, "compression": {"versions"},
     **{fid: {"ciphers"} for fid in ("insecure-ciphers", "3des", "forward-secrecy", "cbc",
                                     "server-order", "dh-params")},
     "mozilla-intermediate": {"ciphers", "groups"},
-    "pqc": {"groups"}, "server-header": {"http"},
+    "pqc": {"groups"}, "server-header": {"http"}, "hsts": {"http"},
     **{fid: {"certs"} for fid in CERT_FINDING_IDS},
 }
 # Findings built from several sections: evaluated in full only when every one of

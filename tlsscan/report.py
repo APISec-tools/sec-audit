@@ -10,10 +10,10 @@ import textwrap
 from . import __version__
 from .constants import GROUPS_BY_CODE, Strength, version_name
 from .compare import Change, Comparison
-from .findings import Finding, Severity, unknowns, verdict
+from .findings import FINDING_IDS, Finding, Severity, unknowns, verdict
 from .kb import Selection, unique_fixes
 from .scanner import ScanResult
-from .x509 import matches_hostname
+from .x509 import CertInfo, matches_hostname
 
 # --- shared helpers ------------------------------------------------------------
 
@@ -85,13 +85,23 @@ def _cert_rows(r: ScanResult, max_names: int = 10) -> list[tuple[str, str]] | No
         ("Issuer", i.issuer + ("  (self-issued)" if i.self_issued else "")),
         ("Valid", validity),
         ("Lifespan", f"{round(i.lifespan_days)} days"),
-        ("Key", i.key_label()),
+        ("Key", i.key_label() + (f", exponent {i.key_exponent}"
+                                 if i.key_exponent is not None else "")),
         ("Signature", i.sig_alg),
         ("Serial", i.serial),
         ("SHA-256", i.sha256),
         ("Trust", trust),
-    ] + ([("Client cert", "required by the server: certificate read from the unencrypted "
+    ] + [("Intermediate", f"{ca.subject}  ({ca.key_label()}, {ca.sig_alg})")
+         for ca in c.intermediates] + (
+        [("Trust anchor", f"{c.trust_anchor.subject}  ({c.trust_anchor.key_label()})")]
+        if c.trust_anchor else []) + [("Chain", note) for note in c.chain_notes] + ([("Client cert", "required by the server: certificate read from the unencrypted "
                           "TLS 1.2 (or older) handshake messages")] if c.client_cert_required else [])
+
+
+def _ca_json(ca: CertInfo) -> dict:
+    return {"subject": ca.subject, "issuer": ca.issuer, "key_type": ca.key_type,
+            "key_bits": ca.key_bits, "curve": ca.curve, "key_exponent": ca.key_exponent,
+            "signature_algorithm": ca.sig_alg, "sha256": ca.sha256}
 
 
 def _cert_json(r: ScanResult) -> dict | None:
@@ -101,7 +111,10 @@ def _cert_json(r: ScanResult) -> dict | None:
     out = {"error": c.error, "trust": {
         "trusted": c.trusted, "store": c.trust_store, "code": c.verify_code,
         "message": c.verify_message or None, "error": c.trust_error},
-        "client_cert_required": c.client_cert_required}
+        "client_cert_required": c.client_cert_required,
+        "intermediates": [_ca_json(ca) for ca in c.intermediates],
+        "trust_anchor": _ca_json(c.trust_anchor) if c.trust_anchor else None,
+        "chain_notes": c.chain_notes, "intermediates_checked": c.intermediates_checked}
     i = c.info
     if i is not None:
         name = r.sni or r.host
@@ -111,10 +124,28 @@ def _cert_json(r: ScanResult) -> dict | None:
             "not_before": i.not_before.isoformat(), "not_after": i.not_after.isoformat(),
             "days_left": i.days_left(r.started), "lifespan_days": round(i.lifespan_days),
             "key_type": i.key_type, "key_bits": i.key_bits, "curve": i.curve,
+            "key_exponent": i.key_exponent,
             "signature_algorithm": i.sig_alg, "serial": i.serial, "sha256": i.sha256,
             "hostname_checked": name, "hostname_match": matches_hostname(name, i),
         })
     return out
+
+
+def _hsts_json(h) -> dict | None:
+    p = h.hsts_policy
+    if h.hsts is None or p is None:
+        return None
+    return {"value": h.hsts, "valid": p.valid, "problem": p.problem or None,
+            "max_age": p.max_age, "include_subdomains": p.include_subdomains,
+            "preload": p.preload}
+
+
+def _hsts_line(h) -> str:
+    """The HSTS header as shown in the HTTP details: cleaned value, or none."""
+    if h.hsts is None:
+        return "none"
+    return h.hsts + ("" if h.hsts_policy is None or h.hsts_policy.valid
+                     else f"  (invalid: {h.hsts_policy.problem})")
 
 
 def _numbered_fixes(findings: list[Finding]) -> tuple[list, dict]:
@@ -149,6 +180,9 @@ def to_json(r: ScanResult, findings: list[Finding], sel: Selection | None = None
         "started": r.started.isoformat(),
         "finished": r.finished.isoformat() if r.finished else None,
         "sections": sorted(r.sections),
+        # Finding ids this tlsscan can evaluate, so that a later --compare tells a
+        # check this version did not have from a new problem.
+        "checks": sorted(FINDING_IDS),
         "verdict": verdict(findings).colour if findings or not unknowns(r) else "unknown",
         "counts": {**{s.colour: counts[s] for s in Severity}, "unknown": len(unknowns(r))},
         "findings": findings_json,
@@ -180,10 +214,13 @@ def to_json(r: ScanResult, findings: list[Finding], sel: Selection | None = None
                        if ok and GROUPS_BY_CODE[g].pqc],
         } if "groups" in r.sections else None,
         "dh_bits": r.dh_bits,
+        "secure_renegotiation": r.secure_renegotiation,
+        "compression": r.compression,
         "certificate": _cert_json(r),
         "http": {
             "status": r.http.status,
             "headers": [{"name": k, "value": v} for k, v in r.http.headers],
+            "hsts": _hsts_json(r.http),
             "error": r.http.error,
         } if r.http is not None else None,
         "notes": r.notes,
@@ -395,6 +432,7 @@ def render_text(r: ScanResult, findings: list[Finding], colour: bool, brief: boo
             w(f"  {k}: {v}")
         if not r.http.headers:
             w(st.dim("  no Server, X-Powered-By or X-AspNet* headers"))
+        w(f"  Strict-Transport-Security: {_hsts_line(r.http)}")
 
     for note in r.notes:
         w("")
@@ -639,6 +677,7 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
             p("</table>")
         else:
             p("<p>No Server, X-Powered-By or X-AspNet* headers.</p>")
+        p(f"<p>Strict-Transport-Security: <code>{e(_hsts_line(r.http))}</code></p>")
 
     for note in r.notes:
         p(f"<p>{e(note)}</p>")

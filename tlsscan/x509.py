@@ -38,6 +38,8 @@ _MAX_DNS_NAME = 255
 # use, such as 2.25.<128-bit UUID> or private-enterprise arcs, take under 40 bytes;
 # 64 bytes print as at most about 155 characters.
 _MAX_OID_BYTES = 64
+# RSA public exponents larger than this are not stored (see _public_key).
+_MAX_EXPONENT_BITS = 64
 
 
 class X509Error(ValueError):
@@ -57,6 +59,9 @@ class CertInfo:
     key_type: str = ""           # RSA, EC, Ed25519, DSA, RSA-PSS, or a dotted OID
     key_bits: int | None = None
     curve: str | None = None     # EC only: OpenSSL short name, or a dotted OID
+    key_exponent: int | None = None  # RSA only: public exponent, None if over 64 bits
+    # RSA only: the exponent is over 64 bits (key_exponent is None) and even or negative
+    bad_huge_exponent: bool = False
     sig_alg: str = ""            # OpenSSL name, or a dotted OID
     serial: str = ""
     sha256: str = ""
@@ -204,7 +209,16 @@ def _name(tlv: _TLV) -> tuple[str, dict[str, str]]:
     return truncate(", ".join(parts)), first  # values are cleaned already
 
 
-def _public_key(spki: _TLV) -> tuple[str, int | None, str | None]:
+@dataclass(frozen=True, slots=True)
+class _Key:
+    kind: str
+    bits: int | None = None
+    curve: str | None = None
+    exponent: int | None = None
+    bad_huge_exponent: bool = False
+
+
+def _public_key(spki: _TLV) -> _Key:
     items = _children(_expect(spki, _SEQUENCE).value)
     alg = _children(_take(items, 0, _SEQUENCE).value)
     oid = _oid(_take(alg, 0, _OID).value)
@@ -212,8 +226,17 @@ def _public_key(spki: _TLV) -> tuple[str, int | None, str | None]:
     key = bits_tlv[1:] if bits_tlv else b""
     kind = KEY_ALGORITHMS.get(oid, oid)
     if kind in ("RSA", "RSA-PSS"):
+        # RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }
         rsa = _children(_one(key, _SEQUENCE).value)
-        return kind, _int(_take(rsa, 0, _INTEGER).value).bit_length(), None
+        modulus = _int(_take(rsa, 0, _INTEGER).value)
+        exponent = _int(_take(rsa, 1, _INTEGER).value)
+        # A real exponent is small (65537). A huge one is kept as unknown: it would
+        # reach the JSON report, and Python refuses to print integers of over 4300
+        # digits. Whether it can be valid at all (odd, positive) is kept.
+        if exponent.bit_length() > _MAX_EXPONENT_BITS:
+            return _Key(kind, modulus.bit_length(),
+                        bad_huge_exponent=exponent < 0 or exponent % 2 == 0)
+        return _Key(kind, modulus.bit_length(), exponent=exponent)
     if kind == "EC":
         if len(alg) < 2:
             raise X509Error("EC key without parameters")
@@ -221,17 +244,17 @@ def _public_key(spki: _TLV) -> tuple[str, int | None, str | None]:
             # Explicit ECParameters (version, fieldID, curve, base, order, ...): the
             # key size is the size of the group order.
             params = _children(alg[1].value)
-            return kind, _int(_take(params, 4, _INTEGER).value).bit_length(), \
-                "explicit parameters"
+            return _Key(kind, _int(_take(params, 4, _INTEGER).value).bit_length(),
+                        "explicit parameters")
         if alg[1].tag != _OID:
-            return kind, None, "explicit parameters"
+            return _Key(kind, None, "explicit parameters")
         curve_oid = _oid(alg[1].value)
         curve = CURVES.get(curve_oid, curve_oid)
-        return kind, CURVE_BITS.get(curve), curve
+        return _Key(kind, CURVE_BITS.get(curve), curve)
     if kind == "DSA" and len(alg) >= 2 and alg[1].tag == _SEQUENCE:
         p = _children(alg[1].value)
-        return kind, _int(_take(p, 0, _INTEGER).value).bit_length(), None
-    return kind, None, None
+        return _Key(kind, _int(_take(p, 0, _INTEGER).value).bit_length())
+    return _Key(kind)
 
 
 def _subject_alt_names(extensions: _TLV) -> tuple[list[str], list[str]]:
@@ -290,7 +313,7 @@ def _parse(der: bytes) -> CertInfo:
 
     subject, subject_attrs = _name(subject_tlv)
     issuer, _ = _name(issuer_tlv)
-    key_type, key_bits, curve = _public_key(spki)
+    key = _public_key(spki)
     dns, ips = [], []
     for item in tbs[i + 6:]:
         if item.tag == _EXTENSIONS:
@@ -302,7 +325,8 @@ def _parse(der: bytes) -> CertInfo:
         subject_cn=subject_attrs.get("CN", ""), subject_org=subject_attrs.get("O", ""),
         san_dns=dns, san_ip=ips,
         not_before=_time(validity[0]), not_after=_time(validity[1]),
-        key_type=key_type, key_bits=key_bits, curve=curve,
+        key_type=key.kind, key_bits=key.bits, curve=key.curve, key_exponent=key.exponent,
+        bad_huge_exponent=key.bad_huge_exponent,
         sig_alg=sig_alg,
         serial=serial.lstrip(b"\x00").hex().upper()[:80] or "00",
         sha256=":".join(fingerprint[j:j + 2] for j in range(0, len(fingerprint), 2)),

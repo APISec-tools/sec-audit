@@ -2,9 +2,19 @@
 
 Findings are matched by id. A finding that the earlier report had but the new
 scan did not evaluate (its test was not selected, or it no longer applies) is
-"not re-checked", never "fixed": only a green result counts as fixed. The other
-way round, a red or orange finding from a check the baseline did not run is a
-"new check", never "worse".
+"not re-checked", never "fixed": only a green result counts as fixed. So is a
+cert-key or cert-signature finding that looks better while this scan could not
+check the intermediate certificates, which may be what the baseline flagged, and
+a mozilla-intermediate finding that looks better while this scan did not run every
+test the baseline built it from.
+
+The other way round, a red or orange finding from a check the baseline did not
+run is a "new check", never "worse". So is a cert-key or cert-signature finding
+that got worse only through intermediate certificates the baseline could not
+check, and a mozilla-intermediate finding whose cause is in a test the baseline
+did not run. When a finding keeps its colour only through such a part, what the
+baseline had flagged is gone: it is listed as fixed (or improved), and the rest as a
+new check.
 """
 
 from __future__ import annotations
@@ -13,7 +23,8 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .findings import CERT_FINDING_IDS, FINDING_INPUTS, FINDING_SECTIONS, Finding, Severity
+from .findings import (CERT_FINDING_IDS, FINDING_INPUTS, FINDING_SECTIONS,
+                       RESCOPED_FINDING_IDS, Finding, Severity, judged_with_less)
 from .scanner import ScanResult
 
 _RANK = {"green": 0, "orange": 1, "red": 2}
@@ -87,6 +98,7 @@ def compare(baseline: dict, path: str | Path, r: ScanResult,
             "the baseline scan reached no TLS handshake (the server was down, or did not "
             "speak TLS then), so it checked nothing: no finding of this scan counts as worse")
 
+    checked = _checked_by(baseline, r.sections) if reached else (lambda _fid: False)
     for fid, old in before.items():
         new = now.get(fid)
         b = old["severity"]
@@ -97,21 +109,117 @@ def compare(baseline: dict, path: str | Path, r: ScanResult,
         if fid == "no-tls" and a == "green":
             title = "TLS handshake possible"
         change = Change(fid, title, b, a)
+        if a is not None and _RANK[a] < _RANK[b] and (
+                _fix_unseen(fid, baseline, r, b) or not _inputs_rechecked(fid, baseline, r)):
+            # What may have caused it (CA certificates, or a test) went unchecked.
+            a = change.after = None
+            change.title = old.get("title", fid)
         if a is None:
             if b != "green":
                 cmp.not_rechecked.append(change)
         elif _RANK[a] < _RANK[b]:
             (cmp.fixed if a == "green" else cmp.improved).append(change)
         elif _RANK[a] > _RANK[b]:
-            cmp.worse.append(change)
+            # A rescoped finding is judged again by what the baseline could see.
+            if _seen_only_now(fid, baseline, r, b) if fid in RESCOPED_FINDING_IDS \
+                    else not checked(fid):
+                cmp.new_checks.append(change)
+            else:
+                cmp.worse.append(change)
         elif a != "green":
-            cmp.unchanged.append(change)
-    checked = _checked_by(baseline, r.sections) if reached else (lambda _fid: False)
+            then = _baseline_view(fid, baseline, r)
+            if then is None or _RANK[then] >= _RANK[b]:
+                cmp.unchanged.append(change)
+                continue
+            # Same colour, but only through what the baseline could not see.
+            old_part = Change(fid, old.get("title", fid), b, then)
+            if not _inputs_rechecked(fid, baseline, r):
+                old_part.after = None
+                cmp.not_rechecked.append(old_part)
+            else:
+                (cmp.fixed if then == "green" else cmp.improved).append(old_part)
+            cmp.new_checks.append(Change(fid, title, None, a))
     for fid, new in now.items():
         if fid not in before and new.severity != Severity.OK:
             change = Change(fid, new.title, None, new.severity.colour)
-            (cmp.worse if checked(fid) else cmp.new_checks).append(change)
+            was_checked = checked(fid)
+            if fid == "mozilla-intermediate" and reached:
+                # Absent from a baseline that ran only the groups test and found none
+                # outside the profile: that part was checked, the ciphers were not.
+                was_checked = not _seen_only_now(fid, baseline, r, "green")
+            (cmp.worse if was_checked else cmp.new_checks).append(change)
     return cmp
+
+
+# Findings that also judge the CA certificates of the chain, when they were checked.
+CHAIN_FINDING_IDS = frozenset({"cert-key", "cert-signature"})
+
+
+def _baseline_cert(baseline: dict) -> dict:
+    cert = baseline.get("certificate")
+    return cert if isinstance(cert, dict) else {}
+
+
+def _fix_unseen(fid: str, baseline: dict, r: ScanResult, before: str) -> bool:
+    """True when `fid` looks better only because this scan could not check the CA
+    certificates that may have made it red in the baseline. That needs a red
+    baseline that read some of them: an orange cert-key or cert-signature always
+    comes from the server's own certificate, and a baseline that read no CA
+    certificate was red because of the server's own too."""
+    if fid not in CHAIN_FINDING_IDS or r.cert is None or r.cert.intermediates_checked:
+        return False
+    return before == "red" and _read_cas(baseline)
+
+
+def _read_cas(baseline: dict) -> bool:
+    """Whether the baseline read at least one CA certificate of the chain."""
+    cert = _baseline_cert(baseline)
+    return (isinstance(cert.get("intermediates"), list) and bool(cert["intermediates"])) \
+        or isinstance(cert.get("trust_anchor"), dict)
+
+
+def _baseline_view(fid: str, baseline: dict, r: ScanResult) -> str | None:
+    """The colour of `fid` in this scan, judged by what the baseline could see, or
+    None when that cannot be told: `fid` has one fixed scope, or the baseline read some
+    CA certificates but not all, so its colour may come from one that it did read."""
+    if fid not in RESCOPED_FINDING_IDS:
+        return None
+    if fid in CHAIN_FINDING_IDS and _read_cas(baseline) \
+            and _baseline_cert(baseline).get("intermediates_checked") is not True:
+        return None
+    then = _judged_as_baseline(fid, baseline, r)
+    return then.severity.colour if then else "green"
+
+
+def _inputs_rechecked(fid: str, baseline: dict, r: ScanResult) -> bool:
+    """Whether this scan ran every test that the baseline's `fid` was built from."""
+    ran = _strings(baseline.get("sections"))
+    inputs = FINDING_INPUTS.get(fid, set())
+    return (inputs if ran is None else inputs & ran) <= r.sections
+
+
+def _seen_only_now(fid: str, baseline: dict, r: ScanResult, before: str) -> bool:
+    """True when `fid` got worse only through what the baseline could not see:
+    judged as the baseline could have judged it, it is no worse than the baseline's
+    colour."""
+    if fid not in RESCOPED_FINDING_IDS:
+        return False
+    then = _judged_as_baseline(fid, baseline, r)
+    return _RANK[then.severity.colour if then else "green"] <= _RANK[before]
+
+
+def _judged_as_baseline(fid: str, baseline: dict, r: ScanResult) -> Finding | None:
+    """`fid` of this scan with only what the baseline could see (judged_with_less). It
+    saw the intermediates only if it says `intermediates_checked: true` (older reports
+    have no such field: they never checked them), the trust anchor only if it also has
+    a `trust_anchor` field, the newer scope of these findings only if it has a `checks`
+    list, and only the tests in its `sections` list, when it has one."""
+    cert = _baseline_cert(baseline)
+    saw_chain = cert.get("intermediates_checked") is True
+    return judged_with_less(r, fid, intermediates=saw_chain,
+                            trust_anchor=saw_chain and "trust_anchor" in cert,
+                            newer_scope=_strings(baseline.get("checks")) is not None,
+                            sections=_strings(baseline.get("sections")))
 
 
 def _reached_tls(baseline: dict) -> bool:
@@ -123,20 +231,40 @@ def _reached_tls(baseline: dict) -> bool:
     return not (isinstance(protocols, dict) and protocols and not any(protocols.values()))
 
 
+# Finding ids that came with the report's `checks` list: a baseline without that
+# list was written by a tlsscan that could not evaluate them. Ids added later are
+# simply missing from the baseline's `checks`.
+ADDED_WITH_CHECKS_LIST = frozenset({"hsts", "renegotiation", "compression"})
+
+
+def _strings(value) -> set[str] | None:
+    """The strings of a JSON list, or None if `value` is not a list. The baseline is
+    a file the user supplied: any other shape counts as absent, never as an error."""
+    if not isinstance(value, list):
+        return None
+    return {x for x in value if isinstance(x, str)}
+
+
 def _checked_by(baseline: dict, now_sections: set[str]):
-    """Whether the baseline evaluated a finding id: its test ran (`sections`) and
-    did not end in an unknown, and, for a finding built from several sections, all
-    of them that ran now ran then too. A red/orange finding absent from a baseline
-    that did not evaluate it is not a regression: the problem may well predate it."""
-    sections = baseline.get("sections")
-    unknown = {u.get("id") for u in baseline.get("unknown") or () if isinstance(u, dict)}
+    """Whether the baseline evaluated a finding id: the tlsscan that wrote it had
+    the check (`checks`), its test ran (`sections`) and did not end in an unknown,
+    and, for a finding built from several sections, all of them that ran now ran
+    then too. A red/orange finding absent from a baseline that did not evaluate it
+    is not a regression: the problem may well predate it."""
+    ran = _strings(baseline.get("sections"))
+    known = _strings(baseline.get("checks"))
+    unknown = baseline.get("unknown")
+    unknown = {u.get("id") for u in unknown if isinstance(u, dict)
+               and isinstance(u.get("id"), str)} if isinstance(unknown, list) else set()
 
     def checked(fid: str) -> bool:
         if fid in unknown or ("certificate" in unknown and fid in CERT_FINDING_IDS):
             return False
+        had_check = fid in known if known is not None else fid not in ADDED_WITH_CHECKS_LIST
+        if not had_check:
+            return False  # the tlsscan that wrote the baseline could not evaluate it
         needs = FINDING_SECTIONS.get(fid)
-        if not isinstance(sections, list) or needs is None:
+        if ran is None or needs is None:
             return True  # nothing says it was not checked
-        ran = set(sections)
         return bool(needs & ran) and FINDING_INPUTS.get(fid, set()) & now_sections <= ran
     return checked

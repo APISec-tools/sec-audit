@@ -66,10 +66,12 @@ def time(d: datetime, generalized: bool = False) -> bytes:
     return tlv(0x17, d.strftime("%y%m%d%H%M%SZ").encode())
 
 
-def spki(kind: str = "rsa", size: int = 2048, curve: str = P256) -> bytes:
+def spki(kind: str = "rsa", size: int = 2048, curve: str = P256,
+         exponent: int | None = 65537) -> bytes:
+    """exponent=None leaves the RSA public exponent out (a malformed key)."""
     if kind == "rsa":
         modulus = (1 << (size - 1)) | 1
-        key = seq(integer(modulus), integer(65537))
+        key = seq(integer(modulus), *([] if exponent is None else [integer(exponent)]))
         return seq(seq(oid(RSA), tlv(0x05, b"")), tlv(0x03, b"\x00" + key))
     if kind == "ec":
         return seq(seq(oid(EC), oid(curve)), tlv(0x03, b"\x00\x04" + b"\x11" * 64))

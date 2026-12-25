@@ -35,6 +35,16 @@ EXT_SUPPORTED_VERSIONS = 43
 EXT_PSK_KEY_EXCHANGE_MODES = 45
 EXT_KEY_SHARE = 51
 
+# Compression methods (RFC 3749 for DEFLATE, RFC 3943 for LZS)
+COMPRESSION_NULL = 0
+COMPRESSION_DEFLATE = 1
+COMPRESSION_LZS = 64
+# What the renegotiation / compression probe offers. A client lists methods most
+# preferred first (RFC 5246, section 7.4.1.2) and a server may follow that order:
+# keep the compression methods ahead of null, or a server that would compress may
+# pick null and the check miss it. Null must stay in the list (RFC 5246 requires it).
+COMPRESSION_OFFERED = (COMPRESSION_DEFLATE, COMPRESSION_LZS, COMPRESSION_NULL)
+
 
 def u8(n: int) -> bytes:
     return struct.pack("!B", n)
@@ -109,6 +119,7 @@ def build_client_hello(
     host: str | None,
     groups: Sequence[int] | None = None,
     key_share_groups: Sequence[int] | None = None,
+    compression: Sequence[int] = (COMPRESSION_NULL,),
 ) -> bytes:
     """Return a complete ClientHello TLS record.
 
@@ -118,8 +129,13 @@ def build_client_hello(
     key_share_groups: TLS 1.3 only. Groups to send a key share for; only
              x25519 gets a share (random bytes). Empty list = no shares,
              which makes a supporting server answer with HelloRetryRequest.
+    compression: TLS <= 1.2 only. Compression methods to offer, in order. A TLS
+             1.3 hello always offers null only (RFC 9846, section 4.2.2).
     """
     tls13 = version == TLS13
+    methods = [COMPRESSION_NULL] if tls13 else list(compression)
+    if not methods or not all(0 <= m <= 255 for m in methods):
+        raise ValueError("compression methods are 1 to 255 single bytes")
     client_version = TLS12 if tls13 else version
     session_id = os.urandom(32) if tls13 else b""
 
@@ -151,7 +167,7 @@ def build_client_hello(
         + os.urandom(32)
         + vec8(session_id)
         + vec16(u16_list(suites))
-        + vec8(b"\x00")  # compression: null only
+        + vec8(bytes(methods))
     )
 
     # At least one TLS implementation hangs on a ClientHello record of 256..511

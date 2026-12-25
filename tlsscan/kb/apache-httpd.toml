@@ -94,3 +94,30 @@ SSLCertificateKeyFile /etc/httpd/tls/privkey.pem
 lang = "apache"
 source = "https://httpd.apache.org/docs/2.4/mod/mod_ssl.html#sslcertificatefile"
 notes = "From the mod_ssl docs: the file may include intermediate CA certificates, sorted from leaf to root, since httpd 2.4.8, which makes SSLCertificateChainFile obsolete. SSLCertificateFile and SSLCertificateKeyFile can each be given several times (in matching pairs) to serve certificates of different algorithms; tlsscan checks only the certificate it is served. Mozilla Server Side TLS 6.0 Intermediate: certificate type ECDSA (P-256) recommended, or RSA (2048 bits); lifespan 90 days (recommended) to 366 days; \"90 days is the recommended maximum certificate lifespan, to encourage certificate issuance automation\" (https://docs.tlsref.org/server-side-tls.html)."
+
+[[fixes]]
+id = "httpd-renegotiation-compression"
+findings = ["renegotiation", "compression"]
+title = "SSLCompression off and SSLInsecureRenegotiation off (both defaults)"
+file = "The SSL virtual host, or the global mod_ssl configuration"
+steps = "Set both directives to off, or remove them: off is the default for both. If renegotiation stays red, mod_ssl is linked against an OpenSSL older than 0.9.8m, which lacks RFC 5746: upgrade it. Then `apachectl configtest` and reload."
+snippet = '''
+SSLCompression off
+SSLInsecureRenegotiation off
+'''
+lang = "apache"
+source = "https://httpd.apache.org/docs/2.4/mod/mod_ssl.html#sslcompression"
+notes = "mod_ssl reference: SSLCompression defaults to off (\"The default used to be on in version 2.4.3\"), and \"Enabling compression causes security issues in most setups (the so called CRIME attack)\". SSLInsecureRenegotiation defaults to off and needs OpenSSL 0.9.8m or later: \"If mod_ssl is linked against OpenSSL version 0.9.8m or later, by default renegotiation is only supported with clients supporting the new protocol extension\" (https://httpd.apache.org/docs/2.4/mod/mod_ssl.html#sslinsecurerenegotiation). SSLInsecureRenegotiation on allows renegotiation with unpatched clients, which tlsscan does not test."
+
+[[fixes]]
+id = "httpd-hsts"
+findings = ["hsts"]
+title = "Send Strict-Transport-Security with Header always set (mod_headers)"
+file = "The SSL virtual host (<VirtualHost *:443>)"
+steps = "Enable mod_headers, add the line below to the HTTPS virtual host, then `apachectl configtest` and reload. `always` also covers error responses and redirects that httpd generates itself. First make sure the certificate is trusted by browsers, and try a short max-age such as 300 first."
+snippet = '''
+Header always set Strict-Transport-Security "max-age=63072000"
+'''
+lang = "apache"
+source = "https://httpd.apache.org/docs/2.4/mod/mod_headers.html#header"
+notes = "From the Header reference: the condition is onsuccess (the default) or always, and \"the headers contained in the latter are added to the response even on error, and persisted across internal redirects\"; for \"a locally generated non-success (non-2xx) response, such as a redirect ... only the table corresponding to always is used\". set replaces any previous header with this name. max-age 63072000 (2 years) is Mozilla's hsts_min_age (https://data.tlsref.org/guidelines/6.0.json). Add includeSubDomains or preload only if every subdomain serves HTTPS with a trusted certificate."
