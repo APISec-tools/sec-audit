@@ -49,7 +49,10 @@ tlsscan https://example.com --tests certs        # just the certificate checks
 tlsscan https://intranet.local --cafile corp-ca.pem  # verify the chain against an internal CA
 tlsscan https://10.0.0.5 --sni internal.example  # scan an IP but present a host name
 tlsscan https://[2001:db8::5]:8443               # IPv6 addresses go in brackets
+tlsscan                                          # no arguments: the help, with the tests and examples
 ```
+
+A misspelled option, test name or scheme is refused with a suggestion, e.g. `--jsno` (did you mean `--json`?), `--tests cert` (did you mean `certs`?), `--tests hsts` (a finding, checked by the `http` test) or `htps://` (did you mean `https://`?).
 
 ### Targets
 
@@ -57,7 +60,7 @@ The target is a URL, and its scheme is **required**: it names the protocol the p
 
 A non-HTTP scheme skips the header check by itself. To skip it on an HTTPS port, leave `http` out of the tests: `--tests versions,ciphers,pqc,certs`.
 
-Other schemes (FTP, LDAP, SMTP) should be testable, but this is not the focus of this tool and it not been thorougly tested.
+Other schemes (FTP, LDAP, SMTP) should be testable, but this is not the focus of this tool and it has not been thoroughly tested.
 
 | Scheme | Default port | Header check |
 | --- | --- | --- |
@@ -66,18 +69,30 @@ Other schemes (FTP, LDAP, SMTP) should be testable, but this is not the focus of
 | `ldaps://` | 636 | no |
 | `smtps://` | 465 | no |
 | `imaps://`, `pop3s://` | 993, 995 | no |
-| `nntps://`, `ircs://` | 563, 6697 | no |
 | `mqtts://`, `amqps://` | 8883, 5671 | no |
-| `sips://` | 5061 | no |
 | `tls://` | none: give the port | no |
 
-Testing used *implicit* TLS: the TLS handshake starts as soon as the connection opens, so tlsscan needs no knowledge of the protocol inside. `ftps://` means implicit FTPS on port 990, as in curl. Protocols that start in plaintext and switch to TLS with a protocol command (STARTTLS) are not supported yet. Plain schemes (like http://) are refused.
+Any other protocol over TLS goes through `tls://` with its port, for example `tls://irc.example.com:6697` for IRC, `tls://sip.example.com:5061` for SIP or `tls://news.example.com:563` for NNTP.
+
+Testing uses *implicit* TLS: the TLS handshake starts as soon as the connection opens, so tlsscan needs no knowledge of the protocol inside. `ftps://` means implicit FTPS on port 990, as in curl. Protocols that start in plaintext and switch to TLS with a protocol command (STARTTLS) are not supported yet. Plain schemes (like http://) are refused.
 
 #### Specifying the tests suite
 
+`--tests` takes any combination of:
 
+- `versions` (protocol versions, plus secure renegotiation and TLS compression)
 
-`--tests` takes any combination of `versions` (protocol versions, plus secure renegotiation and TLS compression), `ciphers` (cipher suites per version, plus cipher order and DH size; it includes `versions`), `pqc` (TLS 1.3 key exchange groups, including post-quantum), `http` (response headers: the server software they reveal, and HSTS) and `certs` (the server certificate and its chain), or `all`, the default. Protocol versions are always probed, because every test needs to know which versions work; their findings only appear when `versions` or `ciphers` is selected.
+- `ciphers` (cipher suites per version, plus cipher order and DH size; it includes `versions`), 
+
+- `pqc` (TLS 1.3 key exchange groups, including post-quantum),
+
+- `http` (response headers: the server software they reveal, and HSTS) 
+
+-  `certs` (the server certificate and its chain)
+
+-  `all`, the default.
+
+   Protocol versions are always probed, because every test needs to know which versions work; their findings only appear when `versions` or `ciphers` is selected.
 
 > [!NOTE]
 >
@@ -144,7 +159,7 @@ The report gains a "Changes since baseline" section, and `comparison` in JSON. F
 | 0 | everything green |
 | 1 | at least one orange finding, no red |
 | 2 | at least one red finding |
-| 3 | no verdict: the scan failed (DNS, connection, or no TLS on the port), no selected test reached a result (e.g. `--tests http` on a server that answered 503), the command line was invalid (including a target without a scheme, `http://`, a STARTTLS scheme, or `--tests http` on a scheme that does not carry HTTP), or tlsscan hit an internal error. Codes 0 to 2 are only ever verdicts |
+| 3 | no verdict: the scan failed (DNS, connection, or no TLS on the port), no selected test reached a result (e.g. `--tests http` on a server that answered 503), the command line was invalid (including a target without a scheme, `http://`, a STARTTLS scheme, or `--tests http` on a scheme that does not carry HTTP, and no arguments at all, which prints the help), or tlsscan hit an internal error. Codes 0 to 2 are only ever verdicts |
 
 This makes it usable as a CI or monitoring gate, e.g. `tlsscan https://host --brief -q || alert`.
 

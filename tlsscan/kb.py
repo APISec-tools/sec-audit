@@ -316,7 +316,9 @@ class KnowledgeBase:
             comp = product.component(cid)
             if comp is None:
                 ids = ", ".join(c.id for c in product.components) or "none defined"
-                raise KBError(f"{pid} has no component '{cid}' (components: {ids})")
+                hint = difflib.get_close_matches(cid, [c.id for c in product.components], n=1)
+                guess = f"; did you mean {pid}:{hint[0]}?" if hint else ""
+                raise KBError(f"{pid} has no component '{cid}'{guess} (components: {ids})")
             return Selection(product, [comp])
         if not product.components:
             return Selection(product, [])

@@ -135,6 +135,157 @@ class ExitCodeTests(unittest.TestCase):
         self.assertIn("internal error", err.getvalue())
 
 
+class HelpAndSuggestionTests(unittest.TestCase):
+    """No arguments shows the help; a misspelling gets a "did you mean". Every one of
+    these is still a usage error: exit 3, and no connection is made."""
+
+    def run_cli(self, *argv):
+        from unittest import mock
+
+        from tlsscan.cli import main
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch("tlsscan.cli.Scanner", side_effect=AssertionError("scanned")):
+            try:
+                code = main(list(argv))
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_no_arguments_prints_the_help_not_an_error(self):
+        from tlsscan.cli import EXIT_ERROR
+        code, out, err = self.run_cli()
+        self.assertEqual(err, "")
+        self.assertTrue(out.startswith("usage: tlsscan"), out)
+        for part in ("examples:", "tests (--tests, default all):", "exit codes:", "scan:",
+                     "output:", "Only scan servers you own"):
+            self.assertIn(part, out)
+
+        # "tlsscan $TARGET" with the variable unset in CI must not pass as green.
+        self.assertEqual(code, EXIT_ERROR)
+
+    def test_no_argv_reads_sys_argv(self):
+        """main() with no list (the console script) still sees the real arguments."""
+        from unittest import mock
+
+        from tlsscan.cli import EXIT_ERROR, main
+        with mock.patch("sys.argv", ["tlsscan", "https://x.test", "--jsno"]), \
+                contextlib.redirect_stderr(io.StringIO()) as err, \
+                self.assertRaises(SystemExit) as cm:
+            main()
+        self.assertEqual(cm.exception.code, EXIT_ERROR)
+        self.assertIn("did you mean --json?", err.getvalue())
+
+    def test_options_without_a_target_still_give_an_error(self):
+        from tlsscan.cli import EXIT_ERROR
+        code, out, err = self.run_cli("--json")
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("a target is required, e.g. tlsscan https://example.com", err)
+
+    def test_misspelled_options_are_suggested(self):
+        from tlsscan.cli import EXIT_ERROR
+        cases = {("--tset", "pqc"): "did you mean --tests?",
+                 ("--jsno",): "did you mean --json?",
+                 ("--nocolor=1",): "did you mean --no-color?",
+                 ("--verison",): "did you mean --version?",
+                 ("json",): "did you mean --json?",
+                 ("pqc",): "did you mean --tests pqc?",
+                 ("--jsno", "--nocolr"): "did you mean --json for --jsno, --no-color for --nocolr?",
+                 ("https://y.test",): "(tlsscan scans one target per run)"}
+        for extra, hint in cases.items():
+            with self.subTest(extra):
+                code, _, err = self.run_cli("https://x.test", *extra)
+                self.assertEqual(code, EXIT_ERROR)
+                self.assertIn(f"unrecognized arguments: {' '.join(extra)}", err)
+                self.assertIn(hint, err)
+
+    def test_nothing_is_suggested_without_a_close_match(self):
+        code, _, err = self.run_cli("https://x.test", "--zzzzzz")
+        self.assertIn("unrecognized arguments: --zzzzzz\n", err)
+
+    def test_test_names_and_finding_ids_get_hints(self):
+        with self.assertRaises(argparse.ArgumentTypeError) as cm:
+            parse_tests("cert,hsts,renegociation,zzz")
+        msg = str(cm.exception)
+        self.assertIn("cert (did you mean certs?)", msg)
+        self.assertIn("hsts (a finding, checked by the http test)", msg)
+        self.assertIn("renegociation (did you mean the finding renegotiation? It is checked "
+                      "by the versions or ciphers test)", msg)
+        self.assertIn(", zzz; choose from", msg)
+
+    def test_every_finding_is_checked_by_some_test(self):
+        from tlsscan.cli import tests_checking
+        from tlsscan.findings import FINDING_SECTIONS
+        for fid in FINDING_SECTIONS:
+            self.assertTrue(tests_checking(fid), fid)
+        self.assertEqual(tests_checking("hsts"), ["http"])
+        self.assertEqual(tests_checking("pqc"), ["pqc"])
+
+    def test_the_help_describes_every_test(self):
+        from tlsscan.cli import TEST_HELP
+        self.assertEqual(list(TEST_HELP), list(TESTS))
+
+    def test_an_option_typed_as_the_target(self):
+        from tlsscan.cli import EXIT_ERROR
+        for word, hint in (("list-products", "--list-products"), ("help", "--help"),
+                           ("versoin", "--version"), ("check-kb", "--check-kb")):
+            with self.subTest(word):
+                code, _, err = self.run_cli(word)
+                self.assertEqual(code, EXIT_ERROR)
+                self.assertIn(f"{word!r} is not a target", err)
+                self.assertIn(f"did you mean {hint}?", err)
+
+    def test_a_bare_host_still_gets_the_scheme_hint(self):
+        for word in ("localhost", "example.com", "localhost:8443", "server"):
+            with self.subTest(word):
+                code, _, err = self.run_cli(word)
+                self.assertEqual(code, 3)
+                self.assertNotIn("is not a target", err)
+                self.assertIn("give the protocol with the target", err)
+
+    def test_misspelled_or_broken_schemes(self):
+        from tlsscan.target import TargetError, parse_target
+        cases = {"htps://example.com": "Did you mean https://example.com?",
+                 "ldpas://ldap.test:636": "Did you mean ldaps://ldap.test:636?",
+                 "https:/example.com": "did you mean https://example.com?",
+                 "https//example.com": "did you mean https://example.com?",
+                 "HTTPS:example.com": "did you mean https://example.com?",
+                 "ldap:/ldap.test": "did you mean ldap://ldap.test?"}
+        for target, hint in cases.items():
+            with self.subTest(target), self.assertRaises(TargetError) as cm:
+                parse_target(target)
+            self.assertIn(hint, str(cm.exception))
+        with self.assertRaises(TargetError) as cm:
+            parse_target("zzzz://example.com")
+        self.assertNotIn("Did you mean", str(cm.exception))
+
+    def test_protocols_without_a_scheme_point_to_tls(self):
+        """IRC and SIP have no scheme of their own: tls:// with the port, never a
+        close but wrong scheme such as smtps:// for sips://."""
+        from tlsscan.target import TargetError, parse_target
+        cases = {"ircs://irc.test": "tls://irc.test:6697",
+                 "sips://sip.test": "tls://sip.test:5061",
+                 "SIPS://sip.test:5071": "tls://sip.test:5071",
+                 "nntps://news.test": "tls://news.test:563"}
+        for target, hint in cases.items():
+            with self.subTest(target), self.assertRaises(TargetError) as cm:
+                parse_target(target)
+            self.assertIn(f"e.g. {hint}", str(cm.exception))
+            self.assertNotIn("smtps", str(cm.exception))
+        self.assertEqual(parse_target("tls://irc.test:6697").port, 6697)
+        # nntp:// (STARTTLS) still names its implicit-TLS form.
+        with self.assertRaises(TargetError) as cm:
+            parse_target("nntp://news.test")
+        self.assertIn("use tls://news.test:563", str(cm.exception))
+
+    def test_misspelled_component_is_suggested(self):
+        from tlsscan.kb import KBError, KnowledgeBase
+        kb = KnowledgeBase.load([])
+        with self.assertRaises(KBError) as cm:
+            kb.select("wso2-apim:gatewya", 443)
+        self.assertIn("did you mean wso2-apim:gateway?", str(cm.exception))
+
+
 class ReferenceReportTests(unittest.TestCase):
     """The configuration of a third-party reference report, built by hand: that
     server belongs to a third party, so it is never scanned."""

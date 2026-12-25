@@ -9,7 +9,9 @@ refused with a pointer to their implicit-TLS variant, and so is plain http://.
 
 from __future__ import annotations
 
+import difflib
 import ipaddress
+import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -31,13 +33,14 @@ SCHEMES = {s.name: s for s in (
     Scheme("smtps", 465, False, "SMTP submission over implicit TLS (RFC 8314)"),
     Scheme("imaps", 993, False, "IMAP over TLS"),
     Scheme("pop3s", 995, False, "POP3 over TLS"),
-    Scheme("nntps", 563, False, "NNTP over TLS"),
-    Scheme("ircs", 6697, False, "IRC over TLS"),
     Scheme("mqtts", 8883, False, "MQTT over TLS"),
     Scheme("amqps", 5671, False, "AMQP over TLS"),
-    Scheme("sips", 5061, False, "SIP over TLS"),
-    Scheme("tls", None, False, "any other protocol over TLS (give the port)"),
+    Scheme("tls", None, False, "any other protocol over TLS, e.g. IRC or SIP (give the port)"),
 )}
+
+# Implicit TLS without a scheme of its own: scanned as tls://host:port. Listed so
+# that they get that advice rather than a close but wrong scheme (sips -> smtps).
+VIA_TLS = {"ircs": ("IRC", 6697), "sips": ("SIP", 5061), "nntps": ("NNTP", 563)}
 
 # Plaintext first, then an upgrade to TLS on the same connection: not supported.
 STARTTLS = {
@@ -95,10 +98,24 @@ def _examples() -> str:
     return ", ".join(f"{s}://" for s in SCHEMES)
 
 
+# "https:/host", "https:host", "https//host": a known scheme with a broken "://".
+_BROKEN_SEPARATOR = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)(?::/?|//)(?!/)(.+)", re.DOTALL)
+
+
+def _close_scheme(name: str) -> str | None:
+    match = difflib.get_close_matches(name, list(SCHEMES), n=1, cutoff=0.6)
+    return match[0] if match else None
+
+
 def parse_target(target: str, port: int | None = None) -> Target:
     """Parse scheme://host[:port][/path]; `port` (from -p) overrides the URL's port."""
     t = target.strip()
     if "://" not in t:
+        broken = _BROKEN_SEPARATOR.fullmatch(t)
+        known = SCHEMES.keys() | STARTTLS.keys() | {"http"}
+        if broken and broken[1].lower() in known:
+            raise TargetError(f"the scheme must be followed by ://: did you mean "
+                              f"{broken[1].lower()}://{broken[2]}?")
         raise TargetError(
             f"give the protocol with the target, e.g. https://{t or 'example.com'} or "
             f"ldaps://{t or 'ldap.example.com'}. Schemes: {_examples()}")
@@ -113,13 +130,26 @@ def parse_target(target: str, port: int | None = None) -> Target:
                           "Did you mean https://?")
     if name in STARTTLS:
         how, implicit = STARTTLS[name]
-        hint = (f" For {name.upper()} over implicit TLS, use {implicit}:// (port "
-                f"{SCHEMES[implicit].port})." if implicit else "")
+        if implicit in VIA_TLS:
+            hint = (f" For {name.upper()} over implicit TLS, use tls://"
+                    f"{parts.hostname or 'host'}:{VIA_TLS[implicit][1]}.")
+        elif implicit:
+            hint = (f" For {name.upper()} over implicit TLS, use {implicit}:// (port "
+                    f"{SCHEMES[implicit].port}).")
+        else:
+            hint = ""
         raise TargetError(f"{name}:// starts in plaintext and upgrades to TLS with {how}, "
                           f"which tlsscan does not support yet.{hint}")
+    if name in VIA_TLS:
+        protocol, usual = VIA_TLS[name]
+        port_hint = f":{parts.port}" if url_port else f":{usual}"
+        raise TargetError(f"scan {protocol} over TLS with tls://, giving the port, e.g. "
+                          f"tls://{parts.hostname or 'host'}{port_hint}")
     scheme = SCHEMES.get(name)
     if scheme is None:
-        raise TargetError(f"unknown scheme {name}://. Schemes: {_examples()}")
+        guess = _close_scheme(name)
+        hint = f" Did you mean {guess}://{t.split('://', 1)[1]}?" if guess else ""
+        raise TargetError(f"unknown scheme {name}://.{hint} Schemes: {_examples()}")
     host = parts.hostname
     if not host:
         raise TargetError(f"invalid target {target!r}: no host")
