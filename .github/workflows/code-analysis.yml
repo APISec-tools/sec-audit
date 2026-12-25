@@ -1,0 +1,123 @@
+name: Security and code quality
+
+# Reports only: results go to the Security tab (code scanning) and to each job's
+# summary. Nothing here fails the build because of a finding.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1" # weekly, Monday 05:17 UTC: new rules and advisories
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read # CodeQL reads the workflow run's metadata
+      contents: read # check out the code
+      security-events: write # upload results to code scanning
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          queries: security-and-quality
+
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
+
+  lint:
+    name: Ruff and Bandit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # check out the code
+      security-events: write # upload results to code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      # Every package, transitive ones included, is pinned by version and hash.
+      - name: Install Ruff and Bandit
+        run: python -m pip install --require-hashes --no-deps -r .github/requirements/lint.txt
+
+      - name: Ruff (code quality)
+        run: |
+          ruff check --exit-zero --output-format sarif -o ruff.sarif tlsscan tests
+          python -I .github/scripts/sarif_relative.py ruff.sarif "$GITHUB_WORKSPACE"
+          {
+            echo "## Ruff"
+            echo '```'
+            ruff check --exit-zero --statistics tlsscan tests
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # tlsscan only: the tests use assert by design (Bandit B101).
+      - name: Bandit (security)
+        run: |
+          bandit -q -r tlsscan --exit-zero -f sarif -o bandit.sarif
+          python -I .github/scripts/sarif_relative.py bandit.sarif "$GITHUB_WORKSPACE"
+          {
+            echo "## Bandit"
+            echo '```'
+            bandit -q -r tlsscan --exit-zero -f txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # A pull request from a fork gets a read-only token: its results stay in the
+      # job summary.
+      - name: Upload Ruff results
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: ruff.sarif
+          category: ruff
+
+      - name: Upload Bandit results
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: bandit.sarif
+          category: bandit
+
+  zizmor:
+    name: zizmor (workflow security)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read # zizmor's upload reads the workflow run's metadata
+      contents: read # check out the workflows
+      security-events: write # upload results to code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: "1.33.1"
+          advanced-security: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}

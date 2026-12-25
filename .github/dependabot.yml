@@ -1,0 +1,24 @@
+# Keeps the SHA-pinned actions and the hash-locked CI tools (Ruff, Bandit,
+# coverage.py) current. Dependabot updates a SHA pin together with its
+# "# vX.Y.Z" comment.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: pip
+    directory: /.github/requirements
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      ci-tools:
+        patterns: ["*"]

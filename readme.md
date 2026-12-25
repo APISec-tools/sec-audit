@@ -4,6 +4,14 @@
 
 # TLS Auditing and Reporting
 
+[![Tests](https://github.com/APISec-tools/sec-audit/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/APISec-tools/sec-audit/actions/workflows/tests.yml)
+[![Coverage](https://raw.githubusercontent.com/APISec-tools/sec-audit/badges/coverage.svg)](https://github.com/APISec-tools/sec-audit/actions/workflows/tests.yml)
+[![Security and code quality](https://github.com/APISec-tools/sec-audit/actions/workflows/code-analysis.yml/badge.svg?branch=main)](https://github.com/APISec-tools/sec-audit/security/code-scanning)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/APISec-tools/sec-audit/badge)](https://scorecard.dev/viewer/?uri=github.com/APISec-tools/sec-audit)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](pyproject.toml)
+[![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](pyproject.toml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
 tlsscan is a simple auditing tool for TLS servers. It reports which protocol versions a server accepts, which cipher suites it accepts for each version, whether it offers post-quantum (ML-KEM) key exchange, whether it supports secure renegotiation and refuses TLS compression, whether its certificate chain is trusted, valid for the host, far enough from expiry and in line with Mozilla's certificate profile, whether its HTTP response headers give away the server software, and whether it sends HSTS. 
 
 Every result is sorted into a traffic-light report: **must change** (red), **could change** (orange) and **OK** (green), each with the evidence and a suggested fix. A skills is also available, allowing your favorite coding agent to help you fix the reported issues.
