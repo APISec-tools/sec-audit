@@ -49,10 +49,18 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read # check out the code
+    outputs:
+      object-format: ${{ steps.format.outputs.object-format }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # The badge commit must use the repository's hash algorithm (it is SHA-256):
+      # the badge job has no checkout to read it from.
+      - name: Object format
+        id: format
+        run: echo "object-format=$(git rev-parse --show-object-format)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -96,9 +104,14 @@ jobs:
       - name: Push to the badges branch
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OBJECT_FORMAT: ${{ needs.coverage.outputs.object-format }}
         run: |
+          case "$OBJECT_FORMAT" in
+            sha1|sha256) ;;
+            *) echo "::error::unexpected object format '${OBJECT_FORMAT}'"; exit 1 ;;
+          esac
           cd badge
-          git init -q -b badges
+          git init -q --object-format="$OBJECT_FORMAT" -b badges
           git add coverage.svg
           git -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
