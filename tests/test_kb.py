@@ -1,7 +1,7 @@
 import tempfile
 import textwrap
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from tlsscan.constants import TLS10, TLS12, TLS13, cipher_by_code
@@ -34,7 +34,7 @@ def write(dirpath: Path, name: str, text: str) -> Path:
 
 def weak_scan(port: int = 9443) -> ScanResult:
     r = ScanResult("example.test", port, "192.0.2.1", "example.test", set(SECTIONS),
-                   started=datetime.now(timezone.utc), finished=datetime.now(timezone.utc))
+                   started=datetime.now(UTC), finished=datetime.now(UTC))
     r.protocols = {TLS13: False, TLS12: True, TLS10: True}
     r.ciphers = {TLS12: [cipher_by_code(c) for c in (0xC02F, 0xC013, 0x009C)]}
     r.server_order = {TLS12: True}
@@ -60,6 +60,7 @@ class BuiltinKnowledgeBaseTests(unittest.TestCase):
 
     def test_wso2_cipher_lists_are_mozilla_intermediate(self):
         import re
+
         from tlsscan.constants import CIPHERS, MOZILLA_TLS12, MOZILLA_TLS13
         expected = [CIPHERS[c].name for c in MOZILLA_TLS13 + MOZILLA_TLS12]
         checked = 0

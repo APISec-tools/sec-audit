@@ -5,7 +5,7 @@ right shape."""
 from __future__ import annotations
 
 import ipaddress
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 RSA = "1.2.840.113549.1.1.1"
 EC = "1.2.840.10045.2.1"
@@ -92,7 +92,7 @@ def certificate(*, cn: str | None = "example.test", o: str | None = None,
                 sig_params: bytes | None = None) -> bytes:
     """A DER certificate. issuer=None makes it self-issued (issuer = subject)."""
     params = tlv(0x05, b"") if sig_params is None else sig_params
-    nb = not_before or datetime.now(timezone.utc).replace(microsecond=0) - timedelta(days=1)
+    nb = not_before or datetime.now(UTC).replace(microsecond=0) - timedelta(days=1)
     na = nb + timedelta(days=days)
     subject = name(cn, o, cn_tag)
     issuer_name = subject if issuer is None else name(*issuer)

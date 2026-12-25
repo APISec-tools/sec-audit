@@ -8,8 +8,8 @@ import shutil
 import textwrap
 
 from . import __version__
-from .constants import GROUPS_BY_CODE, Strength, version_name
 from .compare import Change, Comparison
+from .constants import GROUPS_BY_CODE, Strength, version_name
 from .findings import FINDING_IDS, Finding, Severity, unknowns, verdict
 from .kb import Selection, unique_fixes
 from .scanner import ScanResult
@@ -94,8 +94,10 @@ def _cert_rows(r: ScanResult, max_names: int = 10) -> list[tuple[str, str]] | No
     ] + [("Intermediate", f"{ca.subject}  ({ca.key_label()}, {ca.sig_alg})")
          for ca in c.intermediates] + (
         [("Trust anchor", f"{c.trust_anchor.subject}  ({c.trust_anchor.key_label()})")]
-        if c.trust_anchor else []) + [("Chain", note) for note in c.chain_notes] + ([("Client cert", "required by the server: certificate read from the unencrypted "
-                          "TLS 1.2 (or older) handshake messages")] if c.client_cert_required else [])
+        if c.trust_anchor else []) + [("Chain", note) for note in c.chain_notes] + (
+        [("Client cert", ("required by the server: certificate read from the unencrypted "
+                          "TLS 1.2 (or older) handshake messages"))]
+        if c.client_cert_required else [])
 
 
 def _ca_json(ca: CertInfo) -> dict:

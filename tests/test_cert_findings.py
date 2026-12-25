@@ -3,15 +3,14 @@ import unittest
 from dataclasses import replace
 from datetime import timedelta
 
+from tests import x509_builder as b
+from tests.test_findings import STRONG12, TLS13_SUITES, make
 from tlsscan.compare import compare
 from tlsscan.constants import TLS12, TLS13
 from tlsscan.findings import CERT_FINDING_IDS, Severity, evaluate, unknowns, verdict
 from tlsscan.report import render_html, render_text, to_json
 from tlsscan.scanner import CertCheck, trust_from_verify_error
 from tlsscan.x509 import parse_certificate
-
-from tests import x509_builder as b
-from tests.test_findings import STRONG12, TLS13_SUITES, make
 
 
 def scan(info=None, **check):
@@ -100,18 +99,18 @@ class CertificateRuleTests(unittest.TestCase):
 
     def test_key_tiers(self):
         cases = [
-            (dict(key_type="RSA", key_bits=1024), Severity.MUST),
-            (dict(key_type="RSA", key_bits=2047), Severity.MUST),
-            (dict(key_type="RSA", key_bits=2048), Severity.OK),
-            (dict(key_type="RSA", key_bits=4096), Severity.OK),
-            (dict(key_type="RSA-PSS", key_bits=2048), Severity.COULD),
-            (dict(key_type="EC", key_bits=256, curve="prime256v1"), Severity.OK),
-            (dict(key_type="EC", key_bits=384, curve="secp384r1"), Severity.OK),
-            (dict(key_type="EC", key_bits=521, curve="secp521r1"), Severity.COULD),
-            (dict(key_type="EC", key_bits=None, curve="1.2.3"), Severity.COULD),
-            (dict(key_type="Ed25519", key_bits=None, curve=None), Severity.COULD),
-            (dict(key_type="DSA", key_bits=2048, curve=None), Severity.MUST),
-            (dict(key_type="1.2.3.4", key_bits=None, curve=None), Severity.COULD),
+            ({"key_type": "RSA", "key_bits": 1024}, Severity.MUST),
+            ({"key_type": "RSA", "key_bits": 2047}, Severity.MUST),
+            ({"key_type": "RSA", "key_bits": 2048}, Severity.OK),
+            ({"key_type": "RSA", "key_bits": 4096}, Severity.OK),
+            ({"key_type": "RSA-PSS", "key_bits": 2048}, Severity.COULD),
+            ({"key_type": "EC", "key_bits": 256, "curve": "prime256v1"}, Severity.OK),
+            ({"key_type": "EC", "key_bits": 384, "curve": "secp384r1"}, Severity.OK),
+            ({"key_type": "EC", "key_bits": 521, "curve": "secp521r1"}, Severity.COULD),
+            ({"key_type": "EC", "key_bits": None, "curve": "1.2.3"}, Severity.COULD),
+            ({"key_type": "Ed25519", "key_bits": None, "curve": None}, Severity.COULD),
+            ({"key_type": "DSA", "key_bits": 2048, "curve": None}, Severity.MUST),
+            ({"key_type": "1.2.3.4", "key_bits": None, "curve": None}, Severity.COULD),
         ]
         for kw, sev in cases:
             with self.subTest(kw):
@@ -152,15 +151,15 @@ class CertificateRuleTests(unittest.TestCase):
 
     def test_trust_outcomes(self):
         cases = [
-            (dict(trusted=True), Severity.OK, "trusted"),
-            (dict(trusted=True, verify_code=10, verify_message="certificate has expired"),
+            ({"trusted": True}, Severity.OK, "trusted"),
+            ({"trusted": True, "verify_code": 10, "verify_message": "certificate has expired"},
              Severity.OK, "checked separately"),
-            (dict(trusted=False, verify_code=18, verify_message="self-signed certificate"),
+            ({"trusted": False, "verify_code": 18, "verify_message": "self-signed certificate"},
              Severity.MUST, "self-signed"),
-            (dict(trusted=False, verify_code=20,
-                  verify_message="unable to get local issuer certificate"),
+            ({"trusted": False, "verify_code": 20,
+                  "verify_message": "unable to get local issuer certificate"},
              Severity.MUST, "missing intermediate"),
-            (dict(trusted=False, verify_code=26, verify_message="unsuitable certificate purpose"),
+            ({"trusted": False, "verify_code": 26, "verify_message": "unsuitable certificate purpose"},
              Severity.MUST, "unsuitable certificate purpose"),
         ]
         for check, sev, text in cases:
@@ -528,8 +527,8 @@ class IntermediateCertificateTests(unittest.TestCase):
 
     def test_reports_list_intermediates_and_notes(self):
         r = scan(intermediates=[intermediate(sig=b.SHA1_RSA)],
-                 chain_notes=["an intermediate certificate could not be read (truncated), "
-                              "so it was not checked"])
+                 chain_notes=[("an intermediate certificate could not be read (truncated), "
+                              "so it was not checked")])
         findings = evaluate(r)
         text = render_text(r, findings, colour=False)
         self.assertIn("CN=Test Intermediate CA  (RSA 2048 bits, sha1WithRSAEncryption)", text)

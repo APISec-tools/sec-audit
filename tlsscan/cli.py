@@ -318,6 +318,7 @@ def _main(argv: list[str] | None) -> int:
         parser.print_help()
         return EXIT_ERROR
     args = parser.parse_args(argv)
+    kb: KnowledgeBase | None = None
     if args.list_products or args.check_kb or args.product:
         kb = KnowledgeBase.load(args.kb)
         if args.check_kb:

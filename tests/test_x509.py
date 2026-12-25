@@ -1,14 +1,13 @@
 import unittest
-from datetime import datetime, timezone
-
-from tlsscan.x509 import CertInfo, X509Error, matches_hostname, parse_certificate
+from datetime import UTC, datetime
 
 from tests import x509_builder as b
+from tlsscan.x509 import CertInfo, X509Error, matches_hostname, parse_certificate
 
 
 class ParseTests(unittest.TestCase):
     def test_rsa_certificate_fields(self):
-        nb = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+        nb = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
         c = parse_certificate(b.certificate(cn="example.test", o="Example", not_before=nb,
                                             days=90, san_dns=("example.test", "*.example.test"),
                                             san_ip=("192.0.2.7", "2001:db8::1")))
@@ -19,7 +18,7 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(c.san_dns, ["example.test", "*.example.test"])
         self.assertEqual(c.san_ip, ["192.0.2.7", "2001:db8::1"])
         self.assertEqual(c.not_before, nb)
-        self.assertEqual(c.not_after, datetime(2026, 4, 2, 3, 4, 5, tzinfo=timezone.utc))
+        self.assertEqual(c.not_after, datetime(2026, 4, 2, 3, 4, 5, tzinfo=UTC))
         self.assertEqual(round(c.lifespan_days), 90)
         self.assertEqual((c.key_type, c.key_bits, c.curve), ("RSA", 2048, None))
         self.assertEqual(c.sig_alg, "sha256WithRSAEncryption")
@@ -49,17 +48,17 @@ class ParseTests(unittest.TestCase):
             self.assertEqual(parse_certificate(b.certificate(sig=sig)).sig_alg, expected)
 
     def test_generalized_time_and_far_future(self):
-        nb = datetime(2049, 6, 1, tzinfo=timezone.utc)
+        nb = datetime(2049, 6, 1, tzinfo=UTC)
         c = parse_certificate(b.certificate(not_before=nb, days=365 * 30))
         self.assertEqual(c.not_before, nb)
         self.assertEqual(c.not_after.year, 2079)
-        c = parse_certificate(b.certificate(not_before=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        c = parse_certificate(b.certificate(not_before=datetime(2026, 1, 1, tzinfo=UTC),
                                             generalized=True))
         self.assertEqual(c.not_before.year, 2026)
 
     def test_utc_time_years_before_1950_window(self):
         # RFC 5280: YY >= 50 is 19YY
-        c = parse_certificate(b.certificate(not_before=datetime(1999, 1, 1, tzinfo=timezone.utc),
+        c = parse_certificate(b.certificate(not_before=datetime(1999, 1, 1, tzinfo=UTC),
                                             days=10))
         self.assertEqual(c.not_before.year, 1999)
 
@@ -191,7 +190,7 @@ class MalformedInputTests(unittest.TestCase):
                 try:
                     parse_certificate(data)
                 except X509Error:
-                    pass
+                    pass  # the only exception allowed: any other fails the test
 
     def test_garbage(self):
         for data in (b"", b"\x30", b"\x30\x84\xff\xff\xff\xff", b"\x30\x80\x00\x00",

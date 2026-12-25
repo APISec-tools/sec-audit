@@ -1,5 +1,6 @@
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from typing import ClassVar
 
 from tlsscan.constants import SSL3, TLS10, TLS11, TLS12, TLS13, cipher_by_code
 from tlsscan.findings import Severity, evaluate, unknowns, verdict
@@ -16,7 +17,7 @@ def make(protocols, ciphers=None, groups=None, weak_first=None, dh_bits=None, or
     """A ScanResult. renegotiation and compression are what the TLS <= 1.2 hello saw,
     and are dropped (as the scanner does) when the server speaks TLS 1.3 only."""
     r = ScanResult("example.test", 443, "192.0.2.1", "example.test", set(SECTIONS),
-                   started=datetime.now(timezone.utc), finished=datetime.now(timezone.utc))
+                   started=datetime.now(UTC), finished=datetime.now(UTC))
     r.protocols = {v: v in protocols for v in (TLS13, TLS12, TLS11, TLS10, SSL3)}
     if any(r.protocols[v] for v in (TLS12, TLS11, TLS10, SSL3)):
         r.secure_renegotiation, r.compression = renegotiation, compression
@@ -123,7 +124,7 @@ class FindingsTests(unittest.TestCase):
 
 
 class MozillaProfileTests(unittest.TestCase):
-    MOZ12 = [0xC02B, 0xC02F, 0xC02C, 0xC030, 0xCCA9, 0xCCA8]
+    MOZ12: ClassVar[list[int]] = [0xC02B, 0xC02F, 0xC02C, 0xC030, 0xCCA9, 0xCCA8]
 
     def test_exact_intermediate_list_is_green(self):
         r = make({TLS12, TLS13}, {TLS13: TLS13_SUITES, TLS12: self.MOZ12},

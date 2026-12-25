@@ -23,8 +23,15 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .findings import (CERT_FINDING_IDS, FINDING_INPUTS, FINDING_SECTIONS,
-                       RESCOPED_FINDING_IDS, Finding, Severity, judged_with_less)
+from .findings import (
+    CERT_FINDING_IDS,
+    FINDING_INPUTS,
+    FINDING_SECTIONS,
+    RESCOPED_FINDING_IDS,
+    Finding,
+    Severity,
+    judged_with_less,
+)
 from .scanner import ScanResult
 
 _RANK = {"green": 0, "orange": 1, "red": 2}

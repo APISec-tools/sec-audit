@@ -1,15 +1,14 @@
 import json
 import unittest
-from unittest import mock
+import unittest.mock
 
+from tests.test_findings import STRONG12, TLS13_SUITES, by_id, http_info, make
+from tlsscan import scanner
 from tlsscan.constants import HSTS_MIN_AGE, MOZILLA_HSTS_MIN_AGE, TLS12, TLS13
 from tlsscan.findings import Severity, evaluate, unknowns
 from tlsscan.hsts import MAX_AGE_LIMIT, parse_hsts
 from tlsscan.report import render_html, render_text, to_json
-from tlsscan import scanner
 from tlsscan.scanner import parse_response_head, read_response_head
-
-from tests.test_findings import STRONG12, TLS13_SUITES, by_id, http_info, make
 
 
 class ParseHstsTests(unittest.TestCase):
@@ -374,7 +373,7 @@ class InterimResponseTests(unittest.TestCase):
                 searched += len(data) - pos
                 return pattern.search(data, pos)
         pattern = scanner._HEAD_END
-        with mock.patch.object(scanner, "_HEAD_END", Counting()):
+        with unittest.mock.patch.object(scanner, "_HEAD_END", Counting()):
             data = self.read(b"HTTP/1.1 200 OK\r\nX: " + b"a" * 70000, 1)
         self.assertEqual(len(data), 64 * 1024)
         self.assertLess(searched, 5 * len(data))

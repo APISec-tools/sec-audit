@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from typing import ClassVar
 
 from tests.test_findings import STRONG12, TLS13_SUITES, http_info, make
 from tlsscan.compare import ADDED_WITH_CHECKS_LIST, CompareError, compare, load_baseline
@@ -154,8 +155,8 @@ class CompareTests(unittest.TestCase):
     # --- parts of a finding the baseline did or did not see --------------------------
 
     DHE = STRONG12 + [0x009E]
-    X448 = {0x11EC: True, 0x001D: True, 0x001E: True}
-    GOOD_GROUPS = {0x11EC: True, 0x001D: True}
+    X448: ClassVar[dict[int, bool]] = {0x11EC: True, 0x001D: True, 0x001E: True}
+    GOOD_GROUPS: ClassVar[dict[int, bool]] = {0x11EC: True, 0x001D: True}
 
     def mozilla(self, before, after):
         """Which lists hold mozilla-intermediate, as {list: (before, after)}. Each scan

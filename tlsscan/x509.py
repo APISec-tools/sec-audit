@@ -14,9 +14,16 @@ import ipaddress
 import math
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
-from .constants import CURVE_BITS, CURVES, HASH_OIDS, KEY_ALGORITHMS, RSASSA_PSS, SIGNATURE_OIDS
+from .constants import (
+    CURVE_BITS,
+    CURVES,
+    HASH_OIDS,
+    KEY_ALGORITHMS,
+    RSASSA_PSS,
+    SIGNATURE_OIDS,
+)
 from .text import clean_server_text, truncate
 
 # Universal tags
@@ -189,7 +196,7 @@ def _time(tlv: _TLV) -> datetime:
     d = digits.decode("ascii")
     try:
         return datetime(int(d[:4]), int(d[4:6]), int(d[6:8]), int(d[8:10]), int(d[10:12]),
-                        int(d[12:14]), tzinfo=timezone.utc)
+                        int(d[12:14]), tzinfo=UTC)
     except ValueError as e:
         raise X509Error(f"bad time: {e}") from e
 

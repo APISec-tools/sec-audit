@@ -1,7 +1,7 @@
 import contextlib
 import io
 import unittest
-from unittest import mock
+import unittest.mock
 
 from tlsscan import cli
 from tlsscan.target import SCHEMES, TargetError, parse_target
@@ -90,7 +90,7 @@ class SchemeSectionsTests(unittest.TestCase):
     def run_cli(self, *argv):
         FakeScanner.seen = None
         err = io.StringIO()
-        with mock.patch.object(cli, "Scanner", FakeScanner), contextlib.redirect_stderr(err), \
+        with unittest.mock.patch.object(cli, "Scanner", FakeScanner), contextlib.redirect_stderr(err), \
                 contextlib.redirect_stdout(io.StringIO()):
             code = cli.main(list(argv))
         return code, FakeScanner.seen, err.getvalue()

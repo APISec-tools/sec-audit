@@ -11,9 +11,10 @@ import subprocess
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from pathlib import Path
-from unittest import mock
 
+from tests.test_findings import make
 from tlsscan.constants import LEGACY_CIPHERS, TLS12, TLS13
 from tlsscan.findings import Severity, evaluate, unknowns
 from tlsscan.probe import MAX_CERTIFICATES, Alert, ServerHello
@@ -31,8 +32,6 @@ from tlsscan.scanner import (
     read_trust_anchor,
     verified_chain,
 )
-
-from tests.test_findings import make
 
 HOSTILE = (b"HTTP/1.1 200 OK\x1b[2J\r\n"
            b"Server: nginx\x1b]0;owned\x07\x1b[2K\x9b31m\x00\x7f\xa0\xad\\x1b\r\n"
@@ -147,7 +146,7 @@ class LocalServer:
             with ctx.wrap_socket(conn, server_side=True):
                 pass
         except (OSError, ssl.SSLError):
-            pass
+            pass  # the client may hang up or fail the handshake: both are expected
         finally:
             conn.close()
 
@@ -234,7 +233,7 @@ class CertificateScanTests(unittest.TestCase):
         self.assertEqual(f["cert-hostname"].severity, Severity.MUST)
 
     def test_self_signed_is_red_even_without_system_cas(self):
-        with mock.patch("tlsscan.scanner._no_system_cas", return_value=True):
+        with unittest.mock.patch("tlsscan.scanner._no_system_cas", return_value=True):
             result, f = self.scan()
         self.assertFalse(result.cert.trusted)
         self.assertEqual(f["cert-trust"].severity, Severity.MUST)
@@ -258,7 +257,7 @@ class CertificateScanTests(unittest.TestCase):
         try:
             return server_context(self.cert, self.key, ciphers="aNULL:@SECLEVEL=0")
         except ssl.SSLError:
-            self.skipTest("this OpenSSL has no anonymous cipher suites")
+            raise unittest.SkipTest("this OpenSSL has no anonymous cipher suites") from None
 
     def test_anonymous_verifying_handshake_is_not_trust(self):
         """The certificate comes from one handshake; the verifying one is answered with
@@ -277,7 +276,7 @@ class CertificateScanTests(unittest.TestCase):
             ctx = server_context(self.cert, self.key,
                                  ciphers="aNULL:ECDHE-ECDSA-AES128-GCM-SHA256:@SECLEVEL=0")
         except ssl.SSLError:
-            self.skipTest("this OpenSSL has no anonymous cipher suites")
+            raise unittest.SkipTest("this OpenSSL has no anonymous cipher suites") from None
         check = self.check_certificate(self.start(ctx))
         self.assertIsNotNone(check.info, check.error)
         self.assertIs(check.trusted, False)
@@ -308,8 +307,8 @@ class CertificateScanTests(unittest.TestCase):
             if len(calls) == 1:
                 raise ConnectionResetError(54, "Connection reset by peer")
             return der
-        with mock.patch.object(scanner, "_handshake", handshake), \
-                mock.patch.object(scanner, "_raw_certificate", return_value=hello):
+        with unittest.mock.patch.object(scanner, "_handshake", handshake), \
+                unittest.mock.patch.object(scanner, "_raw_certificate", return_value=hello):
             check = scanner.check_certificate(TLS12)
         self.assertFalse(check.client_cert_required)
         self.assertEqual(calls, [ssl.CERT_NONE, ssl.CERT_REQUIRED])  # chain verified
@@ -319,8 +318,8 @@ class CertificateScanTests(unittest.TestCase):
         # report keeps the server's error.
         alert = ssl.SSLError(1, "[SSL: TLSV13_ALERT_CERTIFICATE_REQUIRED] certificate required")
         alert.reason = "TLSV13_ALERT_CERTIFICATE_REQUIRED"
-        with mock.patch.object(scanner, "_handshake", side_effect=alert), \
-                mock.patch.object(scanner, "_raw_certificate", return_value=hello):
+        with unittest.mock.patch.object(scanner, "_handshake", side_effect=alert), \
+                unittest.mock.patch.object(scanner, "_raw_certificate", return_value=hello):
             check = scanner.check_certificate(TLS12)
         self.assertTrue(check.client_cert_required)
         self.assertIn("CERTIFICATE_REQUIRED", check.trust_error)
@@ -363,9 +362,9 @@ class SecondReviewScannerTests(unittest.TestCase):
             if 0xC02F not in codes:
                 return Alert(2, 40)
             return ServerHello(version, 0xC02F, certificates=[der], cert_request=True)
-        with mock.patch.object(Scanner, "_resolve", return_value="127.0.0.1"):
+        with unittest.mock.patch.object(Scanner, "_resolve", return_value="127.0.0.1"):
             scanner = Scanner("example.test", 443)
-        with mock.patch.object(scanner, "_send", send):
+        with unittest.mock.patch.object(scanner, "_send", send):
             hello = scanner._raw_certificate(TLS12)
         self.assertIsNotNone(hello)
         self.assertEqual(hello.certificates, [der])
@@ -375,10 +374,10 @@ class SecondReviewScannerTests(unittest.TestCase):
 
     def test_https_error_messages_are_cleaned(self):
         """OpenSSL errors can quote what the server sent; they reach the report."""
-        with mock.patch.object(Scanner, "_resolve", return_value="127.0.0.1"):
+        with unittest.mock.patch.object(Scanner, "_resolve", return_value="127.0.0.1"):
             scanner = Scanner("example.test", 443)
         hostile = ssl.SSLError(1, "[SSL] alert \x1b]0;owned\x07\x9b31m " + "x" * 500)
-        with mock.patch("tlsscan.scanner.socket.create_connection", side_effect=hostile):
+        with unittest.mock.patch("tlsscan.scanner.socket.create_connection", side_effect=hostile):
             info = scanner.check_http()
         self.assertTrue(info.error.startswith("HTTPS request failed: "))
         self.assertTrue(info.error.isprintable(), repr(info.error))
@@ -401,7 +400,7 @@ class SecondReviewScannerTests(unittest.TestCase):
                                      ("/nonexistent", True), (None, True)):
                 paths = ssl.get_default_verify_paths()._replace(capath=capath)
                 with self.subTest(capath), \
-                        mock.patch("tlsscan.scanner.ssl.get_default_verify_paths",
+                        unittest.mock.patch("tlsscan.scanner.ssl.get_default_verify_paths",
                                    return_value=paths):
                     self.assertIs(_no_system_cas(ctx), expected)
 
@@ -454,20 +453,20 @@ class VerifiedChainTests(unittest.TestCase):
 
             def public_bytes(self, fmt):
                 return self.der
-        public = mock.Mock(spec=["get_verified_chain"])
+        public = unittest.mock.Mock(spec=["get_verified_chain"])
         public.get_verified_chain.return_value = [self.leaf, self.root]
         self.assertEqual(verified_chain(public), [self.leaf, self.root])
-        private = mock.Mock(spec=["_sslobj"])
+        private = unittest.mock.Mock(spec=["_sslobj"])
         private._sslobj.get_verified_chain.return_value = [Cert(self.leaf), Cert(self.root)]
         self.assertEqual(verified_chain(private), [self.leaf, self.root])
-        self.assertIsNone(verified_chain(mock.Mock(spec=[])))
-        empty = mock.Mock(spec=["get_verified_chain"])
+        self.assertIsNone(verified_chain(unittest.mock.Mock(spec=[])))
+        empty = unittest.mock.Mock(spec=["get_verified_chain"])
         empty.get_verified_chain.return_value = []  # Python 3.13+ when there is no chain
         self.assertIsNone(verified_chain(empty))  # not checked, rather than nothing to check
-        broken = mock.Mock(spec=["get_verified_chain"])
+        broken = unittest.mock.Mock(spec=["get_verified_chain"])
         broken.get_verified_chain.side_effect = ssl.SSLError("no chain")
         self.assertIsNone(verified_chain(broken))
-        odd = mock.Mock(spec=["get_verified_chain"])
+        odd = unittest.mock.Mock(spec=["get_verified_chain"])
         odd.get_verified_chain.return_value = [object()]
         self.assertIsNone(verified_chain(odd))
 
@@ -533,7 +532,8 @@ class IntermediateChainLocalTests(unittest.TestCase):
                 chain, key, _ = self.make_chain(d, digest, expired_leaf, weak_root,
                                                 **chain_options)
             except subprocess.CalledProcessError as e:
-                self.skipTest(f"openssl could not make the test chain: {e.stderr!r}")
+                raise unittest.SkipTest(
+                    f"openssl could not make the test chain: {e.stderr!r}") from e
             root = str(Path(d, trust_anchor))
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.set_ciphers("DEFAULT:@SECLEVEL=0")  # or it refuses to send a weak CA
@@ -555,8 +555,8 @@ class IntermediateChainLocalTests(unittest.TestCase):
         self.assertIn("Intermediate", f["cert-signature"].title)
 
     def test_scan_goes_on_without_the_chain_api(self):
-        for patched in (mock.patch("tlsscan.scanner.verified_chain", return_value=None),
-                        mock.patch.object(ssl.SSLSocket, "get_verified_chain",
+        for patched in (unittest.mock.patch("tlsscan.scanner.verified_chain", return_value=None),
+                        unittest.mock.patch.object(ssl.SSLSocket, "get_verified_chain",
                                           side_effect=RuntimeError("private API changed"),
                                           create=True)):
             with self.subTest(patched), patched:
@@ -602,8 +602,8 @@ class IntermediateChainLocalTests(unittest.TestCase):
         self.assertIs(result.cert.trusted, False)
         self.assertFalse(result.cert.intermediates_checked)
         self.assertEqual(result.cert.chain_notes,
-                         ["the chain did not verify, so the intermediate certificates "
-                          "were not checked"])
+                         [("the chain did not verify, so the intermediate certificates "
+                          "were not checked")])
         self.assertEqual(f["cert-trust"].severity, Severity.MUST)
         self.assertIn("intermediate certificates were not checked", f["cert-signature"].detail)
 
@@ -691,7 +691,7 @@ class CutOffHttpResponseLocalTests(unittest.TestCase):
 
 
 def offline_scanner() -> Scanner:
-    with mock.patch.object(Scanner, "_resolve", return_value="127.0.0.1"):
+    with unittest.mock.patch.object(Scanner, "_resolve", return_value="127.0.0.1"):
         return Scanner("example.test", 443)
 
 
@@ -711,7 +711,7 @@ class RenegotiationCompressionScannerTests(unittest.TestCase):
                 reply.version, reply.cipher = version, codes[0]
             return reply
         scanner = offline_scanner()
-        with mock.patch.object(scanner, "_send", send):
+        with unittest.mock.patch.object(scanner, "_send", send):
             return scanner.check_renegotiation_and_compression(TLS12), offered
 
     def test_compressing_server_without_renegotiation_info(self):
@@ -748,9 +748,9 @@ class RenegotiationCompressionScannerTests(unittest.TestCase):
         def scan(sections, protocols):
             scanner = offline_scanner()
             first = ServerHello(TLS13, 0x1301)
-            with mock.patch.object(scanner, "_send", return_value=first), \
-                    mock.patch.object(scanner, "check_version", lambda v: protocols.get(v, False)), \
-                    mock.patch.object(scanner, "check_renegotiation_and_compression",
+            with unittest.mock.patch.object(scanner, "_send", return_value=first), \
+                    unittest.mock.patch.object(scanner, "check_version", lambda v: protocols.get(v, False)), \
+                    unittest.mock.patch.object(scanner, "check_renegotiation_and_compression",
                                       return_value=(False, 1)) as check:
                 result = scanner.scan(sections)
             return result, check

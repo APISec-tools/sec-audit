@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from . import __version__
 from .constants import (
@@ -30,8 +30,8 @@ from .constants import (
 )
 from .hello import COMPRESSION_NULL, COMPRESSION_OFFERED, build_client_hello
 from .hsts import HstsPolicy, parse_hsts
-from .probe import MAX_CERTIFICATES, Alert, Failure, Reply, ServerHello, probe
-from .text import clean_server_text  # noqa: F401 - also imported from here
+from .probe import MAX_CERTIFICATES, Failure, Reply, ServerHello, probe
+from .text import clean_server_text
 from .x509 import CertInfo, X509Error, parse_certificate
 
 CHUNK = 64  # cipher-list size used when a server rejects big hellos
@@ -166,6 +166,11 @@ def _permissive_context() -> ssl.SSLContext:
     sends no certificate, and a handshake that "verifies" would have verified
     nothing. OP_LEGACY_SERVER_CONNECT lets OpenSSL 3 connect to old servers
     without secure renegotiation (RFC 5746), which it otherwise refuses.
+
+    TLS 1.0 and 1.1 are allowed on purpose (CodeQL py/insecure-protocol, dismissed as
+    "won't fix"): a scanner must reach a legacy-only server to check its headers and
+    certificate, and those versions are reported red by the versions check. These
+    connections carry no secret: a GET / without credentials, or a handshake.
     """
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
@@ -177,7 +182,7 @@ def _permissive_context() -> ssl.SSLContext:
         # signatures: those are reported by their own findings, not as "untrusted".
         ctx.set_ciphers("ALL:!aNULL:!eNULL:@SECLEVEL=0")
     except ssl.SSLError:
-        pass
+        pass  # an OpenSSL without security levels: keep its default ciphers
     return ctx
 
 
@@ -249,8 +254,8 @@ def read_intermediates(chain: list[bytes] | None) -> tuple[list[CertInfo], list[
     trust anchor, whose signature nothing relies on: both are left out here
     (read_trust_anchor reads the anchor, for its key)."""
     if chain is None:
-        return [], ["this Python cannot read the verified chain, so the intermediate "
-                    "certificates were not checked"]
+        return [], [("this Python cannot read the verified chain, so the intermediate "
+                     "certificates were not checked")]
     infos, notes = [], []
     middle = chain[1:-1]
     if len(middle) > MAX_CERTIFICATES:
@@ -476,7 +481,10 @@ class Scanner:
         if len(found) < 2:
             return None, None
         rank = {Strength.INSECURE: 0, Strength.WEAK: 1, Strength.STRONG: 2}
-        weak_first = sorted(reversed(found), key=lambda c: rank[c.strength])
+        # Weakest first; within a strength, the opposite of the server's order, so a
+        # server that just takes the client's first pick shows it.
+        weak_first = [c for _, c in sorted(enumerate(found),
+                                           key=lambda ic: (rank[ic[1].strength], -ic[0]))]
         forward = self._try(version, found)
         backward = self._try(version, weak_first)
         if forward is None or backward is None:
@@ -663,7 +671,7 @@ class Scanner:
             out.verify_message = clean_server_text(str(e.verify_message or e))
             store_empty = not self.cafile and _no_system_cas(ctx)
             out.trusted = trust_from_verify_error(e.verify_code, out.info,
-                                                  datetime.now(timezone.utc), store_empty)
+                                                  datetime.now(UTC), store_empty)
             if out.trusted is None:
                 out.store_problem = True
                 out.trust_error = (
@@ -676,7 +684,7 @@ class Scanner:
 
     def scan(self, sections: Sequence[str] = SECTIONS) -> ScanResult:
         result = ScanResult(self.host, self.port, self.ip, self.sni, set(sections),
-                            started=datetime.now(timezone.utc), scheme=self.scheme)
+                            started=datetime.now(UTC), scheme=self.scheme)
 
         first = self._send(TLS13, [c.code for c in TLS13_CIPHERS])
         if isinstance(first, Failure) and first.reason.startswith("connect"):
@@ -726,5 +734,5 @@ class Scanner:
                 "No protocol version was accepted. The port may not speak TLS, "
                 "or it requires something this scanner does not send (e.g. client certificates or SSLv2)."
             )
-        result.finished = datetime.now(timezone.utc)
+        result.finished = datetime.now(UTC)
         return result

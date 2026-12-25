@@ -203,8 +203,8 @@ def rule_compression(r: ScanResult) -> Finding | None:
         "the size of the encrypted records (CRIME, CVE-2012-4929). RFC 9325 (section 3.3) "
         "says TLS 1.2 deployments SHOULD NOT support TLS-level compression, and TLS 1.3 "
         "removed it.",
-        [f"{version_name(_highest_legacy(r))}: server chose {name} compression when offered "
-         "DEFLATE, LZS and none"],
+        [(f"{version_name(_highest_legacy(r))}: server chose {name} compression when offered "
+          "DEFLATE, LZS and none")],
         "Disable TLS compression in the server's TLS configuration. With OpenSSL, do not "
         "clear SSL_OP_NO_COMPRESSION, which it sets by default; OpenSSL 3.2 and later do "
         "not compress at their default security level either.",
@@ -685,16 +685,16 @@ def broken_key(c: CertInfo) -> tuple[str, str, str] | None:
         return "Broken", f"{label} with {what}", why
     if c.key_type in ("RSA", "RSA-PSS") and (c.key_bits or 0) < MOZILLA_RSA_KEY_SIZE:
         return ("Weak", label,
-                "RSA keys under 2048 bits are within reach of well-funded attackers, and "
-                "NIST disallowed them for signatures after 2013 (SP 800-131A).")
+                ("RSA keys under 2048 bits are within reach of well-funded attackers, and "
+                 "NIST disallowed them for signatures after 2013 (SP 800-131A)."))
     if c.key_type == "EC" and c.key_bits and c.key_bits < MIN_EC_KEY_BITS:
         return ("Weak", label,
-                f"Elliptic-curve keys under {MIN_EC_KEY_BITS} bits give less than the "
-                "112-bit security that NIST requires (SP 800-131A), the level of RSA 2048.")
+                (f"Elliptic-curve keys under {MIN_EC_KEY_BITS} bits give less than the "
+                 "112-bit security that NIST requires (SP 800-131A), the level of RSA 2048."))
     if c.key_type == "DSA":
         return ("Obsolete", label,
-                "TLS 1.3 removed DSA (RFC 9846, section 1.3), and publicly trusted CAs no "
-                "longer issue DSA certificates.")
+                ("TLS 1.3 removed DSA (RFC 9846, section 1.3), and publicly trusted CAs no "
+                 "longer issue DSA certificates."))
     return None
 
 
@@ -902,7 +902,7 @@ def _cert_signature(r: ScanResult) -> Finding | None:
 _VERSION_RE = re.compile(r"\d+\.\d+|/\s*v?\d|\bv\d+\b")
 # Server software tlsscan recognises in a Server header. Any X-Powered-By or
 # X-AspNet* header names the technology by definition.
-_PRODUCT_RE = re.compile(r"\b(?:" + "|".join([
+_PRODUCTS = (
     "apache", "httpd", "nginx", "openresty", "tengine", r"microsoft-iis", "iis",
     r"microsoft-httpapi", "tomcat", "coyote", "jetty", "wso2", "carbon", "synapse",
     "passthrough", "ballerina", "undertow", "wildfly", "jboss", "weblogic", "websphere",
@@ -914,7 +914,8 @@ _PRODUCT_RE = re.compile(r"\b(?:" + "|".join([
     "grizzly", "spring", "nexus", "sonatype", "jenkins", "artifactory", "jfrog",
     "gitlab", "keycloak", "kong", "tyk", "mulesoft", "oracle", "varnish", "squid",
     "openssl", "mod_ssl", "ubuntu", "debian", "centos", r"red hat", "win32", "win64",
-]) + r")\b", re.IGNORECASE)
+)
+_PRODUCT_RE = re.compile(r"\b(?:" + "|".join(_PRODUCTS) + r")\b", re.IGNORECASE)
 
 
 # Gateway errors: a proxy or load balancer answered because the application did

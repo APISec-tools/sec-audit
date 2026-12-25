@@ -47,18 +47,17 @@ class ExitCodeTests(unittest.TestCase):
 
     def test_usage_error_exits_3(self):
         from tlsscan.cli import EXIT_ERROR, main
-        with contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit) as cm:
-                main(["https://example.test", "--no-such-option"])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            main(["https://example.test", "--no-such-option"])
         self.assertEqual(cm.exception.code, EXIT_ERROR)
 
     def run_cli(self, *argv):
         """main() with the scanner replaced: these must fail before any connection."""
-        from unittest import mock
+        import unittest.mock
 
         from tlsscan.cli import main
         with contextlib.redirect_stderr(io.StringIO()) as err, \
-                mock.patch("tlsscan.cli.Scanner", side_effect=AssertionError("scanned")):
+                unittest.mock.patch("tlsscan.cli.Scanner", side_effect=AssertionError("scanned")):
             code = main(list(argv))
         return code, err.getvalue()
 
@@ -111,7 +110,6 @@ class ExitCodeTests(unittest.TestCase):
         from pathlib import Path
 
         from tests import x509_builder
-
         from tlsscan.cli import EXIT_ERROR, check_cafile, main
         with tempfile.TemporaryDirectory() as d:
             files = {"garbage.pem": "not a certificate\n", "empty.pem": "",
@@ -126,10 +124,10 @@ class ExitCodeTests(unittest.TestCase):
             self.assertIn("not a file", check_cafile(d))
 
     def test_internal_error_exits_3(self):
-        from unittest import mock
+        import unittest.mock
 
         from tlsscan import cli
-        with mock.patch.object(cli, "_main", side_effect=ValueError("boom")), \
+        with unittest.mock.patch.object(cli, "_main", side_effect=ValueError("boom")), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(cli.main(["https://example.test"]), cli.EXIT_ERROR)
         self.assertIn("internal error", err.getvalue())
@@ -140,12 +138,12 @@ class HelpAndSuggestionTests(unittest.TestCase):
     these is still a usage error: exit 3, and no connection is made."""
 
     def run_cli(self, *argv):
-        from unittest import mock
+        import unittest.mock
 
         from tlsscan.cli import main
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
-                mock.patch("tlsscan.cli.Scanner", side_effect=AssertionError("scanned")):
+                unittest.mock.patch("tlsscan.cli.Scanner", side_effect=AssertionError("scanned")):
             try:
                 code = main(list(argv))
             except SystemExit as e:
@@ -166,10 +164,10 @@ class HelpAndSuggestionTests(unittest.TestCase):
 
     def test_no_argv_reads_sys_argv(self):
         """main() with no list (the console script) still sees the real arguments."""
-        from unittest import mock
+        import unittest.mock
 
         from tlsscan.cli import EXIT_ERROR, main
-        with mock.patch("sys.argv", ["tlsscan", "https://x.test", "--jsno"]), \
+        with unittest.mock.patch("sys.argv", ["tlsscan", "https://x.test", "--jsno"]), \
                 contextlib.redirect_stderr(io.StringIO()) as err, \
                 self.assertRaises(SystemExit) as cm:
             main()
@@ -178,7 +176,7 @@ class HelpAndSuggestionTests(unittest.TestCase):
 
     def test_options_without_a_target_still_give_an_error(self):
         from tlsscan.cli import EXIT_ERROR
-        code, out, err = self.run_cli("--json")
+        code, _out, err = self.run_cli("--json")
         self.assertEqual(code, EXIT_ERROR)
         self.assertIn("a target is required, e.g. tlsscan https://example.com", err)
 
@@ -200,7 +198,7 @@ class HelpAndSuggestionTests(unittest.TestCase):
                 self.assertIn(hint, err)
 
     def test_nothing_is_suggested_without_a_close_match(self):
-        code, _, err = self.run_cli("https://x.test", "--zzzzzz")
+        _code, _, err = self.run_cli("https://x.test", "--zzzzzz")
         self.assertIn("unrecognized arguments: --zzzzzz\n", err)
 
     def test_test_names_and_finding_ids_get_hints(self):
@@ -311,7 +309,7 @@ class ReferenceReportTests(unittest.TestCase):
         return r
 
     def test_findings_and_exit_code(self):
-        from unittest import mock
+        import unittest.mock
 
         from tlsscan.cli import EXIT_COULD, main
         from tlsscan.findings import evaluate
@@ -323,10 +321,10 @@ class ReferenceReportTests(unittest.TestCase):
             self.assertEqual(colours[fid], "green", fid)
         moz = {f.id: f for f in evaluate(r)}["mozilla-intermediate"]
         self.assertEqual(moz.evidence, ["TLS 1.3 group: secp521r1"])
-        scanner = mock.Mock()
+        scanner = unittest.mock.Mock()
         scanner.scan.return_value = r
         with contextlib.redirect_stdout(io.StringIO()), \
-                mock.patch("tlsscan.cli.Scanner", return_value=scanner):
+                unittest.mock.patch("tlsscan.cli.Scanner", return_value=scanner):
             self.assertEqual(main(["https://example.test", "--no-color"]), EXIT_COULD)
 
 

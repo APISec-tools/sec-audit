@@ -243,7 +243,7 @@ def probe(
                 server_hello.cert_request = True
             elif hs_type == HS_SERVER_HELLO_DONE:
                 return server_hello
-    except socket.timeout:
+    except TimeoutError:
         return server_hello or Failure("timeout")
     except ConnectionResetError:
         return server_hello or Failure("reset")
