@@ -7,7 +7,6 @@
 [![Tests](https://github.com/APISec-tools/sec-audit/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/APISec-tools/sec-audit/actions/workflows/tests.yml)
 [![Coverage](https://raw.githubusercontent.com/APISec-tools/sec-audit/badges/coverage.svg)](https://github.com/APISec-tools/sec-audit/actions/workflows/tests.yml)
 [![Security and code quality](https://github.com/APISec-tools/sec-audit/actions/workflows/code-analysis.yml/badge.svg?branch=main)](https://github.com/APISec-tools/sec-audit/security/code-scanning)
-[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/APISec-tools/sec-audit/badge)](https://scorecard.dev/viewer/?uri=github.com/APISec-tools/sec-audit)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](pyproject.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)

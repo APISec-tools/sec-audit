@@ -661,6 +661,11 @@ class CutOffHttpResponseLocalTests(unittest.TestCase):
                 if ending == "stall":
                     done.wait(10)
                 elif ending == "reset":
+                    # Give the client time to read the partial head first: on Linux a
+                    # reset discards data not yet read, and the client then has nothing
+                    # (an honest "request failed", not the cut-off case tested here).
+                    # Well under the scanner's 1 s timeout, which would test "stall".
+                    done.wait(0.3)
                     tls.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         thread = threading.Thread(target=handle, daemon=True)
         thread.start()
