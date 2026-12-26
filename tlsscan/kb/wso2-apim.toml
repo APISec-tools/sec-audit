@@ -2,8 +2,8 @@
 id = "wso2-apim"
 name = "WSO2 API Manager"
 versions = "4.x"
-extends = ["java-jsse"]
-reviewed = "2026-12-24"
+extends = ["wso2-carbon", "java-jsse"]
+reviewed = "2026-12-26"
 docs = [
   "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-transport-level-security/",
   "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/",
@@ -167,3 +167,408 @@ lang = "haproxy"
 source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/"
 notes = "Not from the API Manager docs, which recommend the load balancer for another response header (Content-Security-Policy) on the same page. That the Tomcat filter of the management fix does not apply to the Gateway's PassThrough transport is inferred from the docs naming only Tomcat web applications, not tested. HAProxy documents http-response set-header: https://www.haproxy.com/documentation/haproxy-configuration-tutorials/proxying-essentials/http-rewrites/ . With nginx in front, use the nginx entry's HSTS fix."
 
+
+# --- Production setup -------------------------------------------------------------
+# The shared checks and probes are in wso2-carbon.toml. Below: what API Manager adds,
+# from its "Security Guidelines for Production Deployment" (wso2/docs-apim source,
+# read 2026-12-26). "Tested locally" means API Manager 4.6.0 on 127.0.0.1, 2026-12-26.
+
+[prod_setup]
+config_rules = "wso2-apim"   # the offline review of a copied deployment.toml (tlsscan/configreview.py)
+guidelines = [
+  "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/",
+]
+
+[[prod_setup.ports]]
+port = 8243
+role = "tls"
+name = "API Gateway (PassThrough HTTPS transport)"
+source = "https://apim.docs.wso2.com/en/latest/reference/default-product-ports/"
+
+[[prod_setup.ports]]
+port = 8280
+role = "plain-http"
+name = "API Gateway (PassThrough HTTP transport)"
+severity = "red"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-transport-level-security/"
+notes = "The docs recommend disabling the HTTP transports in production: \"Using the Bearer token over HTTP is a violation of the OAuth specification\". Red even if some APIs are published over HTTP on purpose: tokens sent over it travel in clear. Tested locally: it answers 200 by default."
+
+[[prod_setup.ports]]
+port = 5672
+role = "internal"
+name = "Internal message broker"
+source = "https://apim.docs.wso2.com/en/latest/reference/default-product-ports/"
+
+[[prod_setup.ports]]
+port = 9611
+role = "internal"
+name = "Throttling events (binary, TCP)"
+source = "https://apim.docs.wso2.com/en/latest/reference/default-product-ports/"
+
+[[prod_setup.ports]]
+port = 9711
+role = "internal"
+name = "Throttling events (binary, TLS)"
+source = "https://apim.docs.wso2.com/en/latest/reference/default-product-ports/"
+
+[[prod_setup.ports]]
+port = 10389
+role = "internal"
+name = "Embedded LDAP server"
+source = "https://apim.docs.wso2.com/en/latest/reference/default-product-ports/"
+notes = "Tested locally: not open on API Manager 4.6.0 by default."
+
+[[prod_setup.paths]]
+path = "/publisher/"
+roles = ["admin", "portal"]
+name = "Publisher portal"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#network-level-security"
+notes = "The docs recommend exposing only the Developer Portal paths beyond the DMZ. Tested locally: 200 without credentials, with X-Frame-Options: DENY and no Content-Security-Policy."
+
+[[prod_setup.paths]]
+path = "/admin/"
+roles = ["admin", "portal"]
+name = "Admin portal"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#network-level-security"
+notes = "Tested locally: 200 without credentials, with X-Frame-Options: DENY and no Content-Security-Policy."
+
+[[prod_setup.paths]]
+path = "/devportal/"
+roles = ["portal"]
+name = "Developer Portal"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+notes = "Exposed beyond the DMZ on purpose. Tested locally: 200, with X-Frame-Options: DENY and no Content-Security-Policy."
+
+[prod_setup.default_cert]
+sha256 = [
+  "80:F1:54:F2:C8:2D:4F:5E:8F:B9:6A:63:74:CC:23:10:EB:14:1B:DC:B1:68:78:7C:AD:9E:FA:5B:44:07:F3:85",
+  "1E:1B:CD:EB:0A:46:47:21:50:C5:55:42:A9:CC:02:F3:94:81:E5:DD:1E:6E:A4:93:C8:2B:02:3C:BE:03:B4:4C",
+  "30:31:1C:84:50:3C:95:5D:08:4D:90:93:C1:71:B8:2D:ED:E7:C6:CB:98:DD:D3:DA:2B:02:01:C2:E0:BC:67:F7",
+]
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-keystores/keystore-basics/creating-new-keystores/"
+notes = "Tested locally: the wso2carbon entry of wso2carbon.jks in API Manager 4.3.0, 4.5.0 and 4.6.0, in that order."
+
+[prod_setup.credentials_probe]
+path = "/api/am/admin/v4/settings"
+username = "admin"
+password = "admin"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+notes = "The docs: \"The default user name and password of the administrator account is admin\". Tested locally: GET with Basic admin:admin answers 200 and a JSON body of settings; with a wrong password, 401. A failed attempt counts towards account locking, which is off by default (account.lock.handler.lock.on.max.failed.attempts.enable=false in repository/conf/identity/identity-event.properties, 5 attempts when on)."
+
+[[prod_checks]]
+id = "strong-tls"
+component = "management"
+
+[[prod_checks]]
+id = "passthru-ciphers"
+section = "runtime"
+title = "Remove weak ciphers for the PassThrough transport"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+verified_by = ["legacy-protocols", "tls12", "insecure-ciphers", "3des", "forward-secrecy", "cbc", "mozilla-intermediate"]
+component = "gateway"
+
+[[prod_checks]]
+id = "jvm-version"
+section = "runtime"
+title = "Set appropriate JVM parameters (JDK 21 or 25)"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+manual = "Check that the product runs on a JDK the docs recommend (21 or 25) and that it is patched."
+vm = "ps -o args= -p <PID of the product's java process> | cut -d' ' -f1   (then run that java binary with -version)"
+k8s = "Read the image's JDK version from its build or your image scanner's report."
+
+[[prod_checks]]
+id = "publisher-outbound"
+section = "runtime"
+title = "Restrict outbound connections of the Publisher (Control Plane) node"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+manual = "The Control Plane node should reach only the internal nodes it works with, so that stolen privileged credentials cannot be used for other network connections."
+vm = "Review the outbound firewall rules of the Control Plane host with its administrator."
+k8s = "kubectl get networkpolicy -n <namespace> -o yaml   (an egress policy for the Control Plane pods)"
+
+[[prod_checks]]
+id = "separate-admin"
+section = "runtime"
+title = "Use a separate admin account to log in"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+manual = "Use two admin accounts: one for people to log in, and the system user for internal service communication."
+
+[[prod_checks]]
+id = "tryit"
+section = "runtime"
+title = "Disable the Try-It tool"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+verified_by = ["prod-tryit"]
+
+[[prod_checks]]
+id = "script-access"
+section = "runtime"
+title = "Restrict access to Java classes and methods in scripts"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+verified_by = ["prod-script-access"]
+
+[[prod_checks]]
+id = "case-sensitive-userstore"
+section = "runtime"
+title = "Configure the Developer Portal for case-sensitive user stores"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+manual = "With a case-sensitive user store, set [apim.devportal] login_username_case_insensitive = false in deployment.toml."
+applies_if = "the user store is case-sensitive"
+
+[[prod_checks]]
+id = "encryption-key"
+section = "runtime"
+title = "Add the symmetric encryption key"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+verified_by = ["prod-encryption-key"]
+
+[[prod_checks]]
+id = "snakeyaml-limit"
+section = "runtime"
+title = "Review the SnakeYAML codepoint limit"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+manual = "Keep the default limit (about 3 MB) unless large API definitions need more; if you raised [dependency_properties] 'snakeyaml.max_file_size_limit', check that the value matches your needs."
+
+[[prod_checks]]
+id = "mediator-access"
+section = "runtime"
+title = "Mediator access control"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+verified_by = ["prod-mediator-access"]
+
+[[prod_checks]]
+id = "wsdl-secret"
+section = "runtime"
+title = "Configure the WSDL URL generation secret"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+verified_by = ["prod-wsdl-secret"]
+manual = "The review of deployment.toml judges the secret only when it is set. If it is not, find out whether SOAP APIs' WSDL URLs from the Developer Portal are used: if they are, set url_generation_secret in [apim.devportal]."
+applies_if = "SOAP APIs' WSDL URLs are generated from the Developer Portal"
+
+# --- Production-setup fixes -------------------------------------------------------
+
+[[fixes]]
+id = "apim-prod-keystores"
+findings = ["prod-default-keystore"]
+title = "Replace the default wso2carbon keystores and remove the default certificate from the truststore"
+file = "<APIM_HOME>/repository/conf/deployment.toml and <APIM_HOME>/repository/resources/security/"
+steps = "Create new keystores with your own keys as the docs describe (\"Creating New Keystores\"), for TLS (see the CA-signed TLS keystore fix) and for the primary keystore, and point deployment.toml at them. Delete the default wso2carbon certificate from client-truststore.jks (keytool -delete -alias wso2carbon -keystore client-truststore.jks, on a backup copy first), and change the truststore password from wso2carbon. Restart, then rescan every TLS port (9443 and 8243 plus any offset)."
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+notes = "The guideline: \"Make sure that WSO2 default certificates do not exist in any of the keystores in your production environment. For example, be sure to delete the default public certificate in the default trust store\". Key at least 2048 bits, SHA-256 certificate. The keytool -delete command is not quoted from the docs. Keystore creation: https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-keystores/keystore-basics/creating-new-keystores/ . Mask the passwords in any plan or diff."
+
+[[fixes]]
+id = "apim-prod-admin-password"
+findings = ["prod-default-credentials"]
+title = "Change the super admin password"
+file = "<APIM_HOME>/repository/conf/deployment.toml"
+steps = "Set a strong password for the super admin, preferably through Secure Vault (see the encrypted-passwords fix), and restart. The guideline also describes changing it in the management console (Home > Configure > User Management > Users)."
+snippet = '''
+[super_admin]
+username = "admin"
+password = "$secret{admin_password}"
+create_admin_account = true
+'''
+lang = "toml"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/logins-and-passwords/maintaining-logins-and-passwords/"
+notes = "The docs list characters the password cannot contain (@, {, }, % and £) and when to wrap it in CDATA. The $secret{admin_password} form comes from the docs' Secure Vault page: https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/logins-and-passwords/working-with-encrypted-passwords/ . Never put the password itself in a ticket, diff or plan."
+
+[[fixes]]
+id = "apim-prod-client-credentials"
+findings = ["prod-client-credentials"]
+title = "Change the default credentials the bundled web applications use"
+file = "<APIM_HOME>/repository/conf/deployment.toml"
+steps = "Stop the server. Set app_password to a new password and hash to its SHA-256 hash, then start the server. If authenticationendpoint or accountrecoveryendpoint is hosted outside the product, change app.password in its EndpointConfig.properties or RecoveryEndpointConfig.properties too, as the docs describe."
+snippet = '''
+[identity.auth_framework.endpoint]
+app_password = "<new password>"
+
+[account_recovery.endpoint.auth]
+hash = "<SHA-256 hash of that password>"
+'''
+lang = "toml"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#configure-client-authentication"
+notes = "Tested locally: API Manager 4.6.0 logs an ALERT at startup while the defaults are in use (\"Internal authentication is utilizing default credentials\"), citing WSO2 security advisory WSO2-2023-2617. Mask the password in any plan or diff."
+
+[[fixes]]
+id = "apim-prod-secure-vault"
+findings = ["prod-plaintext-secrets"]
+title = "Encrypt the passwords in deployment.toml with Secure Vault"
+file = "<APIM_HOME>/repository/conf/deployment.toml"
+steps = "Map each password to an alias in a [secrets] table, run the cipher tool to encrypt them, and replace each plain-text value with $secret{<alias>}, as the docs describe. Restart."
+snippet = '''
+[super_admin]
+password = "$secret{admin_password}"
+
+[keystore.tls]
+password = "$secret{keystore_password}"
+key_password = "$secret{key_password}"
+
+[truststore]
+password = "$secret{truststore_password}"
+'''
+lang = "toml"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/logins-and-passwords/working-with-encrypted-passwords/"
+notes = "The snippet is the docs' example. The same applies to database, user store and [encryption] key values. Environment variables ($env{...}) and system properties ($sys{...}) are the docs' other way to keep values out of the file: https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/logins-and-passwords/set-passwords-using-vars-and-sys-props/"
+
+[[fixes]]
+id = "apim-prod-port-offset"
+findings = ["prod-default-ports"]
+title = "Move the server off its default ports with a port offset"
+file = "<APIM_HOME>/repository/conf/deployment.toml"
+steps = "Set an offset, restart, and update the load balancer, firewall rules and gateway environment URLs to the new ports."
+snippet = '''
+[server]
+offset = 10
+'''
+lang = "toml"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/changing-the-default-ports-with-offset/"
+notes = "The offset shifts every port (9443 becomes 9453 with offset 10). Behind a load balancer that listens on 443, clients never see the product's ports; the guideline still asks to change them."
+
+[[fixes]]
+id = "apim-prod-read-only-ldap"
+findings = ["prod-userstore-read-only"]
+title = "Connect to the external LDAP or Active Directory read-only"
+file = "<APIM_HOME>/repository/conf/deployment.toml"
+steps = "Use the read-only user store type, as the docs' read-only LDAP page shows, over ldaps://, and restart."
+snippet = '''
+[user_store]
+type = "read_only_ldap_unique_id"
+connection_url = "ldaps://<ldap host>:636"
+'''
+lang = "toml"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/configure-userstores/configure-primary-user-store/configuring-a-read-only-ldap-user-store/"
+notes = "The type is from the docs; their example uses ldap://localhost:10389, and the ldaps:// URL follows the production guideline \"Always communicate (with external user stores) over TLS\". Keep base_dn, connection_name and connection_password (as $secret{...})."
+
+[[fixes]]
+id = "apim-prod-datastores"
+findings = ["prod-datastore"]
+title = "Use a production database over TLS, with a least-privileged account"
+file = "<APIM_HOME>/repository/conf/deployment.toml"
+steps = "Replace the embedded H2 databases with a production RDBMS (Oracle, PostgreSQL, MySQL, MS SQL) as the docs describe, enable TLS in each JDBC URL with your driver's parameter, and connect with an account that cannot change the schema, never the database's root user. Same for LDAP: ldaps:// and a read-only account."
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/setting-up-databases/overview/"
+notes = "The docs: the embedded H2 databases are for development and testing only. The TLS and least-privilege requirements are the production guideline's (\"Always communicate ... over TLS\", \"Connect to data stores using a less privileged user\"). The JDBC TLS parameter depends on the driver (for example sslMode=VERIFY_IDENTITY for MySQL Connector/J, sslmode=verify-full for PostgreSQL, encrypt=true for MS SQL): check your driver's documentation."
+
+[[fixes]]
+id = "apim-prod-csp"
+findings = ["prod-frame-ancestors"]
+title = "Add the Content-Security-Policy header at the load balancer"
+steps = "Add the header the guideline gives to the responses of the portals at the load balancer, then rescan."
+snippet = '''
+# HAProxy, in the frontend or backend that serves the portals
+http-response set-header Content-Security-Policy "frame-src 'self'; frame-ancestors 'self';"
+'''
+lang = "haproxy"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+notes = "The header value is the guideline's, which recommends setting it at the load balancer. The HAProxy syntax is not from the API Manager docs: https://www.haproxy.com/documentation/haproxy-configuration-tutorials/proxying-essentials/http-rewrites/ . With nginx: add_header Content-Security-Policy \"frame-src 'self'; frame-ancestors 'self';\" always; . Tested locally: the portals send X-Frame-Options: DENY, which already stops framing in browsers, but no Content-Security-Policy."
+
+[[fixes]]
+id = "apim-prod-block-contexts"
+findings = ["prod-admin-exposed", "prod-internal-ports"]
+title = "Block the admin contexts and internal ports beyond the DMZ"
+steps = "On the load balancer, proxy or firewall in front of API Manager, allow only the Developer Portal paths the guideline lists (and the Gateway's API traffic), and block /carbon, /services, /publisher and /admin. Do not expose the JMX, clustering, message broker or throttling ports. Then rescan from outside the DMZ."
+snippet = '''
+# Paths the guideline allows beyond the DMZ for the Developer Portal
+/devportal
+/devportal/*
+/api/am/devportal/v3/*
+/oauth2/*
+/oidc/*
+/authenticationendpoint/*
+/logincontext
+/oauth2/authorize
+/commonauth
+/accountrecoveryendpoint/*
+'''
+lang = "text"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#network-level-security"
+notes = "The guideline recommends an allowlist. The paths are the guideline's. That /publisher and /admin should be blocked is inferred from that allowlist; the port list is from https://apim.docs.wso2.com/en/latest/reference/default-product-ports/ . Tested locally: GET /services/Version answers with the product name and version without credentials."
+
+[[fixes]]
+id = "apim-prod-disable-http"
+findings = ["prod-plain-http"]
+title = "Disable the plain HTTP transports"
+file = "<APIM_HOME>/repository/conf/deployment.toml"
+steps = "Disable the servlet (9763) and PassThrough (8280) HTTP transports, then restart. Before disabling PassThrough, comment out or remove http_endpoint in [[apim.gateway.environment]], as the docs say. Keep the Gateway on HTTP only for APIs you decided to serve over HTTP."
+snippet = '''
+[transport.http]
+enable = false
+
+[transport.passthru_http.listener]
+enable = false
+'''
+lang = "toml"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-transport-level-security/"
+notes = "From the docs' \"Disabling HTTP Transports\": \"It is recommended to disable the HTTP transport in an API Manager production setup\". Note the key is enable here, not enabled. The servlet transport's switch is honoured from API Manager 4.7.0: inferred from the product's Tomcat template, which gained the condition in January 2026 (https://github.com/wso2/product-apim/blob/v4.7.0/all-in-one-apim/modules/distribution/product/src/main/resources/conf/templates/repository/conf/tomcat/catalina-server.xml.j2); tested locally, the 4.6.0 template has none, so on 4.6 and earlier block port 9763 at the firewall instead. If deployment.toml already has a [transport.http] table (for example with properties), add the key there."
+
+[[fixes]]
+id = "apim-prod-tryit"
+findings = ["prod-tryit"]
+title = "Disable the Try-It tool"
+file = "<APIM_HOME>/repository/conf/deployment.toml"
+steps = "Add the parameter and restart."
+snippet = '''
+[system.parameter]
+tryItFunctionalityDisabled = true
+'''
+lang = "toml"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+
+[[fixes]]
+id = "apim-prod-script-access"
+findings = ["prod-script-access"]
+title = "Allow scripts only the Java classes and methods they need"
+file = "<APIM_HOME>/repository/conf/deployment.toml"
+steps = "Add the guideline's recommended allowlist baseline (it supports API mocking) and restart. Add the classes your own script mediators need to class_prefixes."
+snippet = '''
+[synapse_properties]
+'limit_java_class_access_in_scripts.enable' = true
+'limit_java_class_access_in_scripts.list_type' = "ALLOW_LIST"
+'limit_java_class_access_in_scripts.class_prefixes' = "org.apache.synapse.mediators.bsf.CommonScriptMessageContext,java.lang.String"
+'limit_java_native_object_access_in_scripts.enable' = true
+'limit_java_native_object_access_in_scripts.list_type' = "BLOCK_LIST"
+'limit_java_native_object_access_in_scripts.object_names' = "getClassLoader"
+'''
+lang = "toml"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+notes = "The class lines are the guideline's recommended ALLOW_LIST baseline; the native-object lines are its BLOCK_LIST example. The guideline recommends an allowlist for methods too, which needs the list of methods your scripts use. If deployment.toml already has a [synapse_properties] table, add the keys there (a table may appear only once), together with the mediator access control keys."
+
+[[fixes]]
+id = "apim-prod-mediator-access"
+findings = ["prod-mediator-access"]
+title = "Allow only the mediators API policies need"
+file = "<APIM_HOME>/repository/conf/deployment.toml"
+steps = "Add the guideline's recommended allowlist and restart. Review the mediator catalog before adding other mediators."
+snippet = '''
+[synapse_properties]
+'synapse.mediators.access.control.mode' = "ALLOW_LIST"
+'synapse.mediators.access.control.list' = "aggregate,builder,cache,call,class,clone,drop,enrich,filter,foreach,header,in,iterate,log,loopback,makefault,opa,out,payloadfactory,property,propertygroup,respond,rewrite,scatter-gather,script,send,sequence,switch,throwerror,variable"
+'''
+lang = "toml"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+notes = "The guideline's page prints the values with typographic quotes (“ ”), which TOML rejects: use straight quotes as here. Same [synapse_properties] table as the script-access fix."
+
+[[fixes]]
+id = "apim-prod-encryption-key"
+findings = ["prod-encryption-key"]
+title = "Set your own symmetric encryption key"
+file = "<APIM_HOME>/repository/conf/deployment.toml"
+steps = "Generate a 256-bit key (openssl rand -hex 32), add it before the first start, and use the same key on every node. Encrypt it with Secure Vault. Changing it after data has been encrypted needs the key rotation tool."
+snippet = '''
+[encryption]
+key = "$secret{encryption_key}"
+'''
+lang = "toml"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/encryption/symmetric-encryption/"
+notes = "The docs: from 4.7.0, if no key is set, API Manager generates a random one at startup, writes it to deployment.toml and logs an ALERT; each node of a cluster would then have a different key. Tested locally: API Manager 4.6.0 starts without [encryption] and without such an alert."
+
+[[fixes]]
+id = "apim-prod-wsdl-secret"
+findings = ["prod-wsdl-secret"]
+title = "Set the WSDL URL generation secret"
+file = "<APIM_HOME>/repository/conf/deployment.toml"
+steps = "Generate a random secret of at least 32 characters (openssl rand -base64 32), add it to the existing [apim.devportal] table (or create it), use the same value on every node, and encrypt it with Secure Vault. Restart."
+snippet = '''
+[apim.devportal]
+url_generation_secret = "$secret{url_generation_secret}"
+'''
+lang = "toml"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"

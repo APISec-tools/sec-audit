@@ -38,6 +38,7 @@ _DNS_NAME, _IP_ADDRESS = 0x82, 0x87
 _SAN_OID = "2.5.29.17"
 _NAME_ATTRS = {"2.5.4.3": "CN", "2.5.4.10": "O", "2.5.4.11": "OU", "2.5.4.6": "C",
                "2.5.4.7": "L", "2.5.4.8": "ST"}
+NAME_ATTRIBUTES = tuple(_NAME_ATTRS.values())  # the name attributes CertInfo keeps
 # A DNS name has at most 253 characters (RFC 1035), so no valid name is ever cut
 # before host-name matching. Longer, invalid ones are cut and cannot match.
 _MAX_DNS_NAME = 255
@@ -73,6 +74,8 @@ class CertInfo:
     serial: str = ""
     sha256: str = ""
     self_issued: bool = False    # subject and issuer are the same name
+    # First value of each subject attribute in NAME_ATTRIBUTES ("OU" -> "WSO2"), cleaned
+    subject_attrs: dict[str, str] = field(default_factory=dict)
 
     @property
     def lifespan_days(self) -> float:
@@ -337,7 +340,7 @@ def _parse(der: bytes) -> CertInfo:
         sig_alg=sig_alg,
         serial=serial.lstrip(b"\x00").hex().upper()[:80] or "00",
         sha256=":".join(fingerprint[j:j + 2] for j in range(0, len(fingerprint), 2)),
-        self_issued=subject_tlv.raw == issuer_tlv.raw,
+        self_issued=subject_tlv.raw == issuer_tlv.raw, subject_attrs=subject_attrs,
     )
 
 

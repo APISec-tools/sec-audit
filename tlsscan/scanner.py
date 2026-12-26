@@ -15,6 +15,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from . import __version__
 from .constants import (
@@ -34,9 +35,16 @@ from .probe import MAX_CERTIFICATES, Failure, Reply, ServerHello, probe
 from .text import clean_server_text
 from .x509 import CertInfo, X509Error, parse_certificate
 
+if TYPE_CHECKING:  # both import kb, which imports findings, which imports this module
+    from .configreview import ConfigReview
+    from .prodsetup import ProdSetupResult
+
 CHUNK = 64  # cipher-list size used when a server rejects big hellos
 
 SECTIONS = ("versions", "ciphers", "groups", "http", "certs")
+# Sections that run outside Scanner.scan: the production-setup probes (prodsetup.py)
+# and the review of a copied deployment.toml (configreview.py)
+EXTRA_SECTIONS = ("prodsetup", "config")
 
 # OpenSSL verify codes (X509_V_ERR_*) that the trust finding interprets.
 V_ERR_CERT_NOT_YET_VALID = 9
@@ -149,6 +157,79 @@ def parse_response_head(data: bytes, failure: str | None = None) -> HttpInfo:
                     hsts=None if hsts is None else clean_server_text(hsts),
                     hsts_policy=None if hsts is None else parse_hsts(hsts),
                     error=error, cut_off=error is not None)
+
+
+def host_header(name: str, port: int, default_port: int) -> str:
+    """The Host header for `name` on `port`: brackets around an IPv6 literal, and
+    the port left out when it is the scheme's default."""
+    if ":" in name:
+        name = f"[{name}]"
+    return name if port == default_port else f"{name}:{port}"
+
+
+def get_head(ip: str, port: int, *, host: str, timeout: float, path: str = "/",
+             server_name: str | None = None, tls: bool = True,
+             headers: Sequence[tuple[str, str]] = ()) -> tuple[bytes, str | None]:
+    """Send one `GET path` without a body and read the head of the final response.
+
+    Returns the bytes that arrived and, if the exchange failed, the error, cleaned
+    (OpenSSL messages quote what the server sent). No bytes and an error: there was
+    no response at all. Over TLS (`tls`), with SNI `server_name`, the certificate is
+    not verified: callers look at the response, not at trust.
+    """
+    lines = [f"GET {path} HTTP/1.1", f"Host: {host}", f"User-Agent: tlsscan/{__version__}",
+             "Accept: */*", *(f"{k}: {v}" for k, v in headers), "Connection: close"]
+    request = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii", "replace")
+    data, failure = bytearray(), None
+    try:
+        with socket.create_connection((ip, port), timeout=timeout) as raw:
+            if not tls:
+                raw.sendall(request)
+                read_response_head(raw.recv, data)
+            else:
+                ctx = _permissive_context()
+                ctx.set_alpn_protocols(["http/1.1"])
+                with ctx.wrap_socket(raw, server_hostname=server_name or None) as conn:
+                    conn.sendall(request)
+                    read_response_head(conn.recv, data)
+    except (OSError, ValueError) as e:  # ssl.SSLError is an OSError
+        failure = clean_server_text(str(e))
+    return bytes(data), failure
+
+
+@dataclass
+class ResponseHead:
+    """The head of an HTTP response, as parse_head reads it."""
+    status: str                     # the status line, cleaned
+    code: int | None
+    # (lower-case name, value as sent) of the headers asked for, in order. The values
+    # are NOT cleaned: parse them, then clean what you keep with clean_server_text.
+    headers: list[tuple[str, str]]
+    complete: bool                  # False: cut off before the empty line that ends it
+
+    def values(self, name: str) -> list[str]:
+        return [v for k, v in self.headers if k == name]
+
+
+def parse_head(data: bytes, keep: Sequence[str]) -> ResponseHead | None:
+    """Status line and the `keep` headers (lower-case names) of the final response
+    in `data`; None if `data` holds no HTTP response. Interim (1xx) responses are
+    skipped. Of a head cut off, the last, possibly incomplete line is left out."""
+    start, end = _final_head(data)
+    if not data.startswith(b"HTTP/", start):
+        return None
+    if end is None:
+        head = data[start:max(start, data.rfind(b"\n"))].removesuffix(b"\r")
+    else:
+        head = data[start:end.start()]
+    lines = re.split(r"\r?\n", head.decode("iso-8859-1"))
+    headers = []
+    for line in lines[1:]:
+        k, sep, v = line.partition(":")
+        if sep and k.strip().lower() in keep and len(headers) < _MAX_HEADERS:
+            headers.append((k.strip().lower(), v.strip(_OWS)))
+    status = clean_server_text(lines[0].strip())
+    return ResponseHead(status, HttpInfo(status=status).code, headers, end is not None)
 
 
 class ScanError(Exception):
@@ -374,6 +455,10 @@ class ScanResult:
     compression: int | None = None            # compression method chosen, 0 = none
     http: HttpInfo | None = None
     cert: CertCheck | None = None
+    # Production setup: the network probes ("prodsetup" section) and the review of a
+    # copied deployment.toml ("config" section)
+    prod: ProdSetupResult | None = None
+    config: ConfigReview | None = None
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -531,26 +616,12 @@ class Scanner:
         Certificates are not verified: this looks at headers, not at trust.
         """
         self.progress("HTTP headers")
-        ctx = _permissive_context()
-        ctx.set_alpn_protocols(["http/1.1"])
-        name = self.sni or self.host
-        if ":" in name:  # IPv6 literal
-            name = f"[{name}]"
-        host = name if self.port == 443 else f"{name}:{self.port}"
-        request = (f"GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: tlsscan/{__version__}\r\n"
-                   "Accept: */*\r\nConnection: close\r\n\r\n").encode("ascii", "replace")
-        data, failure = bytearray(), None
-        try:
-            with socket.create_connection((self.ip, self.port), timeout=self.timeout) as raw, \
-                    ctx.wrap_socket(raw, server_hostname=self.sni or None) as tls:
-                tls.sendall(request)
-                read_response_head(tls.recv, data)
-        except (OSError, ValueError) as e:  # ssl.SSLError is an OSError
-            # OpenSSL messages quote what the server sent (alert text, names)
-            failure = clean_server_text(str(e))
-            if not data:
-                return HttpInfo(error=f"HTTPS request failed: {failure}")
-        return parse_response_head(bytes(data), failure)
+        data, failure = get_head(self.ip, self.port, server_name=self.sni,
+                                 host=host_header(self.sni or self.host, self.port, 443),
+                                 timeout=self.timeout)
+        if failure and not data:
+            return HttpInfo(error=f"HTTPS request failed: {failure}")
+        return parse_response_head(data, failure)
 
     def _handshake(self, ctx: ssl.SSLContext,
                    on_open: Callable[[ssl.SSLSocket], None] | None = None) -> bytes | None:

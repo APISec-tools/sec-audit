@@ -1,0 +1,409 @@
+"""The production-setup completion report: where each check of a product's
+production checklist (the KB's [[prod_checks]]) stands.
+
+Three things decide it: the findings of this scan and of earlier reports of the
+same host's other components (--with), and what the user attests for the parts no
+tool can see (--attest). A measurement always beats an attestation: a check attested
+done whose findings are red or orange is failed, and the report says so.
+"""
+
+from __future__ import annotations
+
+import difflib
+import tomllib
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+
+from .findings import FINDING_SECTIONS, PROD_FINDING_SECTIONS, Finding, Severity
+from .kb import PROD_SECTIONS, Product, ProdCheck
+from .text import clean_server_text
+
+# Check statuses, worst first
+FAILED = "failed"
+TO_DO = "to-do"
+ATTESTED = "attested"
+VERIFIED_ATTESTED = "verified-attested"
+VERIFIED = "verified"
+NOT_APPLICABLE = "not-applicable"
+STATUSES = (FAILED, TO_DO, ATTESTED, VERIFIED_ATTESTED, VERIFIED, NOT_APPLICABLE)
+DONE = (VERIFIED, VERIFIED_ATTESTED, ATTESTED)
+
+# What a user may attest
+ATTEST_DONE = "done"
+ATTEST_NOT_APPLICABLE = "not-applicable"
+ATTEST_NOT_DONE = "not-done"
+ATTEST_STATUSES = (ATTEST_DONE, ATTEST_NOT_APPLICABLE, ATTEST_NOT_DONE)
+
+_ENTRY_KEYS = {"status", "by", "date", "note"}
+_TOP_KEYS = {"product", "checks"}
+MAX_NOTE = 500
+MAX_FILE_SIZE = 1024 * 1024
+
+_COLOUR = {"green": Severity.OK, "orange": Severity.COULD, "red": Severity.MUST}
+
+# How to get a scan to evaluate a finding, by the section that evaluates it
+SECTION_HOW = {
+    "versions": "with --tests versions",
+    "ciphers": "with --tests ciphers",
+    "groups": "with --tests pqc",
+    "http": "with --tests http",
+    "certs": "with --tests certs",
+    "prodsetup": "with --tests prod-setup",
+    "config": "with --config deployment.toml (a copy of the file)",
+}
+_FROM_OUTSIDE = "from a host outside the DMZ, with --tests prod-setup --outside"
+_OUTSIDE_ONLY = {"prod-admin-exposed", "prod-internal-ports"}
+
+
+class AttestationError(Exception):
+    """The attestation file is unusable (a usage error: exit 3)."""
+
+
+class EvidenceError(Exception):
+    """An earlier report given with --with is unusable or for another system."""
+
+
+@dataclass(frozen=True)
+class Attestation:
+    check: str
+    status: str             # done | not-applicable | not-done
+    by: str = ""            # cleaned
+    date: date | None = None
+    note: str = ""          # cleaned, at most MAX_NOTE characters
+
+
+@dataclass
+class Attestations:
+    path: str
+    entries: dict[str, Attestation] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)   # lines ignored, stale dates
+
+
+@dataclass
+class Evidence:
+    """The findings of one scan: this one, or an earlier report (--with)."""
+    label: str                      # "this scan", or "gateway.json (2026-12-20)"
+    component: str | None           # the component scanned, if the scan named one
+    findings: dict[str, Severity]   # finding id -> severity; absent: not evaluated
+    not_applicable: set[str] = field(default_factory=set)  # green because they do not apply
+    sections: set[str] = field(default_factory=set)        # the scan sections that ran
+    outside: bool = False           # the prod-setup probes ran from outside the DMZ
+
+
+@dataclass(frozen=True)
+class Measurement:
+    finding: str
+    severity: Severity | None       # None: not evaluated
+    source: str | None              # Evidence.label it came from
+
+
+@dataclass
+class CheckStatus:
+    check: ProdCheck
+    status: str
+    reason: str = ""
+    measured: list[Measurement] = field(default_factory=list)
+    attestation: Attestation | None = None
+    conflict: str = ""              # attested done, measured otherwise
+
+
+@dataclass
+class Completion:
+    product_id: str
+    product_name: str
+    reviewed: str
+    guidelines: list[str]
+    checks: list[CheckStatus]
+    notes: list[str] = field(default_factory=list)
+    deployment: str | None = None   # vm | k8s: the commands the to-do list shows; None: both
+
+    def summary(self) -> dict[str, dict[str, int]]:
+        """Per section, and in total: the count of each status, `done` (verified,
+        verified and attested, attested) and `total`, which leaves out the checks
+        that do not apply."""
+        out: dict[str, dict[str, int]] = {}
+        for section in (*PROD_SECTIONS, "total"):
+            rows = [c for c in self.checks if section in ("total", c.check.section)]
+            counts = {s: sum(c.status == s for c in rows) for s in STATUSES}
+            counts["done"] = sum(counts[s] for s in DONE)
+            counts["total"] = len(rows) - counts[NOT_APPLICABLE]
+            out[section] = counts
+        return out
+
+    def with_status(self, *statuses: str) -> list[CheckStatus]:
+        return [c for c in self.checks if c.status in statuses]
+
+
+# --- attestations ----------------------------------------------------------------------
+
+
+def load_attestations(path: str | Path, checks: Iterable[ProdCheck], product_id: str,
+                      *, today: date | None = None,
+                      max_age_days: int | None = None) -> Attestations:
+    """Read and validate an attestation file against the product's checks. Every
+    problem is listed in one AttestationError."""
+    p = Path(path)
+    by_id = {c.id: c for c in checks}
+    try:
+        if p.stat().st_size > MAX_FILE_SIZE:
+            raise AttestationError(f"{p}: larger than 1 MiB, not an attestation file")
+        with p.open("rb") as f:
+            doc = tomllib.load(f)
+    except OSError as e:
+        raise AttestationError(f"cannot read {p}: {e.strerror}") from e
+    except tomllib.TOMLDecodeError as e:
+        raise AttestationError(f"{p} is not valid TOML: {e}") from e
+    except UnicodeDecodeError as e:
+        raise AttestationError(f"{p} is not UTF-8 text (byte {e.start})") from e
+
+    errors: list[str] = []
+    out = Attestations(str(p))
+    for key in sorted(set(doc) - _TOP_KEYS):
+        errors.append(f"unknown key '{clean_server_text(key)}' (expected product and [checks.<id>])")
+    if "product" in doc and doc["product"] != product_id:
+        errors.append(f"the file is for product '{clean_server_text(str(doc['product']))}', "
+                      f"this report is for '{product_id}'")
+    entries = doc.get("checks", {})
+    if not isinstance(entries, dict):
+        errors.append("'checks' must be a table of [checks.<id>] entries")
+        entries = {}
+    today = today or date.today()
+    for cid, entry in entries.items():
+        where = f"[checks.{clean_server_text(cid)}]"
+        check = by_id.get(cid)
+        if check is None:
+            hint = difflib.get_close_matches(cid, list(by_id), n=1)
+            errors.append(f"{where}: no such check for {product_id}"
+                          + (f"; did you mean {hint[0]}?" if hint else ""))
+            continue
+        if not isinstance(entry, dict):
+            errors.append(f"{where}: must be a table with status, by, date and note")
+            continue
+        for key in sorted(set(entry) - _ENTRY_KEYS):
+            errors.append(f"{where}: unknown key '{clean_server_text(key)}'")
+        status = entry.get("status")
+        if status not in ATTEST_STATUSES:
+            errors.append(f"{where}: 'status' must be one of {', '.join(ATTEST_STATUSES)}")
+            continue
+        by, when, note = entry.get("by", ""), entry.get("date"), entry.get("note", "")
+        if not isinstance(by, str) or not isinstance(note, str):
+            errors.append(f"{where}: 'by' and 'note' must be text")
+            continue
+        if when is not None and (not isinstance(when, date) or isinstance(when, datetime)):
+            errors.append(f"{where}: 'date' must be a date, written without quotes "
+                          "(date = 2026-12-20)")
+            continue
+        if status != ATTEST_NOT_DONE and (not by.strip() or when is None):
+            errors.append(f"{where}: a check attested {status} needs 'by' (who checked) and "
+                          "'date' (when)")
+            continue
+        if status == ATTEST_NOT_APPLICABLE and not check.applies_if:
+            errors.append(f"{where}: this check applies to every deployment; it cannot be "
+                          "attested not-applicable")
+            continue
+        if not check.manual and status != ATTEST_NOT_APPLICABLE:
+            out.notes.append(f"{where} ignored: this check is measured, not attested")
+            continue
+        if when is not None and when > today:
+            out.notes.append(f"{where}: dated {when.isoformat()}, in the future")
+        elif when is not None and max_age_days is not None and (today - when).days > max_age_days:
+            out.notes.append(f"{where}: attested {(today - when).days} days ago, more than "
+                             f"{max_age_days}: check it again")
+        out.entries[cid] = Attestation(cid, status, clean_server_text(by.strip()), when,
+                                       clean_server_text(note.strip(), MAX_NOTE))
+    if errors:
+        raise AttestationError(f"{p}:\n  " + "\n  ".join(errors))
+    return out
+
+
+def _comment(text: str) -> list[str]:
+    return [f"# {line}".rstrip() for line in text.splitlines() or [""]]
+
+
+def attestation_template(product: Product, checks: Iterable[ProdCheck], today: date) -> str:
+    """A ready-to-fill attestation file: every check with a manual part, with what to
+    check and how, as comments. It loads as is (every status not-done)."""
+    lines = [
+        f"# tlsscan attestations for {product.name} ({product.id}), generated "
+        f"{today.isoformat()}.",
+        "# For each check, set status to \"done\" once you have checked it, or to",
+        "# \"not-applicable\" where the check says it may be; give who checked (by) and",
+        "# when (date, without quotes). Never write a password, key or token here.",
+        "# Pass the file with --attest. A check that tlsscan measures cannot be attested:",
+        "# its status comes from the scan.",
+        "",
+        f'product = "{product.id}"',
+    ]
+    section = None
+    for c in checks:
+        if not c.manual:
+            continue
+        if c.section != section:
+            section = c.section
+            lines += ["", f"# --- {section} " + "-" * max(3, 70 - len(section))]
+        lines += ["", f'[checks."{c.id}"]', *_comment(c.title), *_comment(f"Check: {c.manual}")]
+        if c.vm:
+            lines += _comment(f"VM: {c.vm}")
+        if c.k8s:
+            lines += _comment(f"Kubernetes: {c.k8s}")
+        if c.applies_if:
+            lines += _comment(f"Applies only if {c.applies_if}; otherwise set status to "
+                              "\"not-applicable\".")
+        if c.automated:
+            lines += _comment("tlsscan also measures part of it: "
+                              + ", ".join(c.verified_by) + ".")
+        lines += _comment(f"Source: {c.source}")
+        lines += ['status = "not-done"', 'by = ""', f"# date = {today.isoformat()}",
+                  'note = ""']
+    return "\n".join(lines) + "\n"
+
+
+# --- evidence --------------------------------------------------------------------------
+
+
+def evidence_from_scan(findings: Iterable[Finding], component: str | None,
+                       sections: Iterable[str], *, not_applicable: Iterable[str] = (),
+                       outside: bool = False, label: str = "this scan") -> Evidence:
+    return Evidence(label, component, {f.id: f.severity for f in findings},
+                    set(not_applicable), set(sections), outside)
+
+
+def evidence_from_report(data: dict, path: str | Path, host: str, product_id: str) -> Evidence:
+    """The findings of an earlier --json report of the same host and product (a
+    report of another of its components, typically). Reads target.host,
+    target.product (id, components), started, sections, findings and, when present,
+    prod_setup.not_applicable_findings and prod_setup.outside."""
+    name = Path(path).name
+    target = data.get("target") or {}
+    product = target.get("product") or {}
+    if target.get("host") != host:
+        raise EvidenceError(f"{name} is a report for {target.get('host')}, not {host}")
+    if product.get("id") != product_id:
+        raise EvidenceError(f"{name} is a report for product {product.get('id') or '(none)'}, "
+                            f"not {product_id}: rerun it with --product {product_id}")
+    components = product.get("components") or []
+    started = str(data.get("started") or "")[:10]
+    found: dict[str, Severity] = {}
+    for f in data.get("findings", []):
+        if isinstance(f, dict) and isinstance(f.get("id"), str) and f.get("severity") in _COLOUR:
+            found[f["id"]] = _COLOUR[f["severity"]]
+    prod = data.get("prod_setup") or {}
+    na = prod.get("not_applicable_findings") or []
+    sections = data.get("sections") or []
+    return Evidence(f"{name} ({started})" if started else name,
+                    components[0] if len(components) == 1 else None, found,
+                    {x for x in na if isinstance(x, str)},
+                    {x for x in sections if isinstance(x, str)}, prod.get("outside") is True)
+
+
+# --- status ----------------------------------------------------------------------------
+
+
+def how_to_evaluate(fid: str, ran: set[str] = frozenset(), outside: bool = False) -> str | None:
+    """How to rerun so that finding `fid` is evaluated, given the sections that ran
+    and whether the probes ran from outside the DMZ. None: what evaluates it ran."""
+    if fid in _OUTSIDE_ONLY:
+        return None if "prodsetup" in ran and outside else _FROM_OUTSIDE
+    sections = FINDING_SECTIONS.get(fid) or PROD_FINDING_SECTIONS.get(fid) or set()
+    hows = [how for s, how in SECTION_HOW.items() if s in sections and s not in ran]
+    if fid == "prod-default-credentials":  # the probe is opt-in
+        hows = [h + " --try-default-credentials" if h == SECTION_HOW["prodsetup"] else h
+                for h in hows] or ["with --tests prod-setup --try-default-credentials"]
+    return " or ".join(hows) if hows else None
+
+
+def _measure(check: ProdCheck, evidence: list[Evidence]) -> list[Measurement]:
+    """Each finding of the check at its worst across the relevant scans."""
+    sources = [e for e in evidence if check.component is None or e.component == check.component]
+    out = []
+    for fid in check.verified_by:
+        seen = [(e.findings[fid], e.label) for e in sources if fid in e.findings]
+        if seen:
+            severity, label = max(seen, key=lambda x: x[0])
+            out.append(Measurement(fid, severity, label))
+        else:
+            out.append(Measurement(fid, None, None))
+    return out
+
+
+def check_status(check: ProdCheck, evidence: list[Evidence], att: Attestation | None,
+                 component_hint: Callable[[str], str] | None = None) -> CheckStatus:
+    measured = _measure(check, evidence)
+    out = CheckStatus(check, TO_DO, measured=measured, attestation=att)
+    bad = [m for m in measured if m.severity is not None and m.severity > Severity.OK]
+    missing = [m for m in measured if m.severity is None]
+    done = att is not None and att.status == ATTEST_DONE
+    relevant = [e for e in evidence if check.component is None or e.component == check.component]
+    measured_na = bool(measured) and not missing and all(
+        any(m.finding in e.not_applicable for e in relevant) for m in measured)
+
+    if bad:
+        out.status = FAILED
+        out.reason = ", ".join(f"{m.finding} is {m.severity.colour} ({m.source})" for m in bad)
+        if done:
+            out.conflict = (f"attested done by {att.by} on {att.date}, but {out.reason}: the "
+                            "measurement wins")
+    elif measured_na:
+        out.status, out.reason = NOT_APPLICABLE, "the scan shows it does not apply"
+    elif att is not None and att.status == ATTEST_NOT_APPLICABLE:
+        out.status, out.reason = NOT_APPLICABLE, f"attested by {att.by} on {att.date}"
+    elif check.automated and not missing:
+        if not check.manual:
+            out.status = VERIFIED
+            out.reason = "measured green (" + ", ".join(
+                dict.fromkeys(m.source for m in measured if m.source)) + ")"
+        elif done:
+            out.status, out.reason = VERIFIED_ATTESTED, f"attested by {att.by} on {att.date}"
+        else:
+            out.reason = "measured green; the manual part is " + _not_attested(att)
+    elif not check.automated:
+        if done:
+            out.status, out.reason = ATTESTED, f"attested by {att.by} on {att.date}"
+        else:
+            out.reason = "the manual part is " + _not_attested(att)
+    else:
+        if check.component is not None and not relevant:
+            hint = (component_hint(check.component) if component_hint else
+                    f"scan the {check.component} component (--product "
+                    f"{check.product_id}:{check.component}) and pass its report with --with")
+            out.reason = f"needs a scan of the {check.component} component: {hint}"
+        else:
+            ran = set().union(*(e.sections for e in relevant))
+            outside = any(e.outside for e in relevant)
+            hows = {m.finding: how_to_evaluate(m.finding, ran, outside) for m in missing}
+            reruns = list(dict.fromkeys(h for h in hows.values() if h))
+            silent = [fid for fid, h in hows.items() if h is None]
+            parts = []
+            if reruns:
+                parts.append("not measured: rerun " + "; ".join(reruns))
+            if silent:
+                parts.append(f"the scan ran but reached no verdict on {', '.join(silent)}")
+            if check.manual and not done:
+                parts.append("the manual part is " + _not_attested(att))
+            out.reason = "; ".join(parts)
+    return out
+
+
+def _not_attested(att: Attestation | None) -> str:
+    if att is not None and att.status == ATTEST_NOT_DONE:
+        who = f" by {att.by}" if att.by else ""
+        return f"attested not done{who}" + (f" on {att.date}" if att.date else "")
+    return "not attested yet (--attest-template)"
+
+
+def completion(product: Product, checks: list[ProdCheck], guidelines: list[str],
+               evidence: list[Evidence], attestations: Attestations | None = None) -> Completion:
+    att = attestations.entries if attestations else {}
+
+    def component_hint(cid: str) -> str:
+        comp = product.component(cid)
+        ports = ", ".join(str(p) for p in comp.ports) if comp and comp.ports else "its port"
+        name = comp.name if comp else cid
+        return (f"scan the {name} ({ports}, plus any offset) with --product {product.id}:{cid} "
+                "--json, and pass that report with --with")
+
+    rows = [check_status(c, evidence, att.get(c.id), component_hint) for c in checks]
+    notes = list(attestations.notes) if attestations else []
+    return Completion(product.id, product.name, product.reviewed, list(guidelines), rows, notes)

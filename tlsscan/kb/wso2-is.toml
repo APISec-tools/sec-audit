@@ -2,8 +2,8 @@
 id = "wso2-is"
 name = "WSO2 Identity Server"
 versions = "7.x"
-extends = ["java-jsse"]
-reviewed = "2026-12-24"
+extends = ["wso2-carbon", "java-jsse"]
+reviewed = "2026-12-26"
 docs = [
   "https://is.docs.wso2.com/en/latest/deploy/security/configure-transport-level-security/",
   "https://is.docs.wso2.com/en/latest/deploy/security/configure-post-quantum-tls/",
@@ -130,3 +130,464 @@ snippet = '''
 lang = "xml"
 source = "https://is.docs.wso2.com/en/latest/deploy/security/enable-hsts/"
 notes = "From \"Enable HTTP Strict Transport Security (HSTS) Headers\" for Identity Server 7.1, 7.2 and 7.3, which have the same text (read in the wso2/docs-is source, master branch, 2026-12-24): \"HSTS is not enabled for applications in the WSO2 Identity Server by default\"; the filter goes in each web application's web.xml; the docs use hstsMaxAgeSeconds 15768000, raised here to Mozilla's 63072000 (https://data.tlsref.org/guidelines/6.0.json); the filter mapping is the docs' own. Keep the init-param: Tomcat's hstsMaxAgeSeconds defaults to 0, which tells browsers to drop the policy. Tomcat's filter also sets X-Frame-Options (default DENY) and X-Content-Type-Options: nosniff unless antiClickJackingEnabled or blockContentTypeSniffingEnabled is false (https://tomcat.apache.org/tomcat-9.0-doc/config/filter.html#HTTP_Header_Security_Filter). Inferred, not tested: tlsscan requests GET /, so the finding stays orange until the web application that answers / (or redirects from it) has the filter. Check which one with curl -k -I https://<host>:9443/ ."
+
+# --- Production setup -------------------------------------------------------------
+# The shared checks and probes are in wso2-carbon.toml. Below: Identity Server's
+# sources for them, and what it adds, from its product-, OS- and network-level
+# security guidelines (wso2/docs-is source, read 2026-12-26). "Tested locally" means
+# Identity Server 7.2.0 on 127.0.0.1, 2026-12-26.
+
+[prod_setup]
+config_rules = "wso2-is"   # the offline review of a copied deployment.toml (tlsscan/configreview.py)
+guidelines = [
+  "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/",
+  "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/os-level-security-guidelines/",
+  "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/network-level-security-guidelines/",
+]
+frame_ancestors_none_breaks = true
+
+[[prod_setup.ports]]
+port = 9443
+role = "tls"
+name = "HTTPS servlet transport (Console, My Account, authentication endpoints, REST APIs)"
+source = "https://is.docs.wso2.com/en/latest/references/default-ports/"
+
+[[prod_setup.ports]]
+port = 9763
+role = "plain-http"
+name = "HTTP servlet transport"
+severity = "red"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/network-level-security-guidelines/#disable-plain-http-transport"
+notes = "The guideline: \"Don't allow access to the product over plain HTTP in production deployments.\" Tested locally: Identity Server 7.2.0 serves the Console over plain HTTP on this port by default."
+
+[[prod_setup.ports]]
+port = 10500
+role = "internal"
+name = "Thrift entitlement receiver"
+source = "https://is.docs.wso2.com/en/latest/references/default-ports/"
+
+[[prod_setup.ports]]
+port = 4000
+role = "internal"
+name = "Clustering (well-known-address membership)"
+source = "https://is.docs.wso2.com/en/latest/references/default-ports/"
+notes = "Open only when clustering is configured. The docs: open it only to the other nodes of the cluster."
+
+[[prod_setup.ports]]
+port = 8000
+role = "internal"
+name = "Kerberos key distribution center"
+source = "https://is.docs.wso2.com/en/latest/references/default-ports/"
+
+[[prod_setup.paths]]
+path = "/carbon/"
+roles = ["admin"]
+name = "Legacy management console"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/network-level-security-guidelines/#contexts"
+notes = "Tested locally: 302 to /carbon/admin/index.jsp without credentials."
+
+[[prod_setup.paths]]
+path = "/services/"
+roles = ["admin"]
+name = "SOAP admin services"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/network-level-security-guidelines/#contexts"
+notes = "Tested locally: 405 without credentials, which shows the request reached the admin services."
+
+[[prod_setup.paths]]
+path = "/console"
+roles = ["admin", "portal"]
+name = "Console"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/network-level-security-guidelines/#contexts"
+notes = "Tested locally: 200 without credentials, with neither Content-Security-Policy nor X-Frame-Options."
+
+[[prod_setup.paths]]
+path = "/myaccount"
+roles = ["portal"]
+name = "My Account"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#content-security-policy-csp"
+notes = "Exposed to end users on purpose. Tested locally: 200, with neither Content-Security-Policy nor X-Frame-Options."
+
+[prod_setup.default_cert]
+sha256 = [
+  "9D:B3:6B:A1:1A:21:DA:D5:56:53:72:7A:BC:E1:5D:74:57:93:E8:91:98:3F:E7:AA:DF:CE:1B:39:E3:B7:C8:62",
+  "9B:F7:82:53:A0:CB:31:54:D7:F6:1E:53:A2:62:FA:E1:2C:2D:A7:E0:0C:B2:60:3E:EB:1B:D6:09:3A:F9:81:FE",
+]
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#keystores"
+notes = "Tested locally: the wso2carbon entry of the default keystore of Identity Server 7.0.0 (wso2carbon.jks) and 7.2.0 (wso2carbon.p12, also served on port 9443). The guideline: \"The default keystores use publicly known self-signed certificates\"."
+
+[prod_setup.credentials_probe]
+path = "/scim2/Me"
+username = "admin"
+password = "admin"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#admin-credentials"
+notes = "Tested locally: GET with Basic admin:admin answers 200 with the admin's SCIM record; with a wrong password, 401. A failed attempt counts towards account locking, which is off by default (account.lock.handler.lock.on.max.failed.attempts.enable=false in repository/conf/identity/identity-event.properties, 5 attempts when on); the Console's login-attempts settings can turn it on."
+
+# Shared checks whose wording differs on the Identity Server pages.
+
+[[prod_checks]]
+id = "keystores"
+title = "Replace the default keystores"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#keystores"
+manual = "Use three distinct keystores (primary, internal, TLS), an AES key in the internal keystore, and remove the default wso2carbon certificate from the truststore and change its password from wso2carbon. The network shows only the certificate a port serves."
+vm = "On a copy of the truststore: keytool -list -keystore <copy of client-truststore.p12> | grep -i wso2carbon   (keytool asks for the password; type it, do not pass it on the command line)"
+
+[[prod_checks]]
+id = "csp"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#content-security-policy-csp"
+notes = "Identity Server's guideline: frame-ancestors 'self' on the Console and My Account only (including tenant-qualified paths such as /t/<tenant>/console), and never 'none', which breaks their silent sign-in and session management."
+
+[[prod_checks]]
+id = "jsessionid-length"
+title = "Session ID length"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#session-id-length"
+
+[[prod_checks]]
+id = "console-access"
+title = "Restrict access to the Console"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#console-access"
+manual = "Grant the permission to sign in to the Console only to users who need it, and split administrative permissions between several administrators."
+vm = "Review in the Console which roles grant Console access."
+
+[[prod_checks]]
+id = "callback-regex"
+title = "Validate callback URLs"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#callback-url-validation"
+applies_if = "password recovery or self user registration is used"
+manual = "The default configuration accepts any callback URL. Set regular expressions that allow only your own callback URLs for password recovery and self user registration."
+vm = "Check the callback URL regular expressions in the Console's password recovery and self-registration settings."
+
+[[prod_checks]]
+id = "block-admin-contexts"
+title = "Block the /console, /services and /carbon contexts from the DMZ"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/network-level-security-guidelines/#contexts"
+
+[[prod_checks]]
+id = "dh-key-size"
+disabled = true
+notes = "Identity Server's guidelines do not mention the ephemeral DH key size; the cipher checks report DHE suites anyway."
+
+# Identity Server's own checks.
+
+[[prod_checks]]
+id = "disable-http"
+section = "runtime"
+title = "Disable the plain HTTP transport"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#disable-http-transport"
+verified_by = ["prod-plain-http"]
+
+[[prod_checks]]
+id = "role-management"
+section = "runtime"
+title = "Treat role and group management permissions as administrator access"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#role-management-permissions"
+manual = "Grant role and group management permissions only to trusted administrators, never to limited roles such as help desk, and review regularly who holds them, in the root organization and in each child organization."
+
+[[prod_checks]]
+id = "api-invocation"
+section = "runtime"
+title = "Invoke the REST APIs with least-privileged users"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#api-invocation"
+manual = "Applications and scripts that call Identity Server's REST APIs must use a user with the least privileges the API needs, never the super admin."
+
+[[prod_checks]]
+id = "mutual-ssl"
+section = "runtime"
+title = "Validate intermediate certificates for mutual SSL"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#mutual-ssl"
+manual = "If mutual SSL is enabled, enable intermediate certificate validation so that only certificates from the configured issuers are accepted; disable mutual SSL if nothing needs it."
+applies_if = "mutual SSL is enabled"
+
+[[prod_checks]]
+id = "webappadmin"
+section = "runtime"
+title = "Keep the WebappAdmin service disabled"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#webappadmin-service"
+manual = "The WebappAdmin SOAP service lets administrators deploy web applications. It is disabled by default: check that nobody enabled it."
+
+[[prod_checks]]
+id = "sensitive-query"
+section = "runtime"
+title = "Reject sensitive data in query parameters"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#sensitive-data-in-query-parameters"
+verified_by = ["prod-sensitive-query"]
+manual = "The review of deployment.toml reaches a verdict only when the file sets restricted_query_parameters or allow_sensitive_data_in_url. If it sets neither, confirm the version: from 7.1 these parameters are rejected by default; on 7.0, add the setting."
+
+[[prod_checks]]
+id = "encryption-key"
+section = "runtime"
+title = "Set your own symmetric encryption key"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/symmetric-encryption/#generate-a-secret-key"
+verified_by = ["prod-encryption-key"]
+notes = "Not on the security guideline pages: from the symmetric encryption page (\"If a custom encryption key is not provided, the value of encryption.key in this configuration file will be used as the default key\"). Tested locally: Identity Server 7.2.0 sets encryption.key in repository/resources/conf/default.json, so without your own key the product uses one that every installation shares."
+
+[[prod_checks]]
+id = "saml-signature"
+section = "runtime"
+title = "Strictly verify SAML response signatures of federated identity providers"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#saml-response-signature-validation-for-federated-identity-providers"
+manual = "On every SAML identity provider connection, including those imported from metadata, enable \"Strictly verify authentication response signature info\" and configure the identity provider's certificate. Without it, a forged response can sign in as any user of that connection."
+applies_if = "a SAML identity provider connection is configured"
+vm = "Review each SAML connection in the Console (Connections > the connection > Settings)."
+
+# Shared checks, cited from Identity Server's pages.
+
+[[prod_checks]]
+id = "security-updates"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#security-updates"
+
+[[prod_checks]]
+id = "secure-vault"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#passwords-in-configuration-files"
+
+[[prod_checks]]
+id = "default-ports"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#default-ports"
+
+[[prod_checks]]
+id = "userstore-read-only"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#read-only-access"
+
+[[prod_checks]]
+id = "external-tls"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#tls"
+
+[[prod_checks]]
+id = "datastore-least-privilege"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#privileged-users"
+
+[[prod_checks]]
+id = "strong-tls"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#tls-protocol-and-cipher-suites"
+
+[[prod_checks]]
+id = "server-header"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#http-response-headers"
+
+[[prod_checks]]
+id = "hsts"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#http-strict-transport-security-hsts"
+
+[[prod_checks]]
+id = "browser-caching"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#browser-cache"
+
+[[prod_checks]]
+id = "client-renegotiation"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#client-initiated-renegotiation"
+
+[[prod_checks]]
+id = "hostname-verification"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#hostname-verification"
+
+[[prod_checks]]
+id = "admin-credentials"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#admin-credentials"
+
+[[prod_checks]]
+id = "client-credentials"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#client-authentication"
+
+[[prod_checks]]
+id = "log-rotation"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#log-rotation"
+
+[[prod_checks]]
+id = "log-forging"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#log-forging"
+
+[[prod_checks]]
+id = "os-user"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/os-level-security-guidelines/#run-the-wso2-process"
+
+[[prod_checks]]
+id = "minimal-software"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/os-level-security-guidelines/#software-usage"
+
+[[prod_checks]]
+id = "os-firewall"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/os-level-security-guidelines/#firewall"
+
+[[prod_checks]]
+id = "cluster-ports"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/os-level-security-guidelines/#tcp-ports-used-for-clustering"
+
+[[prod_checks]]
+id = "ssh"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/os-level-security-guidelines/#ssh"
+
+[[prod_checks]]
+id = "os-updates"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/os-level-security-guidelines/#system-updates"
+
+[[prod_checks]]
+id = "user-monitoring"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/os-level-security-guidelines/#user-activities"
+
+[[prod_checks]]
+id = "session-cleanup"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/os-level-security-guidelines/#session-data"
+
+[[prod_checks]]
+id = "backups"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/os-level-security-guidelines/#backups"
+
+[[prod_checks]]
+id = "failover"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/network-level-security-guidelines/#failover-setup"
+
+[[prod_checks]]
+id = "network-logging"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/network-level-security-guidelines/#network-level-logging"
+
+[[prod_checks]]
+id = "open-ports"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/network-level-security-guidelines/#open-ports-and-services"
+
+[[prod_checks]]
+id = "device-security"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/network-level-security-guidelines/#device-level-security"
+
+[[prod_checks]]
+id = "firmware"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/network-level-security-guidelines/#firmware-updates"
+
+# --- Production-setup fixes -------------------------------------------------------
+
+[[fixes]]
+id = "is-prod-keystores"
+findings = ["prod-default-keystore"]
+title = "Replace the default wso2carbon keystores and truststore entry"
+file = "<IS_HOME>/repository/conf/deployment.toml and <IS_HOME>/repository/resources/security/"
+steps = "Create separate keystores for the primary (token signing), internal (an AES key in PKCS12) and TLS uses with your own keys, as the docs describe, and configure them (the TLS one: see the CA-signed TLS keystore fix). Remove the default wso2carbon certificate from client-truststore.p12 (keytool -delete -alias wso2carbon -keystore client-truststore.p12, on a backup copy first) and change the truststore password from wso2carbon. Restart and rescan."
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#keystores"
+notes = "The guideline asks for keys of at least 2048 bits, SHA-256 certificates, a CA-signed TLS certificate, and the removal of the default certificate from the truststore. The keytool -delete command is not quoted from the docs. Creating and configuring keystores: https://is.docs.wso2.com/en/latest/deploy/security/keystores/create-new-keystores/ and https://is.docs.wso2.com/en/latest/deploy/security/keystores/configure-keystores/ . Replacing the internal keystore makes data encrypted with it unreadable: follow the docs before changing it on a running system. Mask the passwords in any plan or diff."
+
+[[fixes]]
+id = "is-prod-admin-password"
+findings = ["prod-default-credentials"]
+title = "Change the super admin password"
+steps = "Sign in to My Account as the administrator and change the password, as the docs describe. If deployment.toml still holds the original password in [super_admin], replace it with a Secure Vault reference (see the encrypted-passwords fix)."
+source = "https://is.docs.wso2.com/en/latest/deploy/security/maintain-logins-and-passwords/"
+notes = "Never put the password itself in a ticket, diff or plan."
+
+[[fixes]]
+id = "is-prod-client-credentials"
+findings = ["prod-client-credentials"]
+title = "Change the default credentials the bundled web applications use"
+file = "<IS_HOME>/repository/conf/deployment.toml"
+steps = "Stop the server. Set app_password to a new password and hash to its SHA-256 hash, then start the server. If authenticationendpoint or accountrecoveryendpoint is hosted outside the product, change app.password in its EndpointConfig.properties or RecoveryEndpointConfig.properties too, as the docs describe."
+snippet = '''
+[identity.auth_framework.endpoint]
+app_password = "<new password>"
+
+[account_recovery.endpoint.auth]
+hash = "<SHA-256 hash of that password>"
+'''
+lang = "toml"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#client-authentication"
+notes = "Mask the password in any plan or diff."
+
+[[fixes]]
+id = "is-prod-secure-vault"
+findings = ["prod-plaintext-secrets"]
+title = "Encrypt the passwords in deployment.toml with the cipher tool"
+file = "<IS_HOME>/repository/conf/deployment.toml"
+steps = "Encrypt each plain-text password with the cipher tool and replace it with a $secret{<alias>} reference, as the docs describe. Restart."
+source = "https://is.docs.wso2.com/en/latest/deploy/security/encrypt-passwords-with-cipher-tool/"
+notes = "Environment variables and system properties are the docs' other way to keep values out of the file: https://is.docs.wso2.com/en/latest/deploy/security/set-passwords-using-environment-variables-or-system-properties/"
+
+[[fixes]]
+id = "is-prod-port-offset"
+findings = ["prod-default-ports"]
+title = "Move the server off its default ports with a port offset"
+file = "<IS_HOME>/repository/conf/deployment.toml"
+steps = "Set an offset, restart, and update the load balancer, firewall rules and application redirect URLs to the new ports."
+snippet = '''
+[server]
+offset = 10
+'''
+lang = "toml"
+source = "https://is.docs.wso2.com/en/latest/references/default-ports/#change-the-offset-for-default-ports"
+
+[[fixes]]
+id = "is-prod-read-only-userstore"
+findings = ["prod-userstore-read-only"]
+title = "Connect to the external user store read-only, over TLS"
+steps = "Configure the external LDAP or Active Directory user store as read-only, as the user store guide describes, with an ldaps:// connection URL. Restart if you changed the primary user store in deployment.toml."
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#read-only-access"
+notes = "User store configuration: https://is.docs.wso2.com/en/latest/guides/users/user-stores/ . The ldaps:// URL follows the guideline's TLS section (https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#tls)."
+
+[[fixes]]
+id = "is-prod-datastores"
+findings = ["prod-datastore"]
+title = "Use production databases over TLS, with least-privileged accounts"
+file = "<IS_HOME>/repository/conf/deployment.toml"
+steps = "Replace the embedded H2 databases with a production RDBMS, enable TLS in each JDBC URL with your driver's parameter, and connect with an account that cannot change the schema, never the database's root user. Same for LDAP: ldaps:// and a read-only account."
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#tls"
+notes = "TLS: https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#tls ; least privilege: https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#privileged-users . That H2 is for development only is inferred from the API Manager docs (https://apim.docs.wso2.com/en/latest/install-and-setup/setup/setting-up-databases/overview/), which share the platform. The JDBC TLS parameter depends on the driver (for example sslMode=VERIFY_IDENTITY for MySQL Connector/J, sslmode=verify-full for PostgreSQL, encrypt=true for MS SQL)."
+
+[[fixes]]
+id = "is-prod-csp"
+findings = ["prod-frame-ancestors"]
+title = "Add Content-Security-Policy: frame-ancestors 'self' to the Console and My Account"
+steps = "Add the header to the Console and My Account paths only (including /t/<tenant>/console), with the custom header filter or at the load balancer. Never use 'none'. Rescan."
+snippet = '''
+# HAProxy, in the frontend or backend that serves Identity Server
+acl is_portal path_beg /console /myaccount
+acl is_portal path_reg ^/t/[^/]+/(console|myaccount)
+http-response set-header Content-Security-Policy "frame-ancestors 'self'" if is_portal
+'''
+lang = "haproxy"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#content-security-policy-csp"
+notes = "The header value, the paths and the warning against 'none' are the guideline's. The HAProxy syntax is not from the Identity Server docs: https://www.haproxy.com/documentation/haproxy-configuration-tutorials/proxying-essentials/http-rewrites/ . The custom header filter ([custom_header_filter] enable = true, then the custom-headers configuration through the configuration management REST API) is documented at https://is.docs.wso2.com/en/latest/deploy/configure/custom-header-filter/ . Do not add it to endpoints such as /oidc/checksession, which applications load in frames."
+
+[[fixes]]
+id = "is-prod-block-contexts"
+findings = ["prod-admin-exposed", "prod-internal-ports"]
+title = "Block /console, /services and /carbon, and the internal ports, beyond the DMZ"
+steps = "On the load balancer, proxy or firewall in front of Identity Server, block /console, /services and /carbon from the DMZ, expose only the applications users need, and do not expose the clustering, JMX or Thrift ports. Rescan from outside the DMZ."
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/network-level-security-guidelines/#contexts"
+notes = "The guideline recommends an allowlist. The port list: https://is.docs.wso2.com/en/latest/references/default-ports/ ."
+
+[[fixes]]
+id = "is-prod-disable-http"
+findings = ["prod-plain-http"]
+title = "Disable the plain HTTP transport"
+file = "<IS_HOME>/repository/conf/deployment.toml"
+steps = "Disable the HTTP transport and restart. If it must stay for internal reasons, bind it to 127.0.0.1 or block port 9763 at the firewall, as the guideline says. Update redirect and callback URLs to HTTPS."
+snippet = '''
+[transport.http]
+enabled = false
+'''
+lang = "toml"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/network-level-security-guidelines/#disable-plain-http-transport"
+notes = "Identity Server's key is enabled; API Manager's is enable."
+
+[[fixes]]
+id = "is-prod-sensitive-query"
+findings = ["prod-sensitive-query"]
+title = "Reject username, password and client_secret in query strings"
+file = "<IS_HOME>/repository/conf/deployment.toml"
+steps = "From 7.1, Identity Server rejects these parameters in the query string by default: remove any [oauth] restricted_query_parameters setting that shortens the list. On 7.0 (from update level 7.0.0.50), add the [request_parameters] setting below. Restart."
+snippet = '''
+# Identity Server 7.0 only
+[request_parameters]
+allow_sensitive_data_in_url = false
+'''
+lang = "toml"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#sensitive-data-in-query-parameters"
+notes = "The version split is the docs' (their page differs for 7.0.0); \"from 7.1\" is inferred from that split."
+
+[[fixes]]
+id = "is-prod-encryption-key"
+findings = ["prod-encryption-key"]
+title = "Set your own symmetric encryption key"
+file = "<IS_HOME>/repository/conf/deployment.toml"
+steps = "Generate a 256-bit key (openssl rand -hex 32; on 7.0.0 a 128-bit one, openssl rand -hex 16), add it before the first start, use the same key on every node, and encrypt it with the cipher tool. Do not change the key once data has been encrypted with it without a key rotation: the data would become unreadable."
+snippet = '''
+[encryption]
+key = "$secret{encryption_key}"
+'''
+lang = "toml"
+source = "https://is.docs.wso2.com/en/latest/deploy/security/symmetric-encryption/#generate-a-secret-key"
+notes = "The $secret{} form follows the docs' advice to encrypt the key with the cipher tool (https://is.docs.wso2.com/en/latest/deploy/security/encrypt-passwords-with-cipher-tool/). The docs publish a key rotation procedure only for 6.x (https://is.docs.wso2.com/en/6.1.0/deploy/security/blue-green-data-encryption-keyrotation/); that it is needed on 7.x is inferred. Never put the key itself in a ticket, diff or plan."

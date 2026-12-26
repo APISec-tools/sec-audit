@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .findings import (
     CERT_FINDING_IDS,
@@ -33,6 +34,9 @@ from .findings import (
     judged_with_less,
 )
 from .scanner import ScanResult
+
+if TYPE_CHECKING:
+    from .completion import Completion
 
 _RANK = {"green": 0, "orange": 1, "red": 2}
 
@@ -53,6 +57,20 @@ class Change:
 
 
 @dataclass
+class CheckChange:
+    """A production-setup check whose status changed since the baseline."""
+    id: str
+    title: str
+    before: str | None  # status in the baseline, None if it had no such check
+    after: str
+    kind: str           # "progress", "regress" or "changed"
+
+    def to_dict(self) -> dict:
+        return {"id": self.id, "title": self.title, "before": self.before,
+                "after": self.after, "kind": self.kind}
+
+
+@dataclass
 class Comparison:
     baseline: str
     baseline_scanned: str | None
@@ -65,12 +83,16 @@ class Comparison:
     # red/orange now, from a check the baseline did not run (its test was not
     # selected, the tlsscan that wrote it did not have it, or it had no result)
     new_checks: list[Change] = field(default_factory=list)
+    # Production setup: checks whose status changed (None: no completion report now)
+    prod_checks: list[CheckChange] | None = None
 
     def to_dict(self) -> dict:
         out = {"baseline": self.baseline, "baseline_scanned": self.baseline_scanned,
                "warnings": self.warnings}
         for name in ("fixed", "improved", "unchanged", "worse", "not_rechecked", "new_checks"):
             out[name] = [c.to_dict() for c in getattr(self, name)]
+        out["prod_checks"] = ([c.to_dict() for c in self.prod_checks]
+                              if self.prod_checks is not None else None)
         return out
 
 
@@ -87,8 +109,10 @@ def load_baseline(path: str | Path) -> dict:
 
 
 def compare(baseline: dict, path: str | Path, r: ScanResult,
-            findings: list[Finding]) -> Comparison:
+            findings: list[Finding], comp: Completion | None = None) -> Comparison:
     cmp = Comparison(str(path), baseline.get("started"))
+    if comp is not None:
+        cmp.prod_checks = compare_checks(baseline, comp, cmp.warnings)
     target = baseline.get("target") or {}
     if (target.get("host"), target.get("port")) != (r.host, r.port):
         cmp.warnings.append(
@@ -275,3 +299,44 @@ def _checked_by(baseline: dict, now_sections: set[str]):
             return True  # nothing says it was not checked
         return bool(needs & ran) and FINDING_INPUTS.get(fid, set()) & now_sections <= ran
     return checked
+
+
+# Production-setup check statuses, from least to most done. A check that went up
+# made progress; down, it regressed.
+_DONE_RANK = {"failed": 0, "to-do": 1, "attested": 2, "verified-attested": 3, "verified": 3,
+              "not-applicable": 3}
+
+
+def compare_checks(baseline: dict, comp: Completion, warnings: list[str]) -> list[CheckChange]:
+    """The production-setup checks whose status differs from the baseline's
+    prod_setup.checks. A check the baseline did not have counts as changed."""
+    prod = baseline.get("prod_setup")
+    if not isinstance(prod, dict) or not isinstance(prod.get("checks"), list):
+        warnings.append("the baseline has no production-setup report: check statuses "
+                        "are not compared")
+        return []
+    if prod.get("product") != comp.product_id:
+        warnings.append(f"the baseline's production-setup report is for "
+                        f"{prod.get('product')}, not {comp.product_id}: check statuses "
+                        "are not compared")
+        return []
+    before = {c["id"]: c.get("status") for c in prod["checks"]
+              if isinstance(c, dict) and isinstance(c.get("id"), str)
+              and c.get("status") in _DONE_RANK}
+    out = []
+    for cs in comp.checks:
+        then, now = before.get(cs.check.id), cs.status
+        if then == now:
+            continue
+        if then is None:
+            kind = "changed"
+        elif _DONE_RANK[now] > _DONE_RANK[then]:
+            kind = "progress"
+        elif _DONE_RANK[now] < _DONE_RANK[then]:
+            kind = "regress"
+        else:
+            kind = "changed"
+        out.append(CheckChange(cs.check.id, cs.check.title, then, now, kind))
+    order = {"regress": 0, "changed": 1, "progress": 2}
+    out.sort(key=lambda c: order[c.kind])
+    return out

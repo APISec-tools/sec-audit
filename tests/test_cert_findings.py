@@ -367,10 +367,10 @@ class SecondReviewRegressionTests(unittest.TestCase):
 
     def test_every_finding_id_says_which_sections_evaluate_it(self):
         from tlsscan.findings import FINDING_IDS, FINDING_SECTIONS
-        from tlsscan.scanner import SECTIONS
+        from tlsscan.scanner import EXTRA_SECTIONS, SECTIONS
         self.assertEqual(set(FINDING_SECTIONS), FINDING_IDS - {"no-tls"})
         for fid, sections in FINDING_SECTIONS.items():
-            self.assertLessEqual(sections, set(SECTIONS), fid)
+            self.assertLessEqual(sections, set(SECTIONS) | set(EXTRA_SECTIONS), fid)
 
 
 class ThirdReviewRegressionTests(unittest.TestCase):

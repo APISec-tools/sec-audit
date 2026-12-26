@@ -1,0 +1,349 @@
+"""The production-setup completion report (tlsscan/completion.py): attestations,
+evidence from scans and earlier reports, and the status of each check."""
+
+import tempfile
+import textwrap
+import tomllib
+import unittest
+from datetime import date
+from pathlib import Path
+
+from tlsscan.completion import (
+    ATTESTED,
+    FAILED,
+    NOT_APPLICABLE,
+    SECTION_HOW,
+    TO_DO,
+    VERIFIED,
+    VERIFIED_ATTESTED,
+    Attestation,
+    AttestationError,
+    Evidence,
+    EvidenceError,
+    attestation_template,
+    check_status,
+    completion,
+    evidence_from_report,
+    evidence_from_scan,
+    how_to_evaluate,
+    load_attestations,
+)
+from tlsscan.findings import Finding, Severity
+from tlsscan.kb import BUILTIN_DIR, Component, KnowledgeBase, ProdCheck, Product
+
+TODAY = date(2026, 12, 26)
+SRC = "https://example.test/guidelines"
+
+
+def check(cid, section="runtime", verified_by=(), manual="", applies_if="", component=None,
+          vm="", k8s=""):
+    return ProdCheck(cid, section, f"Title of {cid}", SRC, "p", tuple(verified_by), component,
+                     manual, vm, k8s, applies_if)
+
+
+CHECKS = [
+    check("auto", verified_by=["hsts"]),
+    check("mixed", verified_by=["dh-params"], manual="Check the JVM flag."),
+    check("manual", section="os", manual="Check the OS user."),
+    check("optional", section="network", manual="Check failover.", applies_if="one node only"),
+    check("gateway", verified_by=["cbc"], component="gateway"),
+    check("userstore", verified_by=["prod-userstore-read-only"], applies_if="no LDAP"),
+    check("outside", section="network", verified_by=["prod-admin-exposed"]),
+    check("wsdl", verified_by=["prod-wsdl-secret"], manual="Is SOAP used?", applies_if="no SOAP"),
+]
+PRODUCT = Product("p", "Product P", Path("p.toml"), reviewed="2026-12-01",
+                  components=[Component("gateway", "API Gateway", (8243,))])
+
+
+def ev(findings=None, component=None, sections=("versions", "ciphers", "http", "certs"),
+       not_applicable=(), outside=False, label="this scan"):
+    return Evidence(label, component, dict(findings or {}), set(not_applicable), set(sections),
+                    outside)
+
+
+def done(cid, by="ops", when=date(2026, 12, 20), status="done", note=""):
+    return Attestation(cid, status, by, when, note)
+
+
+class StatusTests(unittest.TestCase):
+    def status(self, cid, evidence, att=None):
+        c = next(c for c in CHECKS if c.id == cid)
+        return check_status(c, evidence, att)
+
+    def test_measured_only(self):
+        s = self.status("auto", [ev({"hsts": Severity.OK})])
+        self.assertEqual((s.status, s.reason), (VERIFIED, "measured green (this scan)"))
+        s = self.status("auto", [ev({"hsts": Severity.COULD})])
+        self.assertEqual((s.status, s.reason), (FAILED, "hsts is orange (this scan)"))
+        s = self.status("auto", [ev(sections=["versions"])])
+        self.assertEqual((s.status, s.reason), (TO_DO, "not measured: rerun with --tests http"))
+
+    def test_measurement_beats_attestation(self):
+        s = self.status("mixed", [ev({"dh-params": Severity.MUST})], done("mixed"))
+        self.assertEqual(s.status, FAILED)
+        self.assertIn("attested done by ops on 2026-12-20, but dh-params is red", s.conflict)
+
+    def test_measured_and_manual(self):
+        green = [ev({"dh-params": Severity.OK})]
+        self.assertEqual(self.status("mixed", green, done("mixed")).status, VERIFIED_ATTESTED)
+        s = self.status("mixed", green)
+        self.assertEqual((s.status, s.reason), (TO_DO, "measured green; the manual part is "
+                                                       "not attested yet (--attest-template)"))
+        s = self.status("mixed", green, done("mixed", status="not-done", by="", when=None))
+        self.assertEqual(s.reason, "measured green; the manual part is attested not done")
+        # Attested, but the automated part was not measured: still to do
+        s = self.status("mixed", [ev(sections=[])], done("mixed"))
+        self.assertEqual((s.status, s.reason), (TO_DO, "not measured: rerun with --tests ciphers"))
+
+    def test_manual_only(self):
+        self.assertEqual(self.status("manual", [ev()], done("manual")).status, ATTESTED)
+        self.assertEqual(self.status("manual", [ev()]).status, TO_DO)
+        s = self.status("optional", [ev()], done("optional", status="not-applicable"))
+        self.assertEqual((s.status, s.reason), (NOT_APPLICABLE, "attested by ops on 2026-12-20"))
+
+    def test_measured_not_applicable(self):
+        s = self.status("userstore", [ev({"prod-userstore-read-only": Severity.OK},
+                                         sections=["config"],
+                                         not_applicable=["prod-userstore-read-only"])])
+        self.assertEqual((s.status, s.reason), (NOT_APPLICABLE, "the scan shows it does not apply"))
+
+    def test_component_checks_need_that_component(self):
+        mgmt = ev({"cbc": Severity.MUST}, component="management")
+        s = check_status(CHECKS[4], [mgmt], None)
+        self.assertEqual(s.status, TO_DO)  # a red cbc on another component says nothing
+        self.assertIn("needs a scan of the gateway component", s.reason)
+        gateway = ev({"cbc": Severity.OK}, component="gateway", label="gw.json (2026-12-20)")
+        s = check_status(CHECKS[4], [mgmt, gateway], None)
+        self.assertEqual((s.status, s.reason), (VERIFIED, "measured green (gw.json (2026-12-20))"))
+
+    def test_worst_across_scans(self):
+        a = ev({"hsts": Severity.OK})
+        b = ev({"hsts": Severity.MUST}, component="gateway", label="gw.json")
+        s = self.status("auto", [a, b])
+        self.assertEqual((s.status, s.measured[0].source), (FAILED, "gw.json"))
+
+    def test_rerun_advice_depends_on_what_ran(self):
+        s = self.status("outside", [ev(sections=["prodsetup"])])
+        self.assertEqual(s.reason, "not measured: rerun from a host outside the DMZ, with "
+                                   "--tests prod-setup --outside")
+        s = self.status("outside", [ev(sections=["prodsetup"], outside=True)])
+        self.assertEqual(s.reason, "the scan ran but reached no verdict on prod-admin-exposed")
+        s = self.status("wsdl", [ev(sections=["config"])])
+        self.assertEqual(s.reason, "the scan ran but reached no verdict on prod-wsdl-secret; "
+                                   "the manual part is not attested yet (--attest-template)")
+        self.assertEqual(how_to_evaluate("prod-default-credentials"),
+                         "with --tests prod-setup --try-default-credentials or with --config "
+                         "deployment.toml (a copy of the file)")
+        self.assertEqual(how_to_evaluate("prod-default-credentials", {"prodsetup", "config"}),
+                         "with --tests prod-setup --try-default-credentials")
+        self.assertEqual(how_to_evaluate("cert-key"), "with --tests certs")
+        self.assertIsNone(how_to_evaluate("cert-key", {"certs"}))
+
+    def test_section_advice_names_real_tests(self):
+        from tlsscan.cli import TESTS
+        for section, how in SECTION_HOW.items():
+            if section in ("prodsetup", "config"):
+                continue  # their options come with the command line of the next step
+            test = how.removeprefix("with --tests ")
+            self.assertIn(section, TESTS[test], how)
+
+
+class SummaryTests(unittest.TestCase):
+    def test_counts_per_section_without_not_applicable(self):
+        evidence = [ev({"hsts": Severity.OK, "dh-params": Severity.COULD,
+                        "prod-userstore-read-only": Severity.OK},
+                       sections=["versions", "ciphers", "http", "certs", "config"],
+                       not_applicable=["prod-userstore-read-only"])]
+        att = type("A", (), {"entries": {"manual": done("manual"),
+                                         "optional": done("optional", status="not-applicable")},
+                             "notes": ["a note"]})()
+        c = completion(PRODUCT, CHECKS, [SRC], evidence, att)
+        statuses = {x.check.id: x.status for x in c.checks}
+        self.assertEqual(statuses, {"auto": VERIFIED, "mixed": FAILED, "manual": ATTESTED,
+                                    "optional": NOT_APPLICABLE, "gateway": TO_DO,
+                                    "userstore": NOT_APPLICABLE, "outside": TO_DO,
+                                    "wsdl": TO_DO})
+        s = c.summary()
+        self.assertEqual((s["runtime"]["done"], s["runtime"]["failed"], s["runtime"]["to-do"],
+                          s["runtime"]["not-applicable"], s["runtime"]["total"]), (1, 1, 2, 1, 4))
+        self.assertEqual((s["os"]["attested"], s["os"]["total"]), (1, 1))
+        self.assertEqual((s["network"]["not-applicable"], s["network"]["total"]), (1, 1))
+        self.assertEqual((s["total"]["done"], s["total"]["total"]), (2, 6))
+        self.assertEqual(c.notes, ["a note"])
+        self.assertIn("8243", next(x for x in c.checks if x.check.id == "gateway").reason)
+
+
+class AttestationFileTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def load(self, text, **kw):
+        path = self.dir / "attest.toml"
+        path.write_text(textwrap.dedent(text), encoding="utf-8")
+        return load_attestations(path, CHECKS, "p", today=TODAY, **kw)
+
+    def test_valid_file(self):
+        a = self.load("""
+            product = "p"
+            [checks.manual]
+            status = "done"
+            by = "ops \\u001b team"
+            date = 2026-12-20
+            note = "%s"
+            [checks.optional]
+            status = "not-applicable"
+            by = "arch"
+            date = 2026-11-01
+            [checks.mixed]
+            status = "not-done"
+            """ % ("x" * 600))
+        self.assertEqual(set(a.entries), {"manual", "optional", "mixed"})
+        m = a.entries["manual"]
+        self.assertEqual((m.status, m.by, m.date), ("done", "ops \\x1b team", date(2026, 12, 20)))
+        self.assertEqual(m.note, "x" * 500 + "…")  # cut, and the cut marked
+        self.assertEqual(a.notes, [])
+
+    def test_every_problem_is_listed_at_once(self):
+        with self.assertRaises(AttestationError) as cm:
+            self.load("""
+                product = "q"
+                extra = 1
+                [checks.manul]
+                status = "done"
+                [checks.manual]
+                status = "finished"
+                [checks.mixed]
+                status = "done"
+                by = "ops"
+                [checks.auto]
+                status = "not-applicable"
+                by = "ops"
+                date = 2026-12-20
+                [checks.optional]
+                status = "done"
+                by = "ops"
+                date = "2026-12-20"
+                color = "x"
+                """)
+        msg = str(cm.exception)
+        for expected in ("unknown key 'extra'",
+                         "the file is for product 'q', this report is for 'p'",
+                         "[checks.manul]: no such check for p; did you mean manual?",
+                         "[checks.manual]: 'status' must be one of done, not-applicable, not-done",
+                         "[checks.mixed]: a check attested done needs 'by' (who checked) and "
+                         "'date' (when)",
+                         "[checks.auto]: this check applies to every deployment",
+                         "[checks.optional]: unknown key 'color'",
+                         "[checks.optional]: 'date' must be a date, written without quotes"):
+            self.assertIn(expected, msg)
+
+    def test_measured_checks_cannot_be_attested(self):
+        a = self.load("""
+            [checks.auto]
+            status = "done"
+            by = "ops"
+            date = 2026-12-20
+            [checks.userstore]
+            status = "not-applicable"
+            by = "ops"
+            date = 2026-12-20
+            """)
+        self.assertEqual(set(a.entries), {"userstore"})  # n/a is a decision, not a measure
+        self.assertEqual(a.notes, ["[checks.auto] ignored: this check is measured, not attested"])
+
+    def test_old_and_future_dates(self):
+        a = self.load("""
+            [checks.manual]
+            status = "done"
+            by = "ops"
+            date = 2026-01-01
+            [checks.mixed]
+            status = "done"
+            by = "ops"
+            date = 2027-01-01
+            """, max_age_days=90)
+        self.assertEqual(sorted(a.notes), [
+            "[checks.manual]: attested 359 days ago, more than 90: check it again",
+            "[checks.mixed]: dated 2027-01-01, in the future"])
+
+    def test_unreadable_files(self):
+        with self.assertRaises(AttestationError) as cm:
+            load_attestations(self.dir / "missing.toml", CHECKS, "p")
+        self.assertIn("cannot read", str(cm.exception))
+        with self.assertRaises(AttestationError) as cm:
+            self.load("[checks.manual\n")
+        self.assertIn("not valid TOML", str(cm.exception))
+
+
+class TemplateTests(unittest.TestCase):
+    def test_template_round_trip_for_builtin_products(self):
+        kb = KnowledgeBase.load(dirs=[BUILTIN_DIR])
+        for pid in ("wso2-apim", "wso2-is"):
+            with self.subTest(pid):
+                checks = kb.prod_checks(pid)
+                text = attestation_template(kb.products[pid], checks, TODAY)
+                doc = tomllib.loads(text)
+                manual = {c.id for c in checks if c.manual}
+                self.assertEqual(set(doc["checks"]), manual)
+                with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as f:
+                    f.write(text)
+                try:
+                    a = load_attestations(f.name, checks, pid, today=TODAY)
+                finally:
+                    Path(f.name).unlink()
+                self.assertEqual(set(a.entries), manual)
+                self.assertTrue(all(e.status == "not-done" for e in a.entries.values()))
+                self.assertEqual(a.notes, [])
+
+    def test_template_comments_and_quoted_ids(self):
+        checks = [check("a.b", manual="Line one.\nLine two.", vm="cmd", k8s="kubectl x",
+                        applies_if="X is used", verified_by=["hsts"])]
+        text = attestation_template(PRODUCT, checks, TODAY)
+        self.assertIn('[checks."a.b"]', text)
+        self.assertIn("# Check: Line one.\n# Line two.\n", text)
+        self.assertIn('# Applies only if X is used; otherwise set status to "not-applicable".', text)
+        self.assertIn("# tlsscan also measures part of it: hsts.", text)
+        self.assertEqual(set(tomllib.loads(text)["checks"]), {"a.b"})
+
+
+class EvidenceTests(unittest.TestCase):
+    REPORT = {
+        "target": {"host": "apim.example.com", "port": 8243,
+                   "product": {"id": "p", "components": ["gateway"]}},
+        "started": "2026-12-20T10:00:00+00:00",
+        "sections": ["ciphers", "versions"],
+        "findings": [{"id": "cbc", "severity": "orange"}, {"id": "tls13", "severity": "green"},
+                     {"id": "x", "severity": "purple"}, "junk"],
+        "prod_setup": {"not_applicable_findings": ["prod-userstore-read-only"], "outside": True},
+    }
+
+    def test_from_report(self):
+        e = evidence_from_report(self.REPORT, "/r/gw.json", "apim.example.com", "p")
+        self.assertEqual(e.label, "gw.json (2026-12-20)")
+        self.assertEqual(e.component, "gateway")
+        self.assertEqual(e.findings, {"cbc": Severity.COULD, "tls13": Severity.OK})
+        self.assertEqual(e.sections, {"ciphers", "versions"})
+        self.assertEqual(e.not_applicable, {"prod-userstore-read-only"})
+        self.assertTrue(e.outside)
+
+    def test_other_host_or_product_refused(self):
+        with self.assertRaises(EvidenceError) as cm:
+            evidence_from_report(self.REPORT, "gw.json", "other.example.com", "p")
+        self.assertIn("for apim.example.com, not other.example.com", str(cm.exception))
+        with self.assertRaises(EvidenceError) as cm:
+            evidence_from_report(self.REPORT, "gw.json", "apim.example.com", "q")
+        self.assertIn("rerun it with --product q", str(cm.exception))
+
+    def test_from_scan(self):
+        e = evidence_from_scan([Finding("hsts", Severity.OK, "t")], None, ["http"],
+                               not_applicable=["x"], outside=True)
+        self.assertEqual((e.findings, e.sections, e.not_applicable, e.outside),
+                         ({"hsts": Severity.OK}, {"http"}, {"x"}, True))
+
+
+if __name__ == "__main__":
+    unittest.main()

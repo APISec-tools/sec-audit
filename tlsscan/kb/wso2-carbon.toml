@@ -1,0 +1,402 @@
+# Production setup shared by the WSO2 products built on the Carbon platform (API
+# Manager, Identity Server): the checks their production security guidelines have
+# in common, and the ports, paths and default certificate the prod-setup test probes.
+# Product files extend it with:  extends = ["wso2-carbon", "java-jsse"]
+#
+# Checks cite API Manager's page by default. A product file overrides only the keys it
+# sets, so wso2-is.toml points each shared check at Identity Server's page.
+#
+# Guideline pages read on 2026-12-26 in their sources: wso2/docs-apim
+# (en/docs/install-and-setup/setup/deployment-best-practices/
+# security-guidelines-for-production-deployment.md) and wso2/docs-is
+# (en/includes/deploy/security/security-guidelines/product-level-security-guidelines.md,
+# en/identity-server/next/docs/deploy/security/security-guidelines/{os,network}-level-...).
+# "Tested locally" notes come from API Manager 4.6.0 and Identity Server 7.2.0 run on
+# 127.0.0.1 on 2026-12-26.
+
+[product]
+id = "wso2-carbon"
+name = "WSO2 Carbon platform (production setup)"
+kind = "stack"
+versions = "API Manager 4.x, Identity Server 7.x"
+reviewed = "2026-12-26"
+description = "Production security guidelines shared by WSO2 API Manager and Identity Server: the check catalogue of the prod-setup completion report, and what its network probes look at."
+docs = [
+  "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/",
+  "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/",
+]
+
+[prod_setup]
+base_port = 9443
+
+[[prod_setup.ports]]
+port = 9443
+role = "tls"
+name = "HTTPS servlet transport (consoles, portals, REST APIs)"
+source = "https://apim.docs.wso2.com/en/latest/reference/default-product-ports/"
+
+[[prod_setup.ports]]
+port = 9763
+role = "plain-http"
+name = "HTTP servlet transport"
+severity = "red"
+source = "https://apim.docs.wso2.com/en/latest/reference/default-product-ports/"
+notes = "Tested locally: it answers on both products by default. API Manager 4.6.0 redirects to HTTPS; Identity Server 7.2.0 serves the Console over plain HTTP."
+
+[[prod_setup.ports]]
+port = 4000
+role = "internal"
+name = "Clustering (well-known-address membership)"
+source = "https://apim.docs.wso2.com/en/latest/reference/default-product-ports/"
+notes = "Open only when clustering is configured. The docs: open it only to the other nodes of the cluster."
+
+[[prod_setup.ports]]
+port = 11111
+role = "internal"
+name = "JMX RMI registry"
+source = "https://apim.docs.wso2.com/en/latest/reference/default-product-ports/"
+
+[[prod_setup.ports]]
+port = 9999
+role = "internal"
+name = "JMX RMI server"
+source = "https://apim.docs.wso2.com/en/latest/reference/default-product-ports/"
+
+[[prod_setup.ports]]
+port = 8000
+role = "internal"
+name = "Kerberos key distribution center"
+source = "https://apim.docs.wso2.com/en/latest/reference/default-product-ports/"
+
+[[prod_setup.paths]]
+path = "/carbon/"
+roles = ["admin"]
+name = "Management console"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#network-level-security"
+notes = "Tested locally: 302 to /carbon/admin/index.jsp on both products, without credentials."
+
+[[prod_setup.paths]]
+path = "/services/"
+roles = ["admin"]
+name = "SOAP admin services"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#network-level-security"
+notes = "Tested locally: API Manager 4.6.0 answers 500 and Identity Server 7.2.0 answers 405 without credentials. Either way the request reached the admin services. API Manager also answers GET /services/Version with its product name and version, without credentials."
+
+[prod_setup.default_cert]
+subject = { CN = "localhost", O = "WSO2", OU = "WSO2" }
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+notes = "The docs: \"WSO2 products, by default, come with a self-signed SSL key. As these keys are public, it is recommended to configure your own keys\". Tested locally: the wso2carbon certificate is self-signed for CN=localhost, OU=WSO2, O=WSO2, ST=CA, C=US with L=Mountain View (API Manager 4.3.0 to 4.6.0) or L=Santa Clara (Identity Server 7.0.0 and 7.2.0). Its key and fingerprint change with every release, so a self-signed certificate with this subject is reported even when its fingerprint is not in the lists of the product files."
+
+# --- Runtime / product level ----------------------------------------------------
+
+[[prod_checks]]
+id = "security-updates"
+section = "runtime"
+title = "Apply security updates"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+manual = "Apply every security update for your product version with WSO2 Updates. The installed update level is not visible from the network."
+vm = "grep '\"update-level\"' <PRODUCT_HOME>/updates/config.json   (print only this field: the file also holds the update tool's access tokens)"
+k8s = "Read the image tag or digest of the deployment (kubectl get deploy <name> -o jsonpath='{.spec.template.spec.containers[*].image}') and compare it with the latest updated image."
+notes = "Tested locally: the update tool writes \"update-level\" to updates/config.json, which also stores its access and refresh tokens. An installation never updated has only updates/product.txt."
+
+[[prod_checks]]
+id = "keystores"
+section = "runtime"
+title = "Change the default keystores"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+verified_by = ["prod-default-keystore", "cert-key", "cert-signature"]
+manual = "Make sure the default wso2carbon certificate is no longer in the client truststore: the network shows only the certificate a port serves."
+vm = "On a copy of the truststore: keytool -list -keystore <copy of client-truststore.jks or .p12> | grep -i wso2carbon   (keytool asks for the password; type it, do not pass it on the command line)"
+k8s = "Copy the truststore out of its Secret or volume to your workstation, then run the same keytool command on the copy."
+
+[[prod_checks]]
+id = "secure-vault"
+section = "runtime"
+title = "Encrypt passwords in configuration files"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+verified_by = ["prod-plaintext-secrets"]
+
+[[prod_checks]]
+id = "default-ports"
+section = "runtime"
+title = "Change the default ports"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+verified_by = ["prod-default-ports"]
+
+[[prod_checks]]
+id = "userstore-read-only"
+section = "runtime"
+title = "Read-only access to external user stores"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+verified_by = ["prod-userstore-read-only"]
+applies_if = "the product reads users from an external user store such as LDAP or Active Directory"
+
+[[prod_checks]]
+id = "external-tls"
+section = "runtime"
+title = "Connect to external databases and user stores over TLS"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+verified_by = ["prod-datastore"]
+
+[[prod_checks]]
+id = "datastore-least-privilege"
+section = "runtime"
+title = "Connect to data stores with a less privileged user"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+verified_by = ["prod-datastore"]
+manual = "deployment.toml shows only the user names. Check that the database and LDAP accounts cannot change the schema and are not the data store's root user."
+vm = "Ask the database and directory administrators for the grants of the accounts named in deployment.toml (for example SHOW GRANTS FOR '<user>'@'%'; on MySQL)."
+k8s = "Same as on a VM: the grants live in the database, not in the cluster."
+
+[[prod_checks]]
+id = "strong-tls"
+section = "runtime"
+title = "Configure strong HTTP(S) security"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+verified_by = ["legacy-protocols", "tls12", "insecure-ciphers", "3des", "forward-secrecy", "cbc", "mozilla-intermediate"]
+
+[[prod_checks]]
+id = "server-header"
+section = "runtime"
+title = "Change the HTTP response header \"Server\" value"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+verified_by = ["server-header"]
+
+[[prod_checks]]
+id = "hsts"
+section = "runtime"
+title = "Enable HTTP Strict Transport Security (HSTS)"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+verified_by = ["hsts"]
+
+[[prod_checks]]
+id = "browser-caching"
+section = "runtime"
+title = "Prevent browser caching of sensitive pages"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+manual = "The applications shipped with the product send cache-prevention headers already. Check every web application you deployed yourself."
+applies_if = "you deployed web applications of your own in the server"
+vm = "For each of your own web applications, request a page that shows sensitive data and check its response for Cache-Control: no-store (curl -sk -D - -o /dev/null https://<host>:<port>/<app>/<page>)."
+k8s = "Same as on a VM, through the ingress."
+
+[[prod_checks]]
+id = "csp"
+section = "runtime"
+title = "Configure Content Security Policy (CSP) headers"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+verified_by = ["prod-frame-ancestors"]
+
+[[prod_checks]]
+id = "dh-key-size"
+section = "runtime"
+title = "Increase the ephemeral Diffie-Hellman key size"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+verified_by = ["dh-params"]
+manual = "The scan measures the DH size only when DHE suites are enabled. Check that the JVM runs with -Djdk.tls.ephemeralDHKeySize=2048."
+vm = "ps -o args= -p <PID of the product's java process> | tr ' ' '\\n' | grep jdk.tls.ephemeralDHKeySize"
+k8s = "kubectl get deploy <name> -o yaml | grep -n -e JAVA_OPTS -e ephemeralDHKeySize   (or the startup script baked into the image)"
+
+[[prod_checks]]
+id = "client-renegotiation"
+section = "runtime"
+title = "Disable client-initiated renegotiation"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+manual = "Check that the JVM runs with -Djdk.tls.rejectClientInitiatedRenegotiation=true. Testing it from the network would take a full TLS 1.2 handshake and renegotiation, which tlsscan does not do."
+vm = "ps -o args= -p <PID of the product's java process> | tr ' ' '\\n' | grep jdk.tls.rejectClientInitiatedRenegotiation"
+k8s = "kubectl get deploy <name> -o yaml | grep -n -e JAVA_OPTS -e rejectClientInitiatedRenegotiation"
+
+[[prod_checks]]
+id = "hostname-verification"
+section = "runtime"
+title = "Enable host name verification"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+manual = "Check that the JVM runs with -Dhttpclient.hostnameVerifier=Strict: it governs the product's outgoing connections, which the network scan does not see."
+vm = "ps -o args= -p <PID of the product's java process> | tr ' ' '\\n' | grep httpclient.hostnameVerifier"
+k8s = "kubectl get deploy <name> -o yaml | grep -n -e JAVA_OPTS -e hostnameVerifier"
+
+[[prod_checks]]
+id = "jsessionid-length"
+section = "runtime"
+title = "Increase the JSESSIONID length if required"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+manual = "Decide whether the default 16-byte session ID is enough. If not, raise sessionIdLength in repository/conf/tomcat/context.xml."
+applies_if = "your risk assessment calls for session IDs longer than the default 16 bytes"
+vm = "grep -n sessionIdLength <PRODUCT_HOME>/repository/conf/tomcat/context.xml"
+k8s = "Read context.xml from the image or the ConfigMap that mounts it."
+
+[[prod_checks]]
+id = "admin-credentials"
+section = "runtime"
+title = "Change the default admin credentials"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+verified_by = ["prod-default-credentials"]
+
+[[prod_checks]]
+id = "console-access"
+section = "runtime"
+title = "Restrict access to the management console"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+manual = "Grant the console login permission only to administrators, and split administrative permissions between several administrators instead of giving all of them to one."
+vm = "Review the roles that hold the login permission in the management console (Users and Roles)."
+k8s = "Same as on a VM."
+
+[[prod_checks]]
+id = "client-credentials"
+section = "runtime"
+title = "Change the default client credentials of the bundled web applications"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#configure-client-authentication"
+verified_by = ["prod-client-credentials"]
+
+[[prod_checks]]
+id = "callback-regex"
+section = "runtime"
+title = "Define a callback URL regular expression"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+manual = "The default configuration accepts any callback URL. Set a regular expression that allows only your own callback URLs."
+applies_if = "password recovery is used"
+vm = "Check the callback URL regular expression in the console's account recovery settings."
+k8s = "Same as on a VM."
+
+[[prod_checks]]
+id = "log-rotation"
+section = "runtime"
+title = "Enable log rotation and monitoring"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+manual = "Check that log4j2.properties rolls the logs over (by time or size, with a limit on backups) and that someone monitors them."
+vm = "grep -n -e 'policies' -e 'strategy.max' <PRODUCT_HOME>/repository/conf/log4j2.properties"
+k8s = "Read log4j2.properties from the image or its ConfigMap; check where container logs are collected."
+
+[[prod_checks]]
+id = "log-forging"
+section = "runtime"
+title = "Prevent log forging"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
+manual = "Check that the log patterns print a UUID (%u) with each record, so that forged lines stand out."
+vm = "grep -n 'layout.pattern' <PRODUCT_HOME>/repository/conf/log4j2.properties | grep -v '%u'   (lists the patterns without a UUID)"
+k8s = "Same command on log4j2.properties from the image or its ConfigMap."
+
+# --- OS level ---------------------------------------------------------------------
+
+[[prod_checks]]
+id = "os-user"
+section = "os"
+title = "Run the product with a dedicated, unprivileged OS user"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#os-level-security"
+manual = "The product must not run as root or as an administrator, and its user must have only the permissions the product needs."
+vm = "ps -o user= -p <PID of the product's java process>"
+k8s = "kubectl get deploy <name> -o jsonpath='{.spec.template.spec.securityContext}{\"\\n\"}{.spec.template.spec.containers[*].securityContext}'   (look for runAsNonRoot: true)"
+
+[[prod_checks]]
+id = "minimal-software"
+section = "os"
+title = "Install only the software the product needs"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#os-level-security"
+manual = "Review the packages installed on the host or in the image, and remove what the product does not need."
+vm = "List the installed packages (rpm -qa or dpkg -l) and review them."
+k8s = "Review the image's packages, for example with your image scanner's report."
+
+[[prod_checks]]
+id = "os-firewall"
+section = "os"
+title = "Enable a host firewall"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#os-level-security"
+manual = "Enable a host firewall that opens only the inbound and outbound ports the product needs."
+vm = "Review the active rules (for example sudo nft list ruleset, or firewall-cmd --list-all), with the host's administrator."
+k8s = "kubectl get networkpolicy -n <namespace> -o yaml   (ingress and egress rules for the product's pods)"
+
+[[prod_checks]]
+id = "cluster-ports"
+section = "os"
+title = "Restrict access to the clustering ports"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#os-level-security"
+verified_by = ["prod-internal-ports"]
+manual = "A scan from one host cannot show that only the other cluster members can reach port 4000 (or 45564, UDP multicast). Check the firewall rules."
+applies_if = "the product runs as a cluster of several nodes"
+vm = "Review the firewall rules for the clustering port with the host's administrator."
+k8s = "kubectl get networkpolicy -n <namespace> -o yaml   (the clustering port should admit only the product's own pods)"
+
+[[prod_checks]]
+id = "ssh"
+section = "os"
+title = "Harden SSH access"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#os-level-security"
+manual = "Root login disabled, key-based login, a legal or security banner before authentication; the guideline also suggests a non-default port."
+applies_if = "the nodes accept SSH logins (Kubernetes nodes managed by the platform may not)"
+vm = "sshd -T | grep -i -e permitrootlogin -e passwordauthentication -e banner -e '^port'   (run by the host's administrator)"
+
+[[prod_checks]]
+id = "os-updates"
+section = "os"
+title = "Keep the OS and the Java runtime up to date"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#os-level-security"
+manual = "Test security updates of the OS packages and of the JDK in staging, then install them."
+vm = "List pending security updates with the host's package manager."
+k8s = "Rebuild the image on an updated base image; check your image scanner's report."
+
+[[prod_checks]]
+id = "user-monitoring"
+section = "os"
+title = "Monitor user activities"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#os-level-security"
+manual = "Enable OS-level logging of user activity and review it regularly, or send it to a central log system."
+
+[[prod_checks]]
+id = "session-cleanup"
+section = "os"
+title = "Clean session data in chunks"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#os-level-security"
+manual = "Under heavy single sign-on load, set [session_data] cleanup.clean_expired_session_data_in_chunks_of in deployment.toml to a chunk size that suits the database, so that the cleanup task does not lock it."
+applies_if = "the deployment sees enough single sign-on load for the cleanup task to lock the database"
+
+[[prod_checks]]
+id = "backups"
+section = "os"
+title = "Make regular backups"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#os-level-security"
+manual = "Back up the important files and the databases continuously, and test a restore."
+
+# --- Network level ----------------------------------------------------------------
+
+[[prod_checks]]
+id = "failover"
+section = "network"
+title = "Create a failover setup"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#network-level-security"
+manual = "At least two nodes with failover, and monitoring of their health (resources, response times, connections)."
+vm = "Check that the load balancer has at least two healthy members."
+k8s = "kubectl get deploy,pdb -n <namespace>   (replicas of 2 or more, and a PodDisruptionBudget)"
+
+[[prod_checks]]
+id = "network-logging"
+section = "network"
+title = "Maintain network-level logging"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#network-level-security"
+manual = "Keep and monitor the logs of the proxy servers, load balancers and other network devices."
+
+[[prod_checks]]
+id = "open-ports"
+section = "network"
+title = "Check open ports and services"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#network-level-security"
+verified_by = ["prod-internal-ports", "prod-plain-http"]
+
+[[prod_checks]]
+id = "device-security"
+section = "network"
+title = "Configure device-level security"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#network-level-security"
+manual = "Check the network devices periodically (routing tables, firewall rules), and change their default credentials before first use."
+
+[[prod_checks]]
+id = "firmware"
+section = "network"
+title = "Apply firmware updates"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#network-level-security"
+manual = "Apply firmware updates to the network devices regularly."
+
+[[prod_checks]]
+id = "block-admin-contexts"
+section = "network"
+title = "Block the /services and /carbon contexts from the DMZ"
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#network-level-security"
+verified_by = ["prod-admin-exposed"]
