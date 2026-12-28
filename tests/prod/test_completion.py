@@ -8,7 +8,7 @@ import unittest
 from datetime import date
 from pathlib import Path
 
-from tlsscan.completion import (
+from prodscan.completion import (
     ATTESTED,
     FAILED,
     NOT_APPLICABLE,
@@ -28,8 +28,10 @@ from tlsscan.completion import (
     how_to_evaluate,
     load_attestations,
 )
+from prodscan.kb import BUILTIN_DIR, ProdCheck, ProdKB, Product
 from tlsscan.findings import Finding, Severity
-from tlsscan.kb import BUILTIN_DIR, Component, KnowledgeBase, ProdCheck, Product
+from tlsscan.kb import Component
+from tlsscan.kb import Product as TlsProduct
 
 TODAY = date(2026, 12, 26)
 SRC = "https://example.test/guidelines"
@@ -52,7 +54,8 @@ CHECKS = [
     check("wsdl", verified_by=["prod-wsdl-secret"], manual="Is SOAP used?", applies_if="no SOAP"),
 ]
 PRODUCT = Product("p", "Product P", Path("p.toml"), reviewed="2026-12-01",
-                  components=[Component("gateway", "API Gateway", (8243,))])
+                  tls=TlsProduct("p", "Product P", Path("p.toml"),
+                                 components=[Component("gateway", "API Gateway", (8243,))]))
 
 
 def ev(findings=None, component=None, sections=("versions", "ciphers", "http", "certs"),
@@ -125,17 +128,18 @@ class StatusTests(unittest.TestCase):
     def test_rerun_advice_depends_on_what_ran(self):
         s = self.status("outside", [ev(sections=["prodsetup"])])
         self.assertEqual(s.reason, "not measured: rerun from a host outside the DMZ, with "
-                                   "--tests prod-setup --outside")
+                                   "--outside")
         s = self.status("outside", [ev(sections=["prodsetup"], outside=True)])
         self.assertEqual(s.reason, "the scan ran but reached no verdict on prod-admin-exposed")
         s = self.status("wsdl", [ev(sections=["config"])])
         self.assertEqual(s.reason, "the scan ran but reached no verdict on prod-wsdl-secret; "
                                    "the manual part is not attested yet (--attest-template)")
         self.assertEqual(how_to_evaluate("prod-default-credentials"),
-                         "with --tests prod-setup --try-default-credentials or with --config "
-                         "deployment.toml (a copy of the file)")
+                         "with a scan of the product's https:// port (the probes) and "
+                         "--try-default-credentials or with --config deployment.toml (a copy "
+                         "of the file)")
         self.assertEqual(how_to_evaluate("prod-default-credentials", {"prodsetup", "config"}),
-                         "with --tests prod-setup --try-default-credentials")
+                         "with --try-default-credentials")
         self.assertEqual(how_to_evaluate("cert-key"), "with --tests certs")
         self.assertIsNone(how_to_evaluate("cert-key", {"certs"}))
 
@@ -281,7 +285,7 @@ class AttestationFileTests(unittest.TestCase):
 
 class TemplateTests(unittest.TestCase):
     def test_template_round_trip_for_builtin_products(self):
-        kb = KnowledgeBase.load(dirs=[BUILTIN_DIR])
+        kb = ProdKB.load(dirs=[BUILTIN_DIR])
         for pid in ("wso2-apim", "wso2-is"):
             with self.subTest(pid):
                 checks = kb.prod_checks(pid)
@@ -306,7 +310,7 @@ class TemplateTests(unittest.TestCase):
         self.assertIn('[checks."a.b"]', text)
         self.assertIn("# Check: Line one.\n# Line two.\n", text)
         self.assertIn('# Applies only if X is used; otherwise set status to "not-applicable".', text)
-        self.assertIn("# tlsscan also measures part of it: hsts.", text)
+        self.assertIn("# prodscan also measures part of it: hsts.", text)
         self.assertEqual(set(tomllib.loads(text)["checks"]), {"a.b"})
 
 
@@ -337,6 +341,19 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(EvidenceError) as cm:
             evidence_from_report(self.REPORT, "gw.json", "apim.example.com", "q")
         self.assertIn("rerun it with --product q", str(cm.exception))
+
+    def test_report_text_is_cleaned(self):
+        """A --with report may have been edited by hand: none of its text reaches an
+        error or a label with a control character in it."""
+        bad = {**self.REPORT, "started": "\x1b[2J\x1b[H2026"}
+        e = evidence_from_report(bad, "/r/g\x1bw.json", "apim.example.com", "p")
+        self.assertEqual(e.label, "g\\x1bw.json (\\x1b[2J\\x1b[H202)")
+        for target in ({"host": "evil\x1b[2J", "product": {"id": "p"}},
+                       {"host": "apim.example.com", "product": {"id": "q\x9b31m"}}):
+            with self.subTest(target=target), self.assertRaises(EvidenceError) as cm:
+                evidence_from_report({**self.REPORT, "target": target}, "g\x07.json",
+                                     "apim.example.com", "p")
+            self.assertTrue(str(cm.exception).isprintable(), str(cm.exception))
 
     def test_from_scan(self):
         e = evidence_from_scan([Finding("hsts", Severity.OK, "t")], None, ["http"],

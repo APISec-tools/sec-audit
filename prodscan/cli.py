@@ -1,0 +1,480 @@
+"""Command line entry point of prodscan."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import traceback
+from dataclasses import replace
+from datetime import date
+from pathlib import Path
+
+from tlsscan import __version__ as tlsscan_version
+from tlsscan.cli import TESTS, Parser, check_cafile, parse_tests, sections_for
+from tlsscan.compare import CompareError, compare, load_baseline
+from tlsscan.findings import evaluate
+from tlsscan.kb import KBError, annotate
+from tlsscan.report import render_html, render_text, to_json
+from tlsscan.scanner import SECTIONS, ScanError, Scanner
+from tlsscan.target import TargetError, host_name_error, parse_target
+
+from . import __version__
+from .completion import attestation_template
+from .extension import attach
+from .findings import CONFIG
+from .kb import ProdKB
+from .run import (
+    ALWAYS_SECTIONS,
+    DEPLOYMENTS,
+    EXIT_COULD,
+    EXIT_ERROR,
+    EXIT_MUST,
+    EXIT_OK,
+    ProbeOptions,
+    ProdSetup,
+    RunError,
+    load_prod_setup,
+    offline_result,
+    outcome,
+)
+from .run import scan as run_scan
+
+__all__ = ["EXIT_COULD", "EXIT_ERROR", "EXIT_MUST", "EXIT_OK", "main"]
+
+PROG = "prodscan"
+
+EXAMPLES = (
+    "https://apim.example.com:9443 --product wso2-apim --config deployment.toml",
+    "https://apim.example.com:8243 --product wso2-apim:gateway --json > gateway.json",
+    "https://apim.example.com:9443 --product wso2-apim --with gateway.json --attest answers.toml",
+    "https://is.example.com:9443 --product wso2-is --outside",
+    "--product wso2-is --config deployment.toml --attest answers.toml",
+    "--product wso2-apim --attest-template > answers.toml",
+    "--inventory fleet.toml --dry-run",
+)
+
+
+def _epilog() -> str:
+    return "\n".join([
+        "With a target, prodscan probes the product's ports and paths (TCP connects, one",
+        "TLS handshake per TLS port, unauthenticated GETs of fixed paths) and runs",
+        "tlsscan's TLS tests (--tests, default all; the certificate checks always run).",
+        "Without one, it reviews a copy of deployment.toml and sends nothing.",
+        "",
+        "examples:",
+        *(f"  {PROG} {e}" for e in EXAMPLES),
+        "",
+        "exit codes: 0 all green, 1 some orange, 2 some red, 3 no verdict (usage error,",
+        "scan failure, or nothing measured). Checks to do or attested do not change it.",
+        "",
+        "Only scan servers you own or are authorised to test.",
+    ])
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = Parser(
+        prog=PROG,
+        description="Report how far a WSO2 deployment is from the vendor's production\n"
+                    "security guidelines, without running anything on the server: network\n"
+                    "probes, tlsscan's TLS tests, a review of a copy of its configuration,\n"
+                    "and your answers for what no tool can see.",
+        epilog=_epilog(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("target", nargs="?",
+                    help="https://host[:port] of the product, e.g. https://apim.example.com:9443")
+    ap.add_argument("--version", action="version",
+                    version=f"{PROG} {__version__} (tlsscan {tlsscan_version})")
+
+    prod = ap.add_argument_group("product")
+    prod.add_argument("--product", metavar="ID[:COMPONENT]",
+                      help="the product deployed, e.g. wso2-apim or wso2-apim:gateway "
+                           "(see --list-products)")
+    prod.add_argument("--config", metavar="FILE",
+                      help="review a copy of the product's deployment.toml (copy it off the "
+                           "server first); reports key paths, never values. Works without a "
+                           "target")
+    prod.add_argument("--attest", metavar="FILE",
+                      help="your answers for the checks prodscan cannot measure "
+                           "(start from --attest-template)")
+    prod.add_argument("--attest-template", action="store_true",
+                      help="print a ready-to-fill attestation file for --product and exit")
+    prod.add_argument("--with", dest="with_reports", metavar="REPORT", action="append",
+                      default=[],
+                      help="an earlier --json report of another component of the same host "
+                           "(the API gateway, say), counted in the completion report "
+                           "(repeatable)")
+    prod.add_argument("--deployment", choices=DEPLOYMENTS,
+                      help="show only the VM or only the Kubernetes commands in the to-do "
+                           "list (default: both)")
+
+    probes = ap.add_argument_group("probes (with a target)")
+    probes.add_argument("--outside", action="store_true",
+                        help="this scan runs from outside the DMZ: also check that admin "
+                             "paths and internal ports are blocked (TCP connects only)")
+    probes.add_argument("--port-offset", type=int, metavar="N",
+                        help="the product's port offset (default: from --config, else worked "
+                             "out from the target port)")
+    probes.add_argument("--try-default-credentials", action="store_true",
+                        help="send ONE request with the product's published default admin "
+                             "credentials; never retried, but a failed attempt may count "
+                             "towards locking the account")
+
+    scan = ap.add_argument_group("TLS tests (with a target; see tlsscan --help)")
+    scan.add_argument("--tests", type=parse_tests, metavar="LIST",
+                      help=f"comma-separated TLS tests: {', '.join(TESTS)} (default: all). "
+                           "The certificate checks and the probes always run")
+    scan.add_argument("-p", "--port", type=int, help="port (default: 443)")
+    scan.add_argument("--sni", help="server name to send (default: the host; '' to send none)")
+    scan.add_argument("--cafile", metavar="FILE",
+                      help="verify the certificate chain against this PEM CA bundle instead "
+                           "of the system CA store (for internal CAs)")
+    scan.add_argument("--timeout", type=float, default=5.0,
+                      help="seconds per connection (default 5)")
+    scan.add_argument("--workers", type=int, default=4,
+                      help="parallel connections (default 4; lower it for fragile servers)")
+
+    out = ap.add_argument_group("output")
+    out.add_argument("--json", action="store_true", help="print JSON instead of text")
+    out.add_argument("--html", metavar="FILE", help="also write a standalone HTML report")
+    out.add_argument("--compare", metavar="BASELINE",
+                     help="compare with an earlier --json report of the same target: "
+                          "findings fixed or worse, checks whose status changed")
+    out.add_argument("--brief", action="store_true", help="findings only, no detail tables")
+    out.add_argument("--no-color", action="store_true", help="plain text output")
+    out.add_argument("-q", "--quiet", action="store_true", help="no progress on stderr")
+
+    kb = ap.add_argument_group("knowledge base")
+    kb.add_argument("--list-products", action="store_true",
+                    help="list the products that have a production checklist, and exit")
+    kb.add_argument("--kb", metavar="DIR", action="append", default=[],
+                    help="extra prodscan knowledge-base directory (repeatable; also "
+                         "$PRODSCAN_KB). Later directories override earlier ones by id")
+    kb.add_argument("--tls-kb", metavar="DIR", action="append", default=[],
+                    help="extra tlsscan knowledge-base directory, for the TLS fixes "
+                         "(repeatable; also $TLSSCAN_KB)")
+    kb.add_argument("--check-kb", action="store_true",
+                    help="validate the knowledge-base files and exit (1 on errors)")
+
+    fleet = ap.add_argument_group(
+        "fleet (several systems from one inventory file)",
+        "Audit every system an inventory describes, each run in its own directory, with a "
+        "summary and a comparison with the previous run. Everything is checked before "
+        "anything is sent.")
+    fleet.add_argument("--inventory", metavar="FILE",
+                       help="the inventory (TOML; start from --inventory-template)")
+    fleet.add_argument("--inventory-template", action="store_true",
+                       help="print a commented inventory to start from, and exit")
+    fleet.add_argument("--dry-run", action="store_true",
+                       help="check the inventory and list everything a run would read, "
+                            "contact and write, without sending anything")
+    fleet.add_argument("--select", metavar="NAMES",
+                       help="only these systems (comma-separated names)")
+    fleet.add_argument("--tag", metavar="TAGS",
+                       help="only the systems that have all these tags (comma-separated)")
+    fleet.add_argument("--parallel", type=int, metavar="N",
+                       help="systems scanned at the same time (default: the inventory's "
+                            "'parallel', else 1)")
+    return ap
+
+
+def list_products(kb: ProdKB) -> int:
+    for p in sorted(kb.products.values(), key=lambda p: (p.kind != "product", p.id)):
+        if p.kind == "stack":
+            print(f"{p.id}  (shared checks)")
+            print(f"    {p.name}")
+        else:
+            print(p.id)
+            versions = p.tls.versions if p.tls is not None else ""
+            print(f"    {p.name}" + (f", {versions}" if versions else ""))
+            for c in p.components:
+                ports = ", ".join(map(str, c.ports)) or "any port"
+                print(f"    component {p.id}:{c.id}  ports {ports}  {c.name}")
+        if p.extends:
+            print(f"    extends {', '.join(p.extends)}")
+        checks = f"{len(kb.prod_checks(p.id))} checks, " if p.kind == "product" else ""
+        print(f"    {checks}{len(p.fixes)} fixes, reviewed {p.reviewed or 'n/a'}, "
+              f"file {p.path}")
+        for old in p.overrides:
+            print(f"    overrides {old}")
+    for e in [*kb.errors, *kb.tls.errors]:
+        print(f"warning: {e}", file=sys.stderr)
+    return 0
+
+
+def check_kb(kb: ProdKB) -> int:
+    print("Knowledge-base directories, in load order:")
+    for d in kb.dirs:
+        print(f"  {'✓' if d.is_dir() else '·'} {d}")
+    print("tlsscan's, for the products and their TLS fixes:")
+    for d in kb.tls.dirs:
+        print(f"  {'✓' if d.is_dir() else '·'} {d}")
+    print()
+    for p in sorted(kb.products.values(), key=lambda p: p.id):
+        if p.kind == "stack":
+            print(f"  {p.id:<30} {len(p.prod_checks)} shared checks")
+            continue
+        gaps = sorted(kb.prod_coverage_gaps(p.id))
+        status = f"{len(kb.prod_checks(p.id))} checks, {len(p.fixes)} fixes"
+        if gaps:
+            status += f"; no fix yet for: {', '.join(gaps)}"
+        print(f"  {p.id:<30} {status}")
+    errors = [*kb.errors, *(f"tlsscan: {e}" for e in kb.tls.errors)]
+    if errors:
+        print(f"\n{len(errors)} error(s):")
+        for e in errors:
+            print(f"  {e}")
+        return 1
+    print("\nNo errors.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run prodscan. Exit codes 0, 1 and 2 are verdicts, so every failure exits 3.
+
+    An uncaught exception would make Python exit 1, which reads as "orange".
+    """
+    try:
+        return _main(argv)
+    except KeyboardInterrupt:
+        print(f"\n{PROG}: interrupted", file=sys.stderr)
+        return 130
+    except Exception:  # noqa: BLE001 - any bug must not look like a verdict
+        traceback.print_exc()
+        print(f"{PROG}: internal error; no verdict (exit 3)", file=sys.stderr)
+        return EXIT_ERROR
+
+
+def _fail(message: str) -> int:
+    print(f"{PROG}: {message}", file=sys.stderr)
+    return EXIT_ERROR
+
+
+def _load_kb(args) -> ProdKB | None:
+    """The knowledge base, or None (errors printed) when it has errors."""
+    kb = ProdKB.load(args.kb, tls_dirs=args.tls_kb)
+    errors = [*kb.errors, *(f"tlsscan: {e}" for e in kb.tls.errors)]
+    if errors:
+        for e in errors:
+            print(f"{PROG}: knowledge base: {e}", file=sys.stderr)
+        print(f"{PROG}: fix these, or check them with --check-kb", file=sys.stderr)
+        return None
+    return kb
+
+
+def _main(argv: list[str] | None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    parser = build_parser()
+    if not argv:
+        # Nothing asked: show the help rather than an error. Still exit 3, not 0, so
+        # that a CI job with its variables unset does not pass as green.
+        parser.print_help()
+        return EXIT_ERROR
+    args = parser.parse_args(argv)
+    if args.inventory_template:
+        from .inventory import TEMPLATE
+        print(TEMPLATE, end="")
+        return EXIT_OK
+    if args.inventory or args.dry_run or args.select or args.tag or args.parallel is not None:
+        return _fleet(parser, args)
+    if args.check_kb:
+        return check_kb(ProdKB.load(args.kb, tls_dirs=args.tls_kb))
+    if args.list_products:
+        return list_products(ProdKB.load(args.kb, tls_dirs=args.tls_kb))
+    if not args.product:
+        parser.error("--product is required, e.g. --product wso2-apim (see --list-products)")
+    if not args.target:
+        scan_options = [o for o, on in (
+            ("--outside", args.outside), ("--port-offset", args.port_offset is not None),
+            ("--try-default-credentials", args.try_default_credentials),
+            ("--tests", args.tests is not None), ("--port", args.port is not None),
+            ("--sni", args.sni is not None), ("--cafile", args.cafile is not None)) if on]
+        if scan_options and not args.attest_template:
+            parser.error(f"{', '.join(scan_options)}: only with a target")
+    if args.port_offset is not None and not 0 <= args.port_offset < 65535:
+        parser.error("--port-offset: must be between 0 and 65534")
+    kb = _load_kb(args)
+    if kb is None:
+        return EXIT_ERROR
+    try:
+        if args.attest_template:
+            prod = load_prod_setup(kb, args.product)
+            print(attestation_template(prod.product, prod.checks, date.today()), end="")
+            return EXIT_OK
+        prod = load_prod_setup(kb, args.product, config=args.config, attest=args.attest,
+                               with_reports=args.with_reports, deployment=args.deployment)
+    except RunError as e:
+        return _fail(str(e))
+    if not args.target:
+        if not (args.config or args.with_reports or args.attest):
+            parser.error("give a target to scan, or --config, --with or --attest for an "
+                         "offline review (see --help)")
+        return _offline(args, kb, prod)
+    if not any(c in args.target for c in ":/."):
+        # A bare word: an option typed without its dashes ("list-products", "help")?
+        hint = parser.option_hint(args.target)
+        if hint:
+            parser.error(f"{args.target!r} is not a target (a target looks like "
+                         f"https://apim.example.com:9443); did you mean {hint}?")
+    try:
+        target = parse_target(args.target, args.port)
+    except TargetError as e:
+        return _fail(str(e))
+    if not target.scheme.http:
+        return _fail(f"{target.scheme.name}:// does not carry HTTP; scan the product's "
+                     "https:// port")
+    host, port = target.host, target.port
+    sections = (sections_for(args.tests) if args.tests else set(SECTIONS)) | ALWAYS_SECTIONS
+
+    if args.sni:
+        problem = host_name_error(args.sni)
+        if problem:
+            return _fail(f"--sni: {problem}")
+    if args.cafile is not None:
+        problem = check_cafile(args.cafile)
+        if problem:
+            return _fail(f"--cafile: {problem}")
+    baseline = None
+    if args.compare:
+        try:
+            baseline = load_baseline(args.compare)
+        except CompareError as e:
+            return _fail(f"--compare: {e}")
+    try:
+        selection = kb.select(args.product, port)
+        prod.load_reports(host)
+    except (KBError, RunError) as e:
+        return _fail(str(e))
+
+    show_progress = not args.quiet and sys.stderr.isatty()
+
+    def progress(msg: str) -> None:
+        if show_progress:
+            print(f"\r\033[K  scanning {host}: {msg}…", end="", file=sys.stderr, flush=True)
+
+    try:
+        scanner = Scanner(host, port, sni=args.sni, timeout=args.timeout,
+                          workers=args.workers, progress=progress, cafile=args.cafile,
+                          scheme=target.scheme.name)
+        opts = ProbeOptions(outside=args.outside, port_offset=args.port_offset,
+                            try_credentials=args.try_default_credentials)
+        result = run_scan(scanner, sections, prod, opts, timeout=args.timeout,
+                          workers=args.workers, progress=progress)
+    except ScanError as e:
+        if show_progress:
+            print("\r\033[K", end="", file=sys.stderr)
+        return _fail(str(e))
+    except KeyboardInterrupt:
+        print(f"\n{PROG}: interrupted", file=sys.stderr)
+        return 130
+    if show_progress:
+        print("\r\033[K", end="", file=sys.stderr, flush=True)
+
+    findings = evaluate(result)
+    annotate(findings, kb.tls, selection)
+    prod.complete([prod.evidence_of(result, findings, selection)], [result])
+    code = _output(args, result, findings, selection, baseline)
+    return code if code is not None else outcome(result, findings)
+
+
+def _output(args, result, findings, selection, baseline) -> int | None:
+    """Print the report (and write the HTML one). EXIT_ERROR if the HTML file cannot
+    be written, else None."""
+    cmp = compare(baseline, args.compare, result, findings) if baseline is not None else None
+    if args.json:
+        print(json.dumps(to_json(result, findings, selection, cmp), indent=2))
+    else:
+        colour = not args.no_color and sys.stdout.isatty() and "NO_COLOR" not in os.environ
+        print(render_text(result, findings, colour=colour, brief=args.brief, sel=selection,
+                          cmp=cmp))
+    if args.html:
+        path = Path(args.html)
+        try:
+            path.write_text(render_html(result, findings, selection, cmp), encoding="utf-8")
+        except OSError as e:
+            return _fail(f"cannot write HTML report: {e}")
+        if not args.json:
+            print(f"\nHTML report written to {path.resolve()}")
+    return None
+
+
+def _offline(args, kb: ProdKB, prod: ProdSetup) -> int:
+    """No target: the configuration review, attestations and earlier reports only."""
+    baseline = None
+    if args.compare is not None:
+        try:
+            baseline = load_baseline(args.compare)
+        except CompareError as e:
+            return _fail(f"--compare: {e}")
+    try:
+        prod.load_reports(None)
+        selection = replace(kb.select(args.product, 0), note="")
+    except (RunError, KBError) as e:
+        return _fail(str(e))
+    result = offline_result(next(((d.get("target") or {}).get("host")
+                                  for _, d in prod.reports), None) or "")
+    ext = attach(result)
+    if prod.config is not None:
+        ext.config = prod.config
+        result.sections.add(CONFIG)
+    findings = evaluate(result)
+    annotate(findings, kb.tls, selection)
+    prod.complete([prod.evidence_of(result, findings, selection)], [result])
+    code = _output(args, result, findings, selection, baseline)
+    return code if code is not None else outcome(result, findings)
+
+
+# Options of a single run, which an inventory gives per system instead
+_SINGLE_RUN = ("target", "tests", "port", "sni", "cafile", "html", "compare", "brief",
+               "product", "list_products", "check_kb", "config", "attest", "attest_template",
+               "with_reports", "outside", "port_offset", "deployment",
+               "try_default_credentials")
+
+
+def _fleet(parser: argparse.ArgumentParser, args) -> int:
+    from . import bulk
+    from .inventory import InventoryError, load_inventory
+    if not args.inventory:
+        parser.error("--dry-run, --select, --tag and --parallel: only with --inventory FILE")
+    defaults = vars(parser.parse_args([]))
+    given = [f"--{d.replace('_', '-')}" if d != "target" else "a target"
+             for d in _SINGLE_RUN if getattr(args, d) != defaults[d]]
+    if args.timeout != defaults["timeout"] or args.workers != defaults["workers"]:
+        given.append("--timeout/--workers (set them in the inventory)")
+    if given:
+        parser.error(f"with --inventory, the inventory describes each system: "
+                     f"{', '.join(given)} cannot be given here")
+    if args.parallel is not None and not 1 <= args.parallel <= 32:
+        parser.error("--parallel: must be between 1 and 32")
+    kb = _load_kb(args)
+    if kb is None:
+        return EXIT_ERROR
+    try:
+        inv = load_inventory(args.inventory, kb)
+        systems = inv.select(_names(args.select), _names(args.tag))
+    except InventoryError as e:
+        return _fail(str(e))
+    if args.dry_run:
+        print(bulk.dry_run(inv, systems))
+        return EXIT_OK
+    try:
+        fleet = bulk.run_fleet(inv, systems, kb, parallel=args.parallel,
+                               log=bulk.log_to_stderr(args.quiet or not sys.stderr.isatty()))
+    except FileExistsError as e:
+        return _fail(f"{e.filename} exists already: a run directory is never reused; "
+                     "retry in a second")
+    except OSError as e:
+        return _fail(f"cannot create the run directory: {e}")
+    if args.json:
+        print(json.dumps(bulk.summary(fleet), indent=2))
+    else:
+        print(bulk.render_table(fleet))
+    return fleet.code
+
+
+def _names(value: str | None) -> list[str] | None:
+    if value is None:
+        return None
+    return [x.strip() for x in value.split(",") if x.strip()]

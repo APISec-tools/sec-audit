@@ -11,14 +11,14 @@ import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 
-from tlsscan.kb import (
+from prodscan.kb import (
     CredentialsProbe,
     DefaultCert,
     ProdPath,
     ProdPort,
     ProdProfile,
 )
-from tlsscan.prodsetup import (
+from prodscan.prodsetup import (
     CredentialsResult,
     ProdProber,
     default_cert_match,
@@ -422,9 +422,9 @@ class DryRunContactsTests(unittest.TestCase):
     and option."""
 
     def test_contacts_match_the_probes(self):
-        from tlsscan.kb import KnowledgeBase
-        from tlsscan.prodsetup import ProdProber, contacts
-        kb = KnowledgeBase.load([])
+        from prodscan.kb import ProdKB
+        from prodscan.prodsetup import ProdProber, contacts
+        kb = ProdKB.load()
         for pid in ("wso2-apim", "wso2-is"):
             profile = kb.prod_profile(pid)
             for outside in (False, True):

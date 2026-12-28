@@ -13,24 +13,28 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+from tlsscan import __version__ as tlsscan_version
+from tlsscan.cli import TESTS
+from tlsscan.compare import CompareError, Comparison, compare, load_baseline
+from tlsscan.findings import Finding, evaluate
+from tlsscan.kb import Selection, annotate
+from tlsscan.report import CSS, html_tag, render_html, to_json
+from tlsscan.scanner import ScanError, Scanner, ScanResult
+
 from . import __version__
-from .cli import TESTS
-from .compare import CompareError, Comparison, compare, load_baseline
 from .completion import FAILED, TO_DO, Completion
-from .findings import Finding, evaluate
-from .kb import KnowledgeBase, Selection, annotate
+from .findings import NAME, PRODSETUP
 from .inventory import RUN_NAME, Inventory, InvTarget, System, prober_of, sections_of
+from .kb import ProdKB
 from .prodsetup import contacts
-from .report import _CSS, _tag, render_html, to_json
-from .runner import (
+from .run import (
     EXIT_ERROR,
     ProbeOptions,
     config_age_days,
     expected_offset,
     outcome,
 )
-from .runner import scan as run_scan
-from .scanner import ScanError, Scanner, ScanResult
+from .run import scan as run_scan
 
 VERDICT = {0: "green", 1: "orange", 2: "red", 3: "unknown"}
 _RANK = {"green": 0, "orange": 1, "red": 2, "unknown": 3, "error": 4}
@@ -78,7 +82,8 @@ class SystemRun:
         cmps = [t.cmp for t in self.targets if t.cmp is not None]
         if not cmps:
             return None
-        checks = next((c.prod_checks for c in cmps if c.prod_checks is not None), None) or []
+        checks = next((c.extensions[NAME].changes for c in cmps if NAME in c.extensions),
+                      None) or []
         return {"fixed": sum(len(c.fixed) for c in cmps),
                 "worse": sum(len(c.worse) for c in cmps),
                 "progress": sum(c.kind == "progress" for c in checks),
@@ -120,7 +125,7 @@ def find_baseline(rel: str, runs: list[Path]) -> Path | None:
 # --- one system --------------------------------------------------------------------
 
 
-def run_system(s: System, kb: KnowledgeBase, inv: Inventory, run_dir: Path,
+def run_system(s: System, kb: ProdKB, inv: Inventory, run_dir: Path,
                runs: list[Path], log=None) -> SystemRun:
     log = log or (lambda _msg: None)
     out = SystemRun(s)
@@ -142,16 +147,18 @@ def run_system(s: System, kb: KnowledgeBase, inv: Inventory, run_dir: Path,
             tr.error = str(e)
             log(f"{s.name}: {t.target}: {e}")
             continue
-        config_attached = config_attached or tr.result.config is not None
+        ext = tr.result.extensions.get(NAME)
+        config_attached = config_attached or (ext is not None and ext.config is not None)
         tr.findings = evaluate(tr.result)
         if s.product is not None:
             tr.selection = kb.select(s.product_arg(t), t.target.port)
-            annotate(tr.findings, kb, tr.selection)
+            annotate(tr.findings, kb.tls, tr.selection)
         if s.prod is not None:
             evidence.append(s.prod.evidence_of(tr.result, tr.findings, tr.selection))
         tr.code = outcome(tr.result, tr.findings)
     if s.prod is not None and evidence:
-        out.comp = s.prod.complete(evidence)
+        out.comp = s.prod.complete(evidence, [tr.result for tr in out.targets
+                                              if tr.result is not None])
 
     for tr in out.targets:
         if tr.result is None:
@@ -163,16 +170,16 @@ def run_system(s: System, kb: KnowledgeBase, inv: Inventory, run_dir: Path,
                 try:
                     baseline = load_baseline(path)
                     tr.baseline = str(path)
-                    tr.cmp = compare(baseline, path, tr.result, tr.findings, out.comp)
+                    tr.cmp = compare(baseline, path, tr.result, tr.findings)
                 except CompareError as e:
                     out.errors.append(f"{tr.target.url}: previous report: {e}")
         for fmt in inv.formats:
             rel = f"{tr.target.report}.{fmt}"
             if fmt == "json":
-                text = json.dumps(to_json(tr.result, tr.findings, tr.selection, tr.cmp,
-                                          out.comp), indent=2)
+                text = json.dumps(to_json(tr.result, tr.findings, tr.selection, tr.cmp),
+                                  indent=2)
             else:
-                text = render_html(tr.result, tr.findings, tr.selection, tr.cmp, out.comp)
+                text = render_html(tr.result, tr.findings, tr.selection, tr.cmp)
             try:
                 write_atomic(run_dir / rel, text)
             except OSError as e:
@@ -202,7 +209,7 @@ class FleetRun:
         return EXIT_ERROR if not codes or EXIT_ERROR in codes else max(codes)
 
 
-def run_fleet(inv: Inventory, systems: list[System], kb: KnowledgeBase, *,
+def run_fleet(inv: Inventory, systems: list[System], kb: ProdKB, *,
               parallel: int | None = None, log=None, now: datetime | None = None) -> FleetRun:
     started = now or datetime.now(UTC)
     run_dir = inv.run_dir(started)
@@ -236,7 +243,7 @@ def _completion_json(comp: Completion | None) -> dict | None:
 
 def summary(fleet: FleetRun) -> dict:
     return {
-        "tool": {"name": "tlsscan", "version": __version__},
+        "tool": {"name": "prodscan", "version": __version__, "tlsscan": tlsscan_version},
         "inventory": fleet.inventory.path,
         "run": fleet.run_dir.name,
         "run_dir": str(fleet.run_dir),
@@ -280,7 +287,7 @@ def render_table(fleet: FleetRun) -> str:
              _changes_text(sr.changes())) for sr in fleet.systems]
     head = ("system", "verdict", "done", "failed", "to do", "since the previous run")
     widths = [max(len(r[i]) for r in [head, *rows]) for i in range(len(head))]
-    out = [f"tlsscan fleet run {fleet.run_dir.name}: {len(fleet.systems)} system"
+    out = [f"prodscan fleet run {fleet.run_dir.name}: {len(fleet.systems)} system"
            f"{'s' if len(fleet.systems) != 1 else ''}, reports in {fleet.run_dir}", ""]
     for r in [head, *rows]:
         out.append("  " + "  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
@@ -303,11 +310,11 @@ def render_index(fleet: FleetRun) -> str:
               "error": "none"}
     p = ["<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>",
          "<meta name='viewport' content='width=device-width,initial-scale=1'>",
-         f"<title>tlsscan fleet run {e(fleet.run_dir.name)}</title><style>{_CSS}</style>"
+         f"<title>prodscan fleet run {e(fleet.run_dir.name)}</title><style>{CSS}</style>"
          "</head><body><main>",
          f"<header><h1>Fleet run {e(fleet.run_dir.name)}</h1><div class='meta'>"
          f"{e(Path(fleet.inventory.path).name)} · {len(fleet.systems)} systems · "
-         f"tlsscan {__version__}</div></header>",
+         f"prodscan {__version__} (tlsscan {tlsscan_version})</div></header>",
          "<table><tr><th>System</th><th>Verdict</th><th>Done</th><th>Failed</th>"
          "<th>To do</th><th>Since the previous run</th><th>Reports</th></tr>"]
     for sr in fleet.systems:
@@ -317,13 +324,13 @@ def render_index(fleet: FleetRun) -> str:
         notes = [f"{t.target.target}: {t.error}" for t in sr.targets if t.error] \
             + sr.errors + [f"warning: {w}" for w in sr.system.warnings]
         p.append(f"<tr><td><b>{e(sr.system.name)}</b><br><small>{e(sr.system.product or '')}"
-                 f"</small></td><td>{_tag(colour[sr.verdict], sr.verdict)}</td>"
+                 f"</small></td><td>{html_tag(colour[sr.verdict], sr.verdict)}</td>"
                  f"<td>{e(_done(sr.comp))}</td>"
                  f"<td>{len(sr.comp.with_status(FAILED)) if sr.comp else '-'}</td>"
                  f"<td>{len(sr.comp.with_status(TO_DO)) if sr.comp else '-'}</td>"
                  f"<td>{e(_changes_text(sr.changes()))}</td><td>{links}"
                  + "".join(f"<br><small>{e(n)}</small>" for n in notes) + "</td></tr>")
-    p.append("</table><footer>Generated by tlsscan. Each system's reports hold its "
+    p.append("</table><footer>Generated by prodscan. Each system's reports hold its "
              "findings, fixes and production-setup completion report.</footer>"
              "</main></body></html>")
     return "".join(p)
@@ -355,7 +362,8 @@ def dry_run(inv: Inventory, systems: list[System], today: date | None = None) ->
             out.append(f"  reads   {s.attest}")
         for w in s.warnings:
             out.append(f"  warning: {w}")
-        tls = [x for x in TESTS if x in s.tests and x != "prod-setup"]
+        # The certificate checks always run: the default-keystore check needs them
+        tls = [x for x in TESTS if x in s.tests or x == "certs"]
         for t in s.targets:
             out.append(f"  {t.target}" + (f"  ({t.component})" if t.component else "")
                        + (f"  SNI {t.sni}" if t.sni else ""))
@@ -365,21 +373,21 @@ def dry_run(inv: Inventory, systems: list[System], today: date | None = None) ->
                 out.append(f"    tests {', '.join(tls)}: TLS handshakes to port "
                            f"{t.target.port}{http} (the host name is resolved when the "
                            "run starts)")
-            if "prod-setup" in s.tests and prober_of(s, t) is not t:
-                out.append(f"    prod-setup: probed once for the host, with "
+            if PRODSETUP not in sections_of(s, t):
+                out.append(f"    probes: probed once for the host, with "
                            f"{prober_of(s, t).target}")
-            elif "prod-setup" in s.tests and s.prod is not None:
+            elif s.prod is not None:
                 opts = ProbeOptions(outside=s.outside, port_offset=s.port_offset,
                                     offset_from="the inventory",
                                     try_credentials=s.try_credentials)
                 offset, source = expected_offset(s.prod, opts, t.target.port)
                 if offset is None:
-                    out.append(f"    prod-setup: port offset unknown (the scanned port "
+                    out.append(f"    probes: port offset unknown (the scanned port "
                                f"{t.target.port} is not a product port): 0 is assumed; set "
                                "port_offset or a config copy")
                     offset = 0
                 else:
-                    out.append(f"    prod-setup: port offset {offset} (from {source})")
+                    out.append(f"    probes: port offset {offset} (from {source})")
                 for what, items in contacts(s.prod.profile, t.target.port, offset,
                                             outside=s.outside,
                                             try_credentials=s.try_credentials):

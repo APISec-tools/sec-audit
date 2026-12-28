@@ -56,6 +56,40 @@ class CompareTests(unittest.TestCase):
         base["target"]["port"] = 8443
         self.assertIn("8443", self.changes(self.before, base).warnings[0])
 
+    def test_hand_edited_baseline_cannot_reach_the_terminal(self):
+        """The baseline is a file the user passes in: its text is cleaned like server
+        text before any report prints it (date, target, finding ids and titles)."""
+        base = report(self.before)
+        base["started"] = "\x1b[2J\x1b[H"
+        base["target"].update(host="evil\x1b[2J", port="\x9b31m", scheme="ftp\x1b")
+        for f in base["findings"]:
+            if f["id"] == "cbc":
+                f["title"] = "CBC \x1b]0;pwned\x07"
+        base["findings"].append({"id": "\x1b[2Jbogus", "severity": "orange", "title": "x\x1b"})
+        base["findings"].append({"id": ["not", "a", "string"], "severity": "red"})
+        after = make({TLS12, TLS13}, {TLS13: TLS13_SUITES, TLS12: STRONG12})
+        after.sections = {"versions"}  # cbc is not re-checked: its old title is shown
+        c = self.changes(after, base)
+        self.assertIn("CBC \\x1b]0;pwned\\x07", [x.title for x in c.not_rechecked])
+        self.assertIn("\\x1b[2Jbogus", [x.id for x in c.not_rechecked])
+        self.assertEqual(c.baseline_scanned, "\\x1b[2J\\x1b[H")
+        f = evaluate(after)
+        text = render_text(after, f, colour=False, brief=False, cmp=c)
+        self.assertIn("evil\\x1b[2J:\\x9b31m", text)
+        self.assertTrue(all(ch.isprintable() or ch == "\n" for ch in text))
+
+        def strings(v):
+            if isinstance(v, dict):
+                for x in v.values():
+                    yield from strings(x)
+            elif isinstance(v, list):
+                for x in v:
+                    yield from strings(x)
+            elif isinstance(v, str):
+                yield v
+        self.assertTrue(all(s.isprintable() for s in strings(to_json(after, f, cmp=c)["comparison"])))
+        self.assertNotIn("\x1b", render_html(after, f, cmp=c))
+
     def test_rendered_in_all_formats(self):
         c = self.changes(self.before)
         f = evaluate(self.before)

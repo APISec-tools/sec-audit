@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tlsscan"
 dynamic = ["version"]
-description = "TLS server scanner: protocol versions, cipher suites, post-quantum key exchange, certificates, red/orange/green report"
+description = "TLS server scanner (protocol versions, cipher suites, post-quantum key exchange, certificates, red/orange/green report), and prodscan, an audit of WSO2 deployments against the vendor's production security guidelines"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -13,12 +13,14 @@ dependencies = []
 
 [project.scripts]
 tlsscan = "tlsscan.cli:main"
+prodscan = "prodscan.cli:main"
 
 [tool.setuptools]
-packages = ["tlsscan"]
+packages = ["tlsscan", "prodscan"]
 
 [tool.setuptools.package-data]
 tlsscan = ["kb/*.toml", "kb/README.md"]
+prodscan = ["kb/*.toml", "kb/README.md"]
 
 [tool.setuptools.dynamic]
 version = { attr = "tlsscan.__version__" }

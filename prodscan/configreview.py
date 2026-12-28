@@ -1,6 +1,6 @@
 """Offline review of a copied WSO2 deployment.toml.
 
-The user copies the file off the server (scp, kubectl, helm template); tlsscan reads
+The user copies the file off the server (scp, kubectl, helm template); prodscan reads
 the copy and never runs anything on the server. The file holds passwords: a review
 reports key paths, never a value. Values are compared with the product's published
 defaults (the ones in its repository/resources/conf/default.json), which are public.
@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .text import clean_server_text
+from tlsscan.text import clean_server_text
 
 MAX_FILE_SIZE = 4 * 1024 * 1024
 
@@ -258,13 +258,13 @@ def rule_plaintext_secrets(cfg: Config, rs: RuleSet, out: ConfigReview) -> None:
             # Secure Vault's own table: "[value]" is plain text the cipher tool has
             # not encrypted yet; anything else is the encrypted value.
             if value.strip().startswith("[") and value.strip().endswith("]"):
-                out.issue("prod-plaintext-secrets", "orange", where(key),
+                out.issue("prod-plaintext-secrets", "red", where(key),
                           "not encrypted yet: run the cipher tool")
             continue
         last = key.rsplit(".", 1)[-1]
         if (_SECRET_KEY_RE.search(last) and last.lower() not in _NOT_SECRET_KEYS
                 and not is_reference(value)):
-            out.issue("prod-plaintext-secrets", "orange", where(key),
+            out.issue("prod-plaintext-secrets", "red", where(key),
                       "a secret in plain text: use a $secret{...} alias (Secure Vault), "
                       "$env{...} or $sys{...}")
 

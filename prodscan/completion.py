@@ -16,9 +16,11 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
-from .findings import FINDING_SECTIONS, PROD_FINDING_SECTIONS, Finding, Severity
-from .kb import PROD_SECTIONS, Product, ProdCheck
-from .text import clean_server_text
+from tlsscan.findings import FINDING_SECTIONS, Finding, Severity
+from tlsscan.text import clean_server_text
+
+from .findings import PROD_FINDING_SECTIONS
+from .kb import PROD_SECTIONS, ProdCheck, Product
 
 # Check statuses, worst first
 FAILED = "failed"
@@ -50,10 +52,10 @@ SECTION_HOW = {
     "groups": "with --tests pqc",
     "http": "with --tests http",
     "certs": "with --tests certs",
-    "prodsetup": "with --tests prod-setup",
+    "prodsetup": "with a scan of the product's https:// port (the probes)",
     "config": "with --config deployment.toml (a copy of the file)",
 }
-_FROM_OUTSIDE = "from a host outside the DMZ, with --tests prod-setup --outside"
+_FROM_OUTSIDE = "from a host outside the DMZ, with --outside"
 _OUTSIDE_ONLY = {"prod-admin-exposed", "prod-internal-ports"}
 
 
@@ -226,12 +228,12 @@ def attestation_template(product: Product, checks: Iterable[ProdCheck], today: d
     """A ready-to-fill attestation file: every check with a manual part, with what to
     check and how, as comments. It loads as is (every status not-done)."""
     lines = [
-        f"# tlsscan attestations for {product.name} ({product.id}), generated "
+        f"# prodscan attestations for {product.name} ({product.id}), generated "
         f"{today.isoformat()}.",
         "# For each check, set status to \"done\" once you have checked it, or to",
         "# \"not-applicable\" where the check says it may be; give who checked (by) and",
         "# when (date, without quotes). Never write a password, key or token here.",
-        "# Pass the file with --attest. A check that tlsscan measures cannot be attested:",
+        "# Pass the file with --attest. A check that prodscan measures cannot be attested:",
         "# its status comes from the scan.",
         "",
         f'product = "{product.id}"',
@@ -252,7 +254,7 @@ def attestation_template(product: Product, checks: Iterable[ProdCheck], today: d
             lines += _comment(f"Applies only if {c.applies_if}; otherwise set status to "
                               "\"not-applicable\".")
         if c.automated:
-            lines += _comment("tlsscan also measures part of it: "
+            lines += _comment("prodscan also measures part of it: "
                               + ", ".join(c.verified_by) + ".")
         lines += _comment(f"Source: {c.source}")
         lines += ['status = "not-done"', 'by = ""', f"# date = {today.isoformat()}",
@@ -274,17 +276,23 @@ def evidence_from_report(data: dict, path: str | Path, host: str, product_id: st
     """The findings of an earlier --json report of the same host and product (a
     report of another of its components, typically). Reads target.host,
     target.product (id, components), started, sections, findings and, when present,
-    prod_setup.not_applicable_findings and prod_setup.outside."""
-    name = Path(path).name
+    prod_setup.not_applicable_findings and prod_setup.outside.
+
+    The report is a file the user passes in, which could have been edited by hand:
+    every value of it that reaches an error or the label is cleaned like server text,
+    so that no terminal escape sequence gets through."""
+    name = clean_server_text(Path(path).name)
     target = data.get("target") or {}
     product = target.get("product") or {}
     if target.get("host") != host:
-        raise EvidenceError(f"{name} is a report for {target.get('host')}, not {host}")
+        raise EvidenceError(f"{name} is a report for {clean_server_text(str(target.get('host')))}, "
+                            f"not {host}")
     if product.get("id") != product_id:
-        raise EvidenceError(f"{name} is a report for product {product.get('id') or '(none)'}, "
+        other = clean_server_text(str(product.get("id"))) if product.get("id") else "(none)"
+        raise EvidenceError(f"{name} is a report for product {other}, "
                             f"not {product_id}: rerun it with --product {product_id}")
     components = product.get("components") or []
-    started = str(data.get("started") or "")[:10]
+    started = clean_server_text(str(data.get("started") or "")[:10])
     found: dict[str, Severity] = {}
     for f in data.get("findings", []):
         if isinstance(f, dict) and isinstance(f.get("id"), str) and f.get("severity") in _COLOUR:
@@ -309,8 +317,8 @@ def how_to_evaluate(fid: str, ran: set[str] = frozenset(), outside: bool = False
     sections = FINDING_SECTIONS.get(fid) or PROD_FINDING_SECTIONS.get(fid) or set()
     hows = [how for s, how in SECTION_HOW.items() if s in sections and s not in ran]
     if fid == "prod-default-credentials":  # the probe is opt-in
-        hows = [h + " --try-default-credentials" if h == SECTION_HOW["prodsetup"] else h
-                for h in hows] or ["with --tests prod-setup --try-default-credentials"]
+        hows = [h + " and --try-default-credentials" if h == SECTION_HOW["prodsetup"] else h
+                for h in hows] or ["with --try-default-credentials"]
     return " or ".join(hows) if hows else None
 
 

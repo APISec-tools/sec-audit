@@ -90,7 +90,17 @@ class BuiltinKnowledgeBaseTests(unittest.TestCase):
     def test_every_fix_cites_a_source(self):
         for p in self.kb.products.values():
             for fx in p.fixes:
-                self.assertTrue(fx.source.startswith("https://"), f"{p.id}:{fx.id}")
+                for src in fx.sources:
+                    self.assertTrue(src.startswith("https://"), f"{p.id}:{fx.id}")
+
+    def test_java_fix_cites_each_release_it_applies_to(self):
+        fx = next(f for f in self.kb.products["java-jsse"].fixes
+                  if f.id == "jsse-disabled-algorithms")
+        self.assertEqual([s.split("/")[4] for s in fx.sources], ["jdk21u", "jdk25u", "jdk"])
+        groups = next(f for f in self.kb.products["java-jsse"].fixes if f.id == "jsse-named-groups")
+        # JDK 25 at its last release without X25519MLKEM768: later ones have their own default
+        self.assertEqual([s.split("/")[4:7] for s in groups.sources],
+                         [["jdk21u", "blob", "master"], ["jdk25u", "blob", "jdk-25.0.4-ga"]])
 
     def test_component_picked_by_port(self):
         sel = self.kb.select("wso2-apim", 8243)
@@ -220,6 +230,60 @@ class LoaderTests(unittest.TestCase):
                          "fixes[1] (f2)", "must be a URL", "give at least one of"):
             self.assertIn(expected, errors)
         self.assertTrue(all(e.startswith(str(self.dir / "bad.toml")) for e in self.load().errors))
+
+    def test_several_sources(self):
+        write(self.dir, "multi.toml", """
+            [product]
+            id = "multi"
+            name = "Multi"
+
+            [[fixes]]
+            id = "f"
+            findings = ["legacy-protocols"]
+            title = "Same setting in two releases"
+            steps = "x"
+            source = ["https://example.test/v1", "https://example.test/v2?a=1&b=<2>"]
+            """)
+        kb = self.load()
+        self.assertEqual(kb.errors, [])
+        [fx] = kb.products["multi"].fixes
+        self.assertEqual(fx.source, "https://example.test/v1")  # the first is the main one
+        self.assertEqual(fx.sources, ("https://example.test/v1", "https://example.test/v2?a=1&b=<2>"))
+        d = fx.to_dict()
+        self.assertEqual((d["source"], d["sources"]), (fx.source, list(fx.sources)))
+        findings = evaluate(weak_scan())
+        sel = kb.select("multi", 443)
+        annotate(findings, kb, sel)
+        text = render_text(weak_scan(), findings, colour=False, sel=sel)
+        self.assertIn("Sources: https://example.test/v1\n", text)
+        self.assertIn("         https://example.test/v2?a=1&b=<2>\n", text)
+        html = render_html(weak_scan(), findings, sel)
+        self.assertIn("Sources: <a href='https://example.test/v1'", html)
+        self.assertIn("https://example.test/v2?a=1&amp;b=&lt;2&gt;</a>", html)
+        self.assertEqual(to_json(weak_scan(), findings, sel)["product_fixes"][0]["sources"],
+                         list(fx.sources))
+
+    def test_bad_source_lists(self):
+        for value, expected in (("[]", "'source' is required"),
+                                ('["https://example.test/a", 3]', "'source' is required"),
+                                ('["https://example.test/a", "javascript:alert(1)"]',
+                                 "must be a URL")):
+            with self.subTest(value=value):
+                write(self.dir, "bad.toml", f"""
+                    [product]
+                    id = "bad"
+                    name = "Bad"
+
+                    [[fixes]]
+                    id = "f"
+                    findings = ["legacy-protocols"]
+                    title = "t"
+                    steps = "x"
+                    source = {value}
+                    """)
+                kb = self.load()
+                self.assertIn(expected, "\n".join(kb.errors))
+                self.assertEqual(kb.products["bad"].fixes, [])
 
     def test_unparseable_toml(self):
         write(self.dir, "broken.toml", "[product\nid=")

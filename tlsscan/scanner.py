@@ -35,16 +35,12 @@ from .probe import MAX_CERTIFICATES, Failure, Reply, ServerHello, probe
 from .text import clean_server_text
 from .x509 import CertInfo, X509Error, parse_certificate
 
-if TYPE_CHECKING:  # both import kb, which imports findings, which imports this module
-    from .configreview import ConfigReview
-    from .prodsetup import ProdSetupResult
+if TYPE_CHECKING:
+    from .extension import Extension
 
 CHUNK = 64  # cipher-list size used when a server rejects big hellos
 
 SECTIONS = ("versions", "ciphers", "groups", "http", "certs")
-# Sections that run outside Scanner.scan: the production-setup probes (prodsetup.py)
-# and the review of a copied deployment.toml (configreview.py)
-EXTRA_SECTIONS = ("prodsetup", "config")
 
 # OpenSSL verify codes (X509_V_ERR_*) that the trust finding interprets.
 V_ERR_CERT_NOT_YET_VALID = 9
@@ -187,7 +183,7 @@ def get_head(ip: str, port: int, *, host: str, timeout: float, path: str = "/",
                 raw.sendall(request)
                 read_response_head(raw.recv, data)
             else:
-                ctx = _permissive_context()
+                ctx = permissive_context()
                 ctx.set_alpn_protocols(["http/1.1"])
                 with ctx.wrap_socket(raw, server_hostname=server_name or None) as conn:
                     conn.sendall(request)
@@ -240,7 +236,7 @@ class ScanError(Exception):
 OP_LEGACY_SERVER_CONNECT = getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
 
 
-def _permissive_context() -> ssl.SSLContext:
+def permissive_context() -> ssl.SSLContext:
     """A client context that reaches legacy-only servers and verifies nothing.
 
     Anonymous and NULL-authentication suites are left out: with them the server
@@ -455,10 +451,9 @@ class ScanResult:
     compression: int | None = None            # compression method chosen, 0 = none
     http: HttpInfo | None = None
     cert: CertCheck | None = None
-    # Production setup: the network probes ("prodsetup" section) and the review of a
-    # copied deployment.toml ("config" section)
-    prod: ProdSetupResult | None = None
-    config: ConfigReview | None = None
+    # What tools built on tlsscan attach, by name (see extension.py); tlsscan itself
+    # attaches nothing
+    extensions: dict[str, Extension] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -675,7 +670,7 @@ class Scanner:
         out = CertCheck(trust_store=self.cafile or "system CA store")
         failure = None
         try:
-            der = self._handshake(_permissive_context())
+            der = self._handshake(permissive_context())
         except (OSError, ValueError) as e:
             der, failure = None, f"the TLS handshake failed: {clean_server_text(str(e))}"
             hello = self._raw_certificate(legacy_version) if legacy_version else None
@@ -708,7 +703,7 @@ class Scanner:
     def _verify_chain(self, out: CertCheck, der: bytes) -> None:
         """Second handshake of check_certificate: verify the chain of `der` and, if it
         verifies, read its intermediate certificates."""
-        ctx = _permissive_context()
+        ctx = permissive_context()
         ctx.verify_mode = ssl.CERT_REQUIRED
         try:
             if self.cafile:

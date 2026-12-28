@@ -3,7 +3,7 @@ import contextlib
 import io
 import unittest
 
-from tlsscan.cli import NOT_IN_ALL, TESTS, build_parser, parse_tests, sections_for
+from tlsscan.cli import TESTS, build_parser, parse_tests, sections_for
 from tlsscan.scanner import SECTIONS
 
 
@@ -18,15 +18,7 @@ class TestsOptionTests(unittest.TestCase):
 
     def test_all_means_every_section(self):
         self.assertEqual(sections_for(parse_tests("all")), set(SECTIONS))
-        self.assertEqual(sections_for(set(TESTS) - NOT_IN_ALL), set(SECTIONS))
-
-    def test_prod_setup_is_not_part_of_all(self):
-        """It needs --product and contacts more of the host: only when named."""
-        self.assertNotIn("prodsetup", sections_for(parse_tests("all")))
-        both = parse_tests("all,prod-setup")
-        self.assertTrue(both.everything)
-        self.assertEqual(sections_for(both), set(SECTIONS) | {"prodsetup"})
-        self.assertEqual(sections_for(parse_tests("prod-setup")), {"prodsetup", "certs"})
+        self.assertEqual(sections_for(set(TESTS)), set(SECTIONS))
 
     def test_ciphers_implies_versions(self):
         self.assertEqual(sections_for({"ciphers"}), {"versions", "ciphers"})
@@ -47,7 +39,7 @@ class TestsOptionTests(unittest.TestCase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
             build_parser().parse_args(["example.com", "--tests", "nope"])
-        self.assertIn("choose from versions, ciphers, pqc, http, certs, prod-setup or all", err.getvalue())
+        self.assertIn("choose from versions, ciphers, pqc, http, certs or all", err.getvalue())
 
 
 class ExitCodeTests(unittest.TestCase):
@@ -223,8 +215,7 @@ class HelpAndSuggestionTests(unittest.TestCase):
         from tlsscan.cli import tests_checking
         from tlsscan.findings import FINDING_SECTIONS
         for fid in FINDING_SECTIONS:
-            # or read from a copy of deployment.toml with --config
-            self.assertTrue(tests_checking(fid) or "config" in FINDING_SECTIONS[fid], fid)
+            self.assertTrue(tests_checking(fid), fid)
         self.assertEqual(tests_checking("hsts"), ["http"])
         self.assertEqual(tests_checking("pqc"), ["pqc"])
 

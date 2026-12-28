@@ -1,4 +1,4 @@
-"""What a single scan and a fleet run (tlsscan --inventory) share: reading the
+"""What a single scan and a fleet run (prodscan --inventory) share: reading the
 production-setup inputs (the product's checklist, the attestations, the copy of
 deployment.toml, earlier reports) before anything is sent, scanning one target
 with the production-setup probes, and the exit code of a result."""
@@ -9,7 +9,11 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 
-from .compare import CompareError, load_baseline
+from tlsscan.compare import CompareError, load_baseline
+from tlsscan.findings import Finding, Severity, unknowns, verdict
+from tlsscan.kb import Selection
+from tlsscan.scanner import SECTIONS, Scanner, ScanResult
+
 from .completion import (
     AttestationError,
     Completion,
@@ -21,13 +25,16 @@ from .completion import (
     load_attestations,
 )
 from .configreview import ConfigReview, review
-from .findings import Finding, Severity, unknowns, verdict
-from .kb import KnowledgeBase, ProdCheck, ProdProfile, Product, Selection
+from .extension import attach
+from .findings import CONFIG, NAME, PRODSETUP
+from .kb import ProdCheck, ProdKB, ProdProfile, Product
 from .prodsetup import ProdProber, port_offset
-from .scanner import EXTRA_SECTIONS, Scanner, ScanResult
 
 EXIT_OK, EXIT_COULD, EXIT_MUST, EXIT_ERROR = 0, 1, 2, 3
 DEPLOYMENTS = ("vm", "k8s")
+# The sections every scan of a target runs, whatever TLS tests are picked: the
+# probes, and the certificate checks the default-keystore check relies on
+ALWAYS_SECTIONS = {PRODSETUP, "certs"}
 
 ProgressFn = Callable[[str], None]
 
@@ -43,12 +50,6 @@ class ProbeOptions:
     port_offset: int | None = None
     offset_from: str = "--port-offset"   # where port_offset came from
     try_credentials: bool = False
-
-
-def checklist_products(kb: KnowledgeBase) -> list[str]:
-    """The products that have a production-setup checklist."""
-    return sorted(p.id for p in kb.products.values()
-                  if p.kind == "product" and kb.prod_profile(p.id) and kb.prod_checks(p.id))
 
 
 @dataclass
@@ -88,36 +89,43 @@ class ProdSetup:
                opts: ProbeOptions, *, timeout: float, workers: int,
                progress: ProgressFn | None = None, with_config: bool = True) -> None:
         """Add the configuration review and the network probes to a scan's result."""
+        ext = attach(result)
         if with_config and self.config is not None:
-            result.config = self.config
-            result.sections.add("config")
-        if "prodsetup" in sections:
+            ext.config = self.config
+            result.sections.add(CONFIG)
+        if PRODSETUP in sections:
             offset, offset_from = self.offset(opts)
             prober = ProdProber(scanner.host, scanner.ip, scanner.port, sni=scanner.sni,
                                 timeout=timeout, workers=workers, progress=progress)
-            result.prod = prober.run(self.profile, offset=offset, offset_from=offset_from,
+            ext.prod = prober.run(self.profile, offset=offset, offset_from=offset_from,
                                      outside=opts.outside, try_credentials=opts.try_credentials)
-            result.sections.add("prodsetup")
+            result.sections.add(PRODSETUP)
             result.finished = datetime.now(UTC)
 
     def evidence_of(self, result: ScanResult, findings: list[Finding],
                     selection: Selection | None) -> Evidence:
         component = (selection.components[0].id
                      if selection is not None and len(selection.components) == 1 else None)
-        na = (result.config.not_applicable
-              if result.config is not None and not result.config.error else set())
+        ext = result.extensions.get(NAME)
+        cfg = ext.config if ext is not None else None
+        prod = ext.prod if ext is not None else None
+        na = cfg.not_applicable if cfg is not None and not cfg.error else set()
         return evidence_from_scan(findings, component, result.sections, not_applicable=na,
-                                  outside=result.prod is not None and result.prod.outside)
+                                  outside=prod is not None and prod.outside)
 
-    def complete(self, evidence: Iterable[Evidence]) -> Completion:
-        """The completion report from these scans, plus the earlier reports."""
+    def complete(self, evidence: Iterable[Evidence],
+                 results: Iterable[ScanResult] = ()) -> Completion:
+        """The completion report from these scans, plus the earlier reports. The
+        reports of `results` show it."""
         comp = completion(self.product, self.checks, self.profile.guidelines,
                           [*evidence, *self.evidence], self.attestations)
         comp.deployment = self.deployment
+        for r in results:
+            attach(r).completion = comp
         return comp
 
 
-def load_prod_setup(kb: KnowledgeBase, product: str, *, config: str | None = None,
+def load_prod_setup(kb: ProdKB, product: str, *, config: str | None = None,
                     attest: str | None = None, with_reports: Iterable[str] = (),
                     deployment: str | None = None, max_age_days: int | None = None,
                     today: date | None = None) -> ProdSetup:
@@ -127,9 +135,9 @@ def load_prod_setup(kb: KnowledgeBase, product: str, *, config: str | None = Non
     p = kb.products.get(pid)
     profile = kb.prod_profile(pid) if p is not None else None
     checks = kb.prod_checks(pid) if p is not None else []
-    if p is None or profile is None or not checks:
+    if p is None or p.kind != "product" or profile is None or not checks:
         raise RunError(f"--product {pid}: no production-setup checklist for this product "
-                       f"(products that have one: {', '.join(checklist_products(kb))})")
+                       f"(products that have one: {', '.join(kb.checklist_products())})")
     prod = ProdSetup(p, profile, checks, deployment=deployment)
     if attest:
         try:
@@ -167,7 +175,7 @@ def scan(scanner: Scanner, sections: set[str], prod: ProdSetup | None = None,
          progress: ProgressFn | None = None, with_config: bool = True) -> ScanResult:
     """Scan one target: the TLS sections, then the production-setup probes and the
     configuration review. Raises ScanError."""
-    result = scanner.scan(sorted(sections - set(EXTRA_SECTIONS)))
+    result = scanner.scan(sorted(sections & set(SECTIONS)))
     if prod is not None:
         prod.add_to(result, scanner, sections, opts or ProbeOptions(), timeout=timeout,
                     workers=workers, progress=progress, with_config=with_config)
@@ -176,7 +184,7 @@ def scan(scanner: Scanner, sections: set[str], prod: ProdSetup | None = None,
 
 def offline_result(host: str = "") -> ScanResult:
     """The result of a run with no scan: a configuration review, attestations and
-    earlier reports only."""
+    earlier reports only. tlsscan reports it as an "offline review"."""
     now = datetime.now(UTC)
     return ScanResult(host=host, port=0, ip="", sni=None, sections=set(), started=now,
                       finished=now, scheme="")

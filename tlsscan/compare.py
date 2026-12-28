@@ -27,16 +27,17 @@ from typing import TYPE_CHECKING
 from .findings import (
     CERT_FINDING_IDS,
     FINDING_INPUTS,
-    FINDING_SECTIONS,
     RESCOPED_FINDING_IDS,
     Finding,
     Severity,
+    finding_sections,
     judged_with_less,
 )
 from .scanner import ScanResult
+from .text import clean_server_text
 
 if TYPE_CHECKING:
-    from .completion import Completion
+    from .extension import ExtensionChanges
 
 _RANK = {"green": 0, "orange": 1, "red": 2}
 
@@ -57,20 +58,6 @@ class Change:
 
 
 @dataclass
-class CheckChange:
-    """A production-setup check whose status changed since the baseline."""
-    id: str
-    title: str
-    before: str | None  # status in the baseline, None if it had no such check
-    after: str
-    kind: str           # "progress", "regress" or "changed"
-
-    def to_dict(self) -> dict:
-        return {"id": self.id, "title": self.title, "before": self.before,
-                "after": self.after, "kind": self.kind}
-
-
-@dataclass
 class Comparison:
     baseline: str
     baseline_scanned: str | None
@@ -83,16 +70,16 @@ class Comparison:
     # red/orange now, from a check the baseline did not run (its test was not
     # selected, the tlsscan that wrote it did not have it, or it had no result)
     new_checks: list[Change] = field(default_factory=list)
-    # Production setup: checks whose status changed (None: no completion report now)
-    prod_checks: list[CheckChange] | None = None
+    # The extensions' parts of the comparison (see extension.py), by extension name
+    extensions: dict[str, ExtensionChanges] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         out = {"baseline": self.baseline, "baseline_scanned": self.baseline_scanned,
                "warnings": self.warnings}
         for name in ("fixed", "improved", "unchanged", "worse", "not_rechecked", "new_checks"):
             out[name] = [c.to_dict() for c in getattr(self, name)]
-        out["prod_checks"] = ([c.to_dict() for c in self.prod_checks]
-                              if self.prod_checks is not None else None)
+        for changes in self.extensions.values():
+            out.update(changes.to_dict())
         return out
 
 
@@ -109,19 +96,26 @@ def load_baseline(path: str | Path) -> dict:
 
 
 def compare(baseline: dict, path: str | Path, r: ScanResult,
-            findings: list[Finding], comp: Completion | None = None) -> Comparison:
-    cmp = Comparison(str(path), baseline.get("started"))
-    if comp is not None:
-        cmp.prod_checks = compare_checks(baseline, comp, cmp.warnings)
+            findings: list[Finding]) -> Comparison:
+    # The baseline is a file the user passes in, which may have been edited by hand:
+    # every value of it that a report prints is cleaned like server text (_shown).
+    started = baseline.get("started")
+    cmp = Comparison(str(path), None if started is None else _shown(started))
+    for name, ext in r.extensions.items():
+        changes = ext.compare(baseline, cmp.warnings)
+        if changes is not None:
+            cmp.extensions[name] = changes
     target = baseline.get("target") or {}
     if (target.get("host"), target.get("port")) != (r.host, r.port):
         cmp.warnings.append(
-            f"baseline is for {target.get('host')}:{target.get('port')}, "
+            f"baseline is for {_shown(target.get('host'))}:{_shown(target.get('port'))}, "
             f"this scan is for {r.host}:{r.port}")
     if target.get("scheme") not in (None, r.scheme):  # older reports have no scheme
-        cmp.warnings.append(f"baseline scanned {target['scheme']}://, this scan {r.scheme}://")
-    before = {f["id"]: f for f in baseline["findings"]
-              if isinstance(f, dict) and f.get("severity") in _RANK}
+        cmp.warnings.append(f"baseline scanned {_shown(target['scheme'])}://, "
+                            f"this scan {r.scheme}://")
+    before = {_shown(f["id"]): f for f in baseline["findings"]
+              if isinstance(f, dict) and isinstance(f.get("id"), str)
+              and f.get("severity") in _RANK}
     now = {f.id: f for f in findings}
     reached = _reached_tls(baseline)
     if not reached:
@@ -129,14 +123,15 @@ def compare(baseline: dict, path: str | Path, r: ScanResult,
             "the baseline scan reached no TLS handshake (the server was down, or did not "
             "speak TLS then), so it checked nothing: no finding of this scan counts as worse")
 
-    checked = _checked_by(baseline, r.sections) if reached else (lambda _fid: False)
+    checked = (_checked_by(baseline, r.sections, finding_sections(r)) if reached
+               else (lambda _fid: False))
     for fid, old in before.items():
         new = now.get(fid)
         b = old["severity"]
         a = new.severity.colour if new else None
         if fid == "no-tls" and new is None and any(r.protocols.values()):
             a = "green"  # every scan evaluates no-tls: absent now means TLS works
-        title = new.title if new else old.get("title", fid)
+        title = new.title if new else _shown(old.get("title", fid))
         if fid == "no-tls" and a == "green":
             title = "TLS handshake possible"
         change = Change(fid, title, b, a)
@@ -144,7 +139,7 @@ def compare(baseline: dict, path: str | Path, r: ScanResult,
                 _fix_unseen(fid, baseline, r, b) or not _inputs_rechecked(fid, baseline, r)):
             # What may have caused it (CA certificates, or a test) went unchecked.
             a = change.after = None
-            change.title = old.get("title", fid)
+            change.title = _shown(old.get("title", fid))
         if a is None:
             if b != "green":
                 cmp.not_rechecked.append(change)
@@ -163,7 +158,7 @@ def compare(baseline: dict, path: str | Path, r: ScanResult,
                 cmp.unchanged.append(change)
                 continue
             # Same colour, but only through what the baseline could not see.
-            old_part = Change(fid, old.get("title", fid), b, then)
+            old_part = Change(fid, _shown(old.get("title", fid)), b, then)
             if not _inputs_rechecked(fid, baseline, r):
                 old_part.after = None
                 cmp.not_rechecked.append(old_part)
@@ -180,6 +175,11 @@ def compare(baseline: dict, path: str | Path, r: ScanResult,
                 was_checked = not _seen_only_now(fid, baseline, r, "green")
             (cmp.worse if was_checked else cmp.new_checks).append(change)
     return cmp
+
+
+def _shown(value: object) -> str:
+    """A value of the baseline, made safe to print (see text.clean_server_text)."""
+    return clean_server_text(str(value))
 
 
 # Findings that also judge the CA certificates of the chain, when they were checked.
@@ -276,7 +276,7 @@ def _strings(value) -> set[str] | None:
     return {x for x in value if isinstance(x, str)}
 
 
-def _checked_by(baseline: dict, now_sections: set[str]):
+def _checked_by(baseline: dict, now_sections: set[str], sections: dict[str, set[str]]):
     """Whether the baseline evaluated a finding id: the tlsscan that wrote it had
     the check (`checks`), its test ran (`sections`) and did not end in an unknown,
     and, for a finding built from several sections, all of them that ran now ran
@@ -294,49 +294,8 @@ def _checked_by(baseline: dict, now_sections: set[str]):
         had_check = fid in known if known is not None else fid not in ADDED_WITH_CHECKS_LIST
         if not had_check:
             return False  # the tlsscan that wrote the baseline could not evaluate it
-        needs = FINDING_SECTIONS.get(fid)
+        needs = sections.get(fid)
         if ran is None or needs is None:
             return True  # nothing says it was not checked
         return bool(needs & ran) and FINDING_INPUTS.get(fid, set()) & now_sections <= ran
     return checked
-
-
-# Production-setup check statuses, from least to most done. A check that went up
-# made progress; down, it regressed.
-_DONE_RANK = {"failed": 0, "to-do": 1, "attested": 2, "verified-attested": 3, "verified": 3,
-              "not-applicable": 3}
-
-
-def compare_checks(baseline: dict, comp: Completion, warnings: list[str]) -> list[CheckChange]:
-    """The production-setup checks whose status differs from the baseline's
-    prod_setup.checks. A check the baseline did not have counts as changed."""
-    prod = baseline.get("prod_setup")
-    if not isinstance(prod, dict) or not isinstance(prod.get("checks"), list):
-        warnings.append("the baseline has no production-setup report: check statuses "
-                        "are not compared")
-        return []
-    if prod.get("product") != comp.product_id:
-        warnings.append(f"the baseline's production-setup report is for "
-                        f"{prod.get('product')}, not {comp.product_id}: check statuses "
-                        "are not compared")
-        return []
-    before = {c["id"]: c.get("status") for c in prod["checks"]
-              if isinstance(c, dict) and isinstance(c.get("id"), str)
-              and c.get("status") in _DONE_RANK}
-    out = []
-    for cs in comp.checks:
-        then, now = before.get(cs.check.id), cs.status
-        if then == now:
-            continue
-        if then is None:
-            kind = "changed"
-        elif _DONE_RANK[now] > _DONE_RANK[then]:
-            kind = "progress"
-        elif _DONE_RANK[now] < _DONE_RANK[then]:
-            kind = "regress"
-        else:
-            kind = "changed"
-        out.append(CheckChange(cs.check.id, cs.check.title, then, now, kind))
-    order = {"regress": 0, "changed": 1, "progress": 2}
-    out.sort(key=lambda c: order[c.kind])
-    return out

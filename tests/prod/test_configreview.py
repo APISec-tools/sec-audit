@@ -6,16 +6,16 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tlsscan import configreview
-from tlsscan.configreview import (
+from prodscan import configreview
+from prodscan.configreview import (
     IS_SHIPPED_ENCRYPTION_KEY,
     SHIPPED_APP_HASH,
     flatten,
     jdbc_tls,
     review,
 )
-from tlsscan.findings import PROD_FINDING_IDS
-from tlsscan.kb import BUILTIN_DIR, KnowledgeBase
+from prodscan.findings import PROD_FINDING_IDS
+from prodscan.kb import BUILTIN_DIR, ProdKB
 
 # The shape of the files the products ship (values as in their default.json)
 APIM_SHIPPED = """
@@ -305,6 +305,8 @@ class ShippedAndHardenedTests(ReviewTestCase):
         self.assertEqual({w for _, _, w in self.issues(r, "prod-plaintext-secrets")}, {
             "super_admin.password", "database.apim_db.password", "database.shared_db.password",
             "keystore.tls.password", "keystore.tls.key_password"})  # not the ${...} references
+        # A secret in plain text is red: anyone with the file, a backup or a copy has it
+        self.assertEqual({s for _, s, _ in self.issues(r, "prod-plaintext-secrets")}, {"red"})
         self.assertEqual(r.evaluated, APIM_IDS - {"prod-userstore-read-only", "prod-wsdl-secret"})
         self.assertEqual(r.not_applicable, {"prod-userstore-read-only"})
         self.assertTrue(any("url_generation_secret is not set" in n for n in r.notes))
@@ -350,7 +352,7 @@ class ShippedAndHardenedTests(ReviewTestCase):
         self.assertEqual(r.offset, 1)
 
     def test_every_finding_a_rule_set_reaches_is_verified_by_a_check(self):
-        kb = KnowledgeBase.load(dirs=[BUILTIN_DIR])
+        kb = ProdKB.load(dirs=[BUILTIN_DIR])
         for pid, shipped, hardened in (("wso2-apim", APIM_SHIPPED, APIM_HARDENED),
                                        ("wso2-is", IS_SHIPPED, IS_HARDENED)):
             with self.subTest(pid):
@@ -452,8 +454,8 @@ class SecretsTests(ReviewTestCase):
             admin_password = "[not yet encrypted]"
             keystore_password = "SGVsbG8gZW5jcnlwdGVk"
             """)
-        self.assertEqual({w for _, _, w in self.issues(r, "prod-plaintext-secrets")},
-                         {"secrets.admin_password"})
+        self.assertEqual(self.issues(r, "prod-plaintext-secrets"),
+                         {("prod-plaintext-secrets", "red", "secrets.admin_password")})
 
     def test_references_and_non_secrets_are_not_plain_text_secrets(self):
         r = self.review("""

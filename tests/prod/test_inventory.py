@@ -13,11 +13,11 @@ from datetime import date
 from pathlib import Path
 from unittest import mock
 
-from tests.test_configreview import APIM_SHIPPED
-from tlsscan.inventory import TEMPLATE, InventoryError, load_inventory, sections_of
-from tlsscan.kb import KnowledgeBase
+from tests.prod.test_configreview import APIM_SHIPPED
+from prodscan.inventory import TEMPLATE, InventoryError, load_inventory, sections_of
+from prodscan.kb import ProdKB
 
-KB = KnowledgeBase.load([])
+KB = ProdKB.load()
 
 
 @contextlib.contextmanager
@@ -74,11 +74,12 @@ class TemplateTests(unittest.TestCase):
         d = Dir(self)
         tomllib.loads(TEMPLATE)
         inv = load(d, TEMPLATE)
-        self.assertEqual([s.name for s in inv.systems], ["apim-prod", "public-site"])
-        apim = inv.systems[0]
+        self.assertEqual([s.name for s in inv.systems], ["apim-prod", "is-staging"])
+        apim, is_ = inv.systems
         self.assertEqual([t.report for t in apim.targets],
                          ["apim-prod-management", "apim-prod-gateway"])
-        self.assertIn("prod-setup", apim.tests)
+        self.assertLessEqual({"prodsetup", "certs", "ciphers"}, apim.sections)
+        self.assertEqual(is_.sections, {"prodsetup", "certs"})
         self.assertEqual(inv.runs_dir, d.path / "reports")
 
 
@@ -110,6 +111,7 @@ class ValidationTests(unittest.TestCase):
 
             [[systems]]
             name = "d"
+            product = "wso2-is"
             report = "../d"
             targets = ["https://d.test"]
             """)
@@ -118,10 +120,11 @@ class ValidationTests(unittest.TestCase):
                          "needs \"json\" in 'formats'",
                          "unknown key 'timout' (did you mean timeout?)",
                          "'api_token': an inventory holds no secrets",
-                         "unknown product 'wso2-apimm' (did you mean wso2-apim?)",
+                         "unknown product 'wso2-apimm': products with a production checklist "
+                         "are wso2-apim, wso2-is (did you mean wso2-apim?)",
+                         "systems[1] (a): 'product' is required (wso2-apim, wso2-is)",
                          "system 'a' is defined twice",
                          "ftp",
-                         "'component' needs the system's 'product'",
                          "config: ",
                          "'password': an inventory holds no secrets",
                          "nope",
@@ -129,45 +132,53 @@ class ValidationTests(unittest.TestCase):
             self.assertIn(expected, text)
         self.assertNotIn("secret value", text)
 
-    def test_prod_setup_needs_a_product_and_https(self):
+    def test_every_system_needs_a_product_and_https(self):
         d = Dir(self)
         errors = "\n".join(problems(d, """
             [[systems]]
             name = "a"
-            tests = ["prod-setup"]
             outside = true
             targets = ["https://a.test"]
 
             [[systems]]
             name = "b"
             product = "wso2-apim"
-            tests = "prod-setup"
+            tests = ["all", "prod-setup"]
             targets = ["imaps://b.test"]
 
             [[systems]]
             name = "c"
-            outside = true
+            product = "nginx"
             targets = ["https://c.test"]
             """))
-        self.assertIn("systems[0] (a): tests = prod-setup: needs 'product'", errors)
-        self.assertIn("does not carry HTTP", errors)
-        self.assertIn("systems[2] (c): 'outside': only with the prod-setup test", errors)
+        self.assertIn("systems[0] (a): 'product' is required (wso2-apim, wso2-is)", errors)
+        self.assertIn("systems[1] (b): 'tests': prod-setup is not a test to list", errors)
+        self.assertIn("systems[1] (b) targets[0]: imaps:// does not carry HTTP", errors)
+        # A product of tlsscan's knowledge base, but with no production checklist
+        self.assertIn("systems[2] (c): unknown product 'nginx': products with a production "
+                      "checklist are", errors)
 
     def test_report_paths_must_not_collide(self):
         d = Dir(self)
         errors = "\n".join(problems(d, """
+            [defaults]
+            tests = ["certs"]
+
             [[systems]]
             name = "a"
+            product = "wso2-is"
             report = "same"
             targets = ["https://a.test"]
 
             [[systems]]
             name = "b"
+            product = "wso2-is"
             report = "SAME"
             targets = ["https://b.test"]
 
             [[systems]]
             name = "summary"
+            product = "wso2-is"
             targets = ["https://c.test"]
             """))
         self.assertIn("is also the report of a https://a.test", errors)
@@ -202,7 +213,7 @@ class SettingsTests(unittest.TestCase):
         d.write("copies/apim/deployment.toml", APIM_SHIPPED)
         inv = load(d, """
             [defaults]
-            tests = ["all", "prod-setup"]
+            tests = ["all"]
             timeout = 9
             deployment = "k8s"
             parallel = 3
@@ -217,7 +228,8 @@ class SettingsTests(unittest.TestCase):
 
             [[systems]]
             name = "site"
-            tests = "versions,certs"
+            product = "wso2-is"
+            tests = "versions"
             timeout = 2
             deployment = "vm"
             targets = ["https://www.test"]
@@ -229,7 +241,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual((apim.timeout, apim.deployment), (9.0, "k8s"))
         self.assertEqual(apim.prod.deployment, "k8s")
         self.assertEqual((site.timeout, site.deployment), (2.0, "vm"))
-        self.assertEqual(site.sections, {"versions", "certs"})
+        # The probes and the certificate checks always run
+        self.assertEqual(site.sections, {"versions", "certs", "prodsetup"})
         # The probes run once per host: on its first target
         self.assertIn("prodsetup", sections_of(apim, apim.targets[0]))
         self.assertNotIn("prodsetup", sections_of(apim, apim.targets[1]))
@@ -259,10 +272,12 @@ class SettingsTests(unittest.TestCase):
         inv = load(d, """
             [[systems]]
             name = "a"
+            product = "wso2-is"
             tags = ["prod", "eu"]
             targets = ["https://a.test"]
             [[systems]]
             name = "b"
+            product = "wso2-is"
             tags = ["prod"]
             targets = ["https://b.test"]
             """)
@@ -278,7 +293,8 @@ class SettingsTests(unittest.TestCase):
     def test_run_dir_name(self):
         from datetime import UTC, datetime
         d = Dir(self)
-        inv = load(d, '[[systems]]\nname = "a"\ntargets = ["https://a.test"]\n')
+        inv = load(d, '[[systems]]\nname = "a"\nproduct = "wso2-is"\n'
+                      'targets = ["https://a.test"]\n')
         when = datetime(2026, 12, 26, 15, 9, 0, tzinfo=UTC)
         self.assertEqual(inv.run_dir(when), d.path / "reports" / "2026-12-26T150900Z")
         self.assertEqual(date(2026, 12, 26), when.date())

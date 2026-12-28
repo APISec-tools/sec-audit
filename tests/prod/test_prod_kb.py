@@ -1,13 +1,16 @@
-"""The production-setup part of the knowledge base: [prod_setup] profiles and
-[[prod_checks]] catalogues, built in and user-supplied."""
+"""prodscan's knowledge base: [prod_setup] profiles, [[prod_checks]] catalogues and
+the prod-* fixes, built in and user-supplied, on top of tlsscan's products."""
 
 import tempfile
 import textwrap
 import unittest
 from pathlib import Path
 
-from tlsscan.findings import FINDING_IDS, PROD_FINDING_IDS
-from tlsscan.kb import BUILTIN_DIR, PROD_SECTIONS, KnowledgeBase
+from prodscan.findings import PROD_FINDING_IDS
+from prodscan.kb import BUILTIN_DIR, PROD_SECTIONS, ProdKB
+from tlsscan.findings import FINDING_IDS, Finding, Severity
+from tlsscan.kb import BUILTIN_DIR as TLS_BUILTIN_DIR
+from tlsscan.kb import KnowledgeBase, annotate
 
 PROD_PRODUCTS = ("wso2-apim", "wso2-is")
 
@@ -75,16 +78,16 @@ source = "https://example.test/base#failover"
 manual = "Two nodes."
 """
 
+# The tlsscan products the test files name: prodscan takes their names and components
+TLS_PRODUCTS = {"child": 'name = "Child product"\n\n[[components]]\nid = "gateway"\n'
+                         'name = "Gateway"\nports = [8243]\n',
+                "x": 'name = "X"\n', "a": 'name = "A"\n', "b": 'name = "B"\n',
+                "c": 'name = "C"\n'}
+
 CHILD = """
 [product]
 id = "child"
-name = "Child product"
 extends = ["base"]
-
-[[components]]
-id = "gateway"
-name = "Gateway"
-ports = [8243]
 
 [prod_setup]
 guidelines = ["https://example.test/child-guidelines"]
@@ -134,7 +137,7 @@ source = "https://example.test/child#keystores"
 class BuiltinProdCatalogueTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.kb = KnowledgeBase.load(dirs=[BUILTIN_DIR])
+        cls.kb = ProdKB.load(dirs=[BUILTIN_DIR])
 
     def test_builtin_files_validate(self):
         self.assertEqual(self.kb.errors, [])
@@ -149,7 +152,29 @@ class BuiltinProdCatalogueTests(unittest.TestCase):
         used = {fid for pid in PROD_PRODUCTS
                 for c in self.kb.prod_checks(pid) for fid in c.verified_by}
         self.assertEqual(used & PROD_FINDING_IDS, PROD_FINDING_IDS)
-        self.assertLessEqual(PROD_FINDING_IDS, FINDING_IDS)
+        self.assertEqual(PROD_FINDING_IDS & FINDING_IDS, set())  # tlsscan has none of them
+
+    def test_every_file_names_a_tlsscan_product_or_is_a_stack(self):
+        tls = KnowledgeBase.load(dirs=[TLS_BUILTIN_DIR])
+        for p in self.kb.products.values():
+            with self.subTest(p.id):
+                if p.kind == "stack":
+                    self.assertIsNone(p.tls)
+                    self.assertEqual(p.fixes, [])
+                else:
+                    self.assertEqual(tls.products[p.id].kind, "product")
+                    self.assertEqual(p.name, tls.products[p.id].name)
+
+    def test_prod_fixes_join_the_tlsscan_products(self):
+        """annotate() and the reports' fix numbering see the prod-* fixes."""
+        for pid in PROD_PRODUCTS:
+            with self.subTest(pid):
+                sel = self.kb.select(pid, 9443)
+                f = Finding("prod-tryit" if pid == "wso2-apim" else "prod-sensitive-query",
+                            Severity.MUST, "t")
+                annotate([f], self.kb.tls, sel)
+                self.assertTrue(f.product_fixes)
+                self.assertTrue(all(fx.product_id == pid for fx in f.product_fixes))
 
     def test_every_prod_finding_a_product_measures_has_a_fix(self):
         for pid in PROD_PRODUCTS:
@@ -238,13 +263,18 @@ class BuiltinProdCatalogueTests(unittest.TestCase):
 class ProdLoaderTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.dir = Path(self.tmp.name)
+        self.dir = Path(self.tmp.name) / "prodscan"
+        self.tls_dir = Path(self.tmp.name) / "tlsscan"
+        self.dir.mkdir()
+        self.tls_dir.mkdir()
+        for pid, rest in TLS_PRODUCTS.items():
+            write(self.tls_dir, f"{pid}.toml", f'[product]\nid = "{pid}"\n{rest}')
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def load(self):
-        return KnowledgeBase.load(dirs=[self.dir])
+        return ProdKB.load(dirs=[self.dir], tls=KnowledgeBase.load(dirs=[self.tls_dir]))
 
     def errors(self) -> str:
         return "\n".join(self.load().errors)
@@ -284,11 +314,113 @@ class ProdLoaderTests(unittest.TestCase):
 
     def test_coverage_gap_for_a_measured_prod_finding(self):
         write(self.dir, "base.toml", BASE)
-        write(self.dir, "child.toml", CHILD.replace('findings = ["prod-default-keystore"]',
-                                                    'findings = ["cbc"]'))
+        write(self.dir, "child.toml", CHILD[:CHILD.index("[[fixes]]")])
         kb = self.load()
+        self.assertEqual(kb.errors, [])
         self.assertEqual(kb.prod_coverage_gaps("child"), {"prod-default-keystore"})
-        self.assertEqual(kb.coverage_gaps("child") & {"prod-default-keystore"}, set())
+        self.assertEqual(kb.tls.coverage_gaps("child") & PROD_FINDING_IDS, set())
+
+    def test_coverage_follows_the_chain_reports_use(self):
+        """Fixes reach a report along tlsscan's extends, not prodscan's: a prodscan file
+        that extends another product inherits its checks but not its fixes."""
+        write(self.tls_dir, "mine.toml", '[product]\nid = "mine"\nname = "Mine"\nextends = ["x"]\n')
+        write(self.dir, "base.toml", BASE)
+        write(self.dir, "child.toml", CHILD)
+        write(self.dir, "mine.toml", '[product]\nid = "mine"\nextends = ["child"]\n')
+        kb = self.load()
+        self.assertEqual(kb.errors, [])
+        self.assertIn("keystores", {c.id for c in kb.prod_checks("mine")})
+        sel = kb.select("mine", 9443)
+        self.assertEqual(kb.tls.fixes_for(sel, "prod-default-keystore"), [])
+        self.assertEqual(kb.prod_coverage_gaps("mine"), {"prod-default-keystore"})
+        # Once tlsscan's product extends the one holding the fix, reports show it
+        write(self.tls_dir, "mine.toml", '[product]\nid = "mine"\nname = "Mine"\nextends = ["child"]\n')
+        kb = self.load()
+        sel = kb.select("mine", 9443)
+        self.assertEqual([fx.id for fx in kb.tls.fixes_for(sel, "prod-default-keystore")],
+                         ["child-keystores"])
+        self.assertEqual(kb.prod_coverage_gaps("mine"), set())
+
+    def test_name_and_components_come_from_tlsscan(self):
+        write(self.dir, "base.toml", BASE)
+        write(self.dir, "child.toml", CHILD)
+        kb = self.load()
+        child = kb.products["child"]
+        self.assertEqual(child.name, "Child product")
+        self.assertEqual([c.id for c in child.components], ["gateway"])
+        fx = kb.tls.products["child"].fixes[-1]
+        self.assertEqual((fx.id, fx.product_name), ("child-keystores", "Child product"))
+
+    def test_product_must_be_a_tlsscan_product(self):
+        write(self.dir, "y.toml", """
+            [product]
+            id = "chlid"
+
+            [[components]]
+            id = "gateway"
+            """)
+        errors = self.errors()
+        self.assertIn("'chlid' is not a product of tlsscan's knowledge base (did you mean "
+                      "'child'?)", errors)
+        self.assertIn("unknown table 'components' (product details belong in tlsscan's", errors)
+
+    def test_a_stack_has_a_name_and_no_fixes(self):
+        write(self.dir, "s.toml", """
+            [product]
+            id = "s"
+            kind = "stack"
+
+            [[fixes]]
+            id = "f"
+            findings = ["prod-tryit"]
+            title = "T"
+            steps = "S"
+            source = "https://example.test/s"
+            """)
+        self.assertIn("'name' is required for a stack", self.errors())
+        write(self.dir, "s.toml", """
+            [product]
+            id = "s"
+            kind = "stack"
+            name = "S"
+
+            [[fixes]]
+            id = "f"
+            findings = ["prod-tryit"]
+            title = "T"
+            steps = "S"
+            source = "https://example.test/s"
+            """)
+        self.assertIn("a stack holds no [[fixes]]", self.errors())
+
+    def test_a_fix_id_tlsscan_has_is_refused(self):
+        (self.tls_dir / "x.toml").write_text(textwrap.dedent("""
+            [product]
+            id = "x"
+            name = "X"
+
+            [[fixes]]
+            id = "f"
+            findings = ["cbc"]
+            title = "T"
+            steps = "S"
+            source = "https://example.test/x"
+            """), encoding="utf-8")
+        write(self.dir, "x.toml", """
+            [product]
+            id = "x"
+
+            [[fixes]]
+            id = "f"
+            findings = ["prod-tryit"]
+            title = "T"
+            steps = "S"
+            source = "https://example.test/x"
+            """)
+        kb = self.load()
+        self.assertIn("fixes (f): tlsscan's knowledge base already has a fix of this id",
+                      "\n".join(kb.errors))
+        self.assertEqual([fx.id for fx in kb.tls.products["x"].fixes], ["f"])
 
     def test_incomplete_and_inconsistent_checks(self):
         write(self.dir, "base.toml", BASE)
@@ -339,7 +471,7 @@ class ProdLoaderTests(unittest.TestCase):
                          "'section' must be one of runtime, os, network",
                          "did you mean 'prod-default-keystore'",
                          "lists a finding id twice",
-                         "component 'api' is not defined",
+                         "component 'api' is not one of the product's",
                          "unknown key 'colour'",
                          "must be a URL to the guideline"):
             self.assertIn(expected, errors)
@@ -480,7 +612,7 @@ class ProdLoaderTests(unittest.TestCase):
 
             [[fixes]]
             id = "f"
-            findings = ["prod-tryit", "prod-tryyt"]
+            findings = ["prod-tryit", "prod-tryyt", "cbc"]
             title = "T"
             steps = "S"
             source = "https://example.test/x"
@@ -488,6 +620,8 @@ class ProdLoaderTests(unittest.TestCase):
         errors = self.errors()
         self.assertNotIn("unknown finding id 'prod-tryit'", errors)
         self.assertIn("unknown finding id 'prod-tryyt' (did you mean 'prod-tryit'?)", errors)
+        # TLS findings' fixes belong in tlsscan's knowledge base
+        self.assertIn("unknown finding id 'cbc'", errors)
 
 
 if __name__ == "__main__":

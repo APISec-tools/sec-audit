@@ -25,7 +25,7 @@ from tlsscan.scanner import (
     HttpInfo,
     Scanner,
     _no_system_cas,
-    _permissive_context,
+    permissive_context,
     clean_server_text,
     parse_response_head,
     read_intermediates,
@@ -338,13 +338,13 @@ class SecondReviewScannerTests(unittest.TestCase):
     def test_old_servers_without_secure_renegotiation_are_reached(self):
         """OpenSSL 3 refuses servers without RFC 5746 unless told otherwise; every
         handshake tlsscan completes uses this context."""
-        ctx = _permissive_context()
+        ctx = permissive_context()
         self.assertTrue(ctx.options & OP_LEGACY_SERVER_CONNECT)
         if hasattr(ssl, "OP_LEGACY_SERVER_CONNECT"):
             self.assertEqual(OP_LEGACY_SERVER_CONNECT, ssl.OP_LEGACY_SERVER_CONNECT)
 
     def test_no_anonymous_suites_in_completed_handshakes(self):
-        names = [c["name"] for c in _permissive_context().get_ciphers()]
+        names = [c["name"] for c in permissive_context().get_ciphers()]
         self.assertTrue(names)
         self.assertFalse([n for n in names if "ADH" in n or "AECDH" in n or "-anon" in n])
 

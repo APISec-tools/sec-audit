@@ -1,0 +1,66 @@
+"""The extension prodscan attaches to a tlsscan scan result (see tlsscan/extension.py):
+the probes' results and the configuration review its rules read, and the completion
+report its report sections show."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+
+from tlsscan.extension import HtmlContext, TextContext
+from tlsscan.findings import Finding, Unknown
+from tlsscan.scanner import ScanResult
+
+from . import __version__
+from .compare import CheckChanges, compare_checks
+from .completion import Completion
+from .configreview import ConfigReview
+from .findings import NAME, PROD_FINDING_IDS, PROD_FINDING_SECTIONS, PROD_RULES, prod_unknowns
+from .prodsetup import ProdSetupResult
+from .report import CSS, STATUS_LABEL, prod_html, prod_json, prod_text
+
+
+@dataclass
+class ProdSetupExtension:
+    """What prodscan adds to one scan result. `completion` is set after the findings
+    are evaluated (it is built from them); the reports and --compare need it."""
+    prod: ProdSetupResult | None = None      # the network probes ("prodsetup" section)
+    config: ConfigReview | None = None       # the deployment.toml review ("config" section)
+    completion: Completion | None = None
+
+    name: str = NAME
+    tool: tuple[str, str] = ("prodscan", __version__)
+    title: str = "Production setup report"
+    finding_ids: frozenset[str] = PROD_FINDING_IDS
+    finding_sections: dict[str, set[str]] = field(
+        default_factory=lambda: dict(PROD_FINDING_SECTIONS))
+    rules: Sequence = tuple(PROD_RULES)
+    css: str = CSS
+
+    def unknowns(self, r: ScanResult) -> list[Unknown]:
+        return prod_unknowns(r)
+
+    def to_json(self, r: ScanResult, findings: Sequence[Finding]) -> dict | None:
+        return prod_json(self, self.completion) if self.completion is not None else None
+
+    def render_text(self, r: ScanResult, ctx: TextContext) -> None:
+        if self.completion is not None:
+            prod_text(self, self.completion, ctx)
+
+    def render_html(self, r: ScanResult, ctx: HtmlContext) -> None:
+        if self.completion is not None:
+            prod_html(self, self.completion, ctx)
+
+    def compare(self, baseline: dict, warnings: list[str]) -> CheckChanges | None:
+        if self.completion is None:
+            return None
+        return CheckChanges(compare_checks(baseline, self.completion, warnings),
+                            STATUS_LABEL)
+
+
+def attach(r: ScanResult) -> ProdSetupExtension:
+    """The result's prodscan extension, attached on first use."""
+    ext = r.extensions.get(NAME)
+    if ext is None:
+        ext = r.extensions[NAME] = ProdSetupExtension()
+    return ext

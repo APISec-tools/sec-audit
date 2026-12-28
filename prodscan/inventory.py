@@ -1,8 +1,8 @@
 """Fleet inventories: one TOML file that describes the deployments ("systems") to
-audit in one run (tlsscan --inventory). The whole file is checked, and every
+audit in one run (prodscan --inventory). The whole file is checked, and every
 problem listed at once, before anything is sent over the network.
 
-The file holds no secrets: tlsscan refuses keys that look like one, and fetches no
+The file holds no secrets: prodscan refuses keys that look like one, and fetches no
 file itself (no kubectl, ssh or scp). The customer's own job refreshes the copies
 of deployment.toml the file points to."""
 
@@ -16,10 +16,20 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
-from .cli import TESTS, Tests, check_cafile, close_match, parse_tests, sections_for
-from .kb import KBError, KnowledgeBase
-from .runner import DEPLOYMENTS, ProdSetup, RunError, config_age_days, load_prod_setup
-from .target import Target, TargetError, host_name_error, parse_target
+from tlsscan.cli import TESTS, Tests, check_cafile, close_match, parse_tests, sections_for
+from tlsscan.kb import KBError
+from tlsscan.target import Target, TargetError, host_name_error, parse_target
+
+from .findings import PRODSETUP
+from .kb import ProdKB
+from .run import (
+    ALWAYS_SECTIONS,
+    DEPLOYMENTS,
+    ProdSetup,
+    RunError,
+    config_age_days,
+    load_prod_setup,
+)
 
 MAX_FILE_SIZE = 1024 * 1024
 DATE = "{date}"
@@ -70,7 +80,7 @@ class InvTarget:
 @dataclass
 class System:
     name: str
-    product: str | None = None
+    product: str | None = None   # required; None only while the file is being checked
     tags: list[str] = field(default_factory=list)
     deployment: str | None = None
     targets: list[InvTarget] = field(default_factory=list)
@@ -141,7 +151,7 @@ class _Reader:
                 continue
             if _SECRET_KEY.search(key):
                 self.error(f"{key!r}: an inventory holds no secrets (keep them out of this "
-                           "file; tlsscan needs none)")
+                           "file; prodscan needs none)")
             else:
                 hint = close_match(key, allowed)
                 self.error(f"unknown key {key!r}" + (f" (did you mean {hint}?)" if hint else ""))
@@ -183,7 +193,7 @@ def _read_file(path: Path) -> dict:
         raise InventoryError(str(path), [f"not UTF-8 text (byte {e.start})"]) from e
 
 
-def load_inventory(path: str | Path, kb: KnowledgeBase, *, today: date | None = None) -> Inventory:
+def load_inventory(path: str | Path, kb: ProdKB, *, today: date | None = None) -> Inventory:
     """Read and check an inventory. Paths in it are relative to the file. Reads the
     files it names (configuration copies, attestations, CA bundles); sends nothing."""
     p = Path(path)
@@ -249,7 +259,7 @@ def load_inventory(path: str | Path, kb: KnowledgeBase, *, today: date | None = 
                      parallel, systems)
 
 
-def _system(i: int, raw: dict, defaults: dict, base: Path, kb: KnowledgeBase,
+def _system(i: int, raw: dict, defaults: dict, base: Path, kb: ProdKB,
             errors: list[str], today: date | None) -> System:
     name = raw.get("name") if isinstance(raw.get("name"), str) else ""
     r = _Reader(raw, f"systems[{i}]" + (f" ({name})" if name else ""), SYSTEM_KEYS, errors)
@@ -270,12 +280,16 @@ def _system(i: int, raw: dict, defaults: dict, base: Path, kb: KnowledgeBase,
         r.error(f"'deployment' must be one of {', '.join(DEPLOYMENTS)}")
         s.deployment = None
     tests = m.strings("tests", ["all"])
+    if "prod-setup" in (tests or []):
+        r.error("'tests': prod-setup is not a test to list: the production-setup probes "
+                "always run; 'tests' picks the TLS tests")
+        tests = [t for t in tests if t != "prod-setup"]
     try:
         s.tests = parse_tests(",".join(tests or ["all"]))
     except argparse.ArgumentTypeError as e:
         r.error(f"'tests': {e}")
         s.tests = parse_tests("all")
-    s.sections = sections_for(s.tests)
+    s.sections = sections_for(s.tests) | ALWAYS_SECTIONS
     s.outside = m.get("outside", bool, False, "true or false")
     s.try_credentials = m.get("try_default_credentials", bool, False, "true or false")
     s.port_offset = r.get("port_offset", int, None, "an integer")
@@ -303,32 +317,22 @@ def _system(i: int, raw: dict, defaults: dict, base: Path, kb: KnowledgeBase,
     s.config, s.attest = file("config", r), file("attest", r)
 
     product = None
-    if s.product is not None:
-        product = kb.products.get(s.product)
-        if product is None or product.kind != "product":
-            hint = close_match(s.product, [p.id for p in kb.products.values()
-                                           if p.kind == "product"])
-            r.error(f"unknown product {s.product!r}" + (f" (did you mean {hint}?)" if hint else ""))
-            product = None
-    prod_tests = "prod-setup" in s.tests
-    prod_inputs = [k for k, v in (("config", s.config), ("attest", s.attest)) if v]
-    if prod_tests or prod_inputs:
-        what = ", ".join((["tests = prod-setup"] if prod_tests else []) + prod_inputs)
-        if s.product is None:
-            r.error(f"{what}: needs 'product'")
-        elif product is not None:
-            try:
-                s.prod = load_prod_setup(kb, s.product, config=s.config, attest=s.attest,
-                                         deployment=s.deployment,
-                                         max_age_days=s.max_config_age_days, today=today)
-            except RunError as e:
-                r.error(str(e).replace("--product ", "product ").replace("--config", "config")
-                        .replace("--attest", "attest"))
-    if not prod_tests:
-        for key, on in (("outside", s.outside), ("try_default_credentials", s.try_credentials),
-                        ("port_offset", s.port_offset is not None)):
-            if on and key in raw:
-                r.error(f"{key!r}: only with the prod-setup test")
+    checklists = kb.checklist_products()
+    if s.product is None:
+        r.error(f"'product' is required ({', '.join(checklists)})")
+    elif s.product not in checklists:
+        hint = close_match(s.product, checklists)
+        r.error(f"unknown product {s.product!r}: products with a production checklist are "
+                f"{', '.join(checklists)}" + (f" (did you mean {hint}?)" if hint else ""))
+    else:
+        product = kb.products[s.product]
+        try:
+            s.prod = load_prod_setup(kb, s.product, config=s.config, attest=s.attest,
+                                     deployment=s.deployment,
+                                     max_age_days=s.max_config_age_days, today=today)
+        except RunError as e:
+            r.error(str(e).replace("--product ", "product ").replace("--config", "config")
+                    .replace("--attest", "attest"))
     if s.prod is not None:
         if s.prod.config is not None:
             age = config_age_days(s.prod.config, today)
@@ -367,7 +371,7 @@ def _system(i: int, raw: dict, defaults: dict, base: Path, kb: KnowledgeBase,
     return s
 
 
-def _target(j: int, raw, where: str, s: System, kb: KnowledgeBase, product,
+def _target(j: int, raw, where: str, s: System, kb: ProdKB, product,
             errors: list[str]) -> InvTarget | None:
     where = f"{where} targets[{j}]"
     if isinstance(raw, str):
@@ -392,14 +396,9 @@ def _target(j: int, raw, where: str, s: System, kb: KnowledgeBase, product,
         if problem:
             r.error(f"'sni': {problem}")
     if not target.scheme.http:
-        if "http" in s.tests and not s.tests.everything:
-            r.error(f"tests = http: {target.scheme.name}:// does not carry HTTP")
-        if "prod-setup" in s.tests:
-            r.error(f"tests = prod-setup: {target.scheme.name}:// does not carry HTTP; "
-                    "list the product's https:// ports")
-    if t.component and s.product is None:
-        r.error("'component' needs the system's 'product'")
-    elif product is not None:
+        r.error(f"{target.scheme.name}:// does not carry HTTP: list the product's https:// "
+                "ports")
+    if product is not None:
         try:
             kb.select(s.product_arg(t), target.port)
         except KBError as e:
@@ -422,19 +421,19 @@ def sections_of(s: System, t: InvTarget) -> set[str]:
     if not t.target.scheme.http:
         sections.discard("http")
     if prober_of(s, t) is not t:
-        sections.discard("prodsetup")
+        sections.discard(PRODSETUP)
     return sections
 
 
 TEMPLATE = f'''\
-# tlsscan inventory: the systems to audit in one run (tlsscan --inventory FILE).
-# Paths are relative to this file. This file holds no secrets: tlsscan needs none,
+# prodscan inventory: the systems to audit in one run (prodscan --inventory FILE).
+# Paths are relative to this file. This file holds no secrets: prodscan needs none,
 # and refuses keys that look like one. Check it, and see exactly what a run would
-# contact, with: tlsscan --inventory FILE --dry-run
+# contact, with: prodscan --inventory FILE --dry-run
 
 [defaults]
-# Tests for every system (a system's own 'tests' replaces this): {", ".join(TESTS)} or all.
-# all leaves prod-setup out: add it for the production-setup checks.
+# TLS tests for every system (a system's own 'tests' replaces this): {", ".join(TESTS)}
+# or all. The production-setup probes always run.
 tests = ["all"]
 # One directory per run: {DATE} is the UTC time the run started. Earlier runs are kept,
 # and each report is compared with the same system's latest earlier report.
@@ -450,11 +449,10 @@ workers = 4                         # parallel connections to one server
 
 [[systems]]
 name = "apim-prod"                  # unique; names the reports; --select picks by it
-product = "wso2-apim"               # tlsscan --list-products
+product = "wso2-apim"               # prodscan --list-products
 deployment = "k8s"
 tags = ["prod"]                     # --tag picks by them
-tests = ["all", "prod-setup"]
-# A copy of the product's deployment.toml, refreshed by your own job (tlsscan
+# A copy of the product's deployment.toml, refreshed by your own job (prodscan
 # fetches nothing), and your answers for the manual checks (--attest-template):
 # config = "copies/apim-prod/deployment.toml"
 # attest = "attest/apim-prod.toml"
@@ -468,6 +466,8 @@ targets = [
 ]
 
 [[systems]]
-name = "public-site"
-targets = ["https://www.example.com"]
+name = "is-staging"
+product = "wso2-is"
+tests = ["certs"]                   # only the certificate checks, with the probes
+targets = ["https://is-staging.example.com:9443"]
 '''

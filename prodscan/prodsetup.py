@@ -1,4 +1,4 @@
-"""Network probes of the prod-setup test: what a product's production security
+"""prodscan's network probes: what a product's production security
 guidelines leave visible on the network.
 
 Everything here is read-only and sends no parameters:
@@ -25,10 +25,11 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+from tlsscan.scanner import get_head, host_header, parse_head, permissive_context
+from tlsscan.text import clean_server_text, truncate
+from tlsscan.x509 import CertInfo, X509Error, parse_certificate
+
 from .kb import CredentialsProbe, DefaultCert, ProdPath, ProdPort, ProdProfile
-from .scanner import _permissive_context, get_head, host_header, parse_head
-from .text import clean_server_text, truncate
-from .x509 import CertInfo, X509Error, parse_certificate
 
 # Response headers the path probes keep (lower case)
 _KEPT_HEADERS = ("location", "content-security-policy", "x-frame-options", "www-authenticate")
@@ -304,7 +305,7 @@ class ProdProber:
         out = CertProbe(p.port + offset, p.port, p.name)
         try:
             with socket.create_connection((self.ip, out.port), timeout=self.timeout) as raw, \
-                    _permissive_context().wrap_socket(raw, server_hostname=self.sni or None) as tls:
+                    permissive_context().wrap_socket(raw, server_hostname=self.sni or None) as tls:
                 der = tls.getpeercert(binary_form=True)
         except (OSError, ValueError, ssl.SSLError) as e:
             out.error = f"no TLS handshake: {clean_server_text(str(e))}"

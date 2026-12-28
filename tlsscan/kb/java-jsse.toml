@@ -34,7 +34,11 @@ jdk.tls.disabledAlgorithms=SSLv3, TLSv1, TLSv1.1, DTLSv1.0, RC4, DES, \
     ecdsa_sha1 usage HandshakeSignature, dsa_sha1 usage HandshakeSignature
 '''
 lang = "properties"
-source = "https://github.com/openjdk/jdk25u/blob/master/src/java.base/share/conf/security/java.security"
+source = [  # the default this extends, in each release it applies to
+  "https://github.com/openjdk/jdk21u/blob/master/src/java.base/share/conf/security/java.security",
+  "https://github.com/openjdk/jdk25u/blob/master/src/java.base/share/conf/security/java.security",
+  "https://github.com/openjdk/jdk/blob/jdk-27-ga/src/java.base/share/conf/security/java.security",
+]
 notes = "To keep the JDK file untouched, put the line in a separate file and start the JVM with -Djava.security.properties=<file>. This setting also applies to outbound connections the product makes: a backend that offers only DHE or CBC suites will no longer connect. Drop DHE or the CBC entries if you must keep such a backend. TLS_RSA_* became part of the JDK 21 default in 21.0.10 (JDK-8245545, https://github.com/openjdk/jdk21u/commit/97084b10039b54e521f9d5ee3d8f469a53d54196). Verified on JDK 27.0.1: with this setting TLS 1.2 is left with the ECDHE AES-GCM and ChaCha20 suites only. DHE in TLS 1.3 (ffdhe groups) is controlled by jdk.tls.namedGroups: see the named-groups fix."
 
 [[fixes]]
@@ -68,7 +72,10 @@ snippet = '''
 -Djdk.tls.namedGroups="x25519,secp256r1,secp384r1"
 '''
 lang = "shell"
-source = "https://github.com/openjdk/jdk21u/blob/master/src/java.base/share/classes/sun/security/ssl/NamedGroup.java"
+source = [  # the default group list, in each release this applies to
+  "https://github.com/openjdk/jdk21u/blob/master/src/java.base/share/classes/sun/security/ssl/NamedGroup.java",
+  "https://github.com/openjdk/jdk25u/blob/jdk-25.0.4-ga/src/java.base/share/classes/sun/security/ssl/NamedGroup.java",
+]
 notes = "The default list is in NamedGroup.java (the groups array used when jdk.tls.namedGroups is not set). Tested locally on JDK 21.0.13: with this property the server offers only x25519, secp256r1 and secp384r1; without it, it also offers x448, secp521r1 and ffdhe2048/3072/4096 (the three ffdhe groups tlsscan probes). The property applies to outbound connections too."
 
 [[fixes]]

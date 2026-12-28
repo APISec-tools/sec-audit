@@ -67,24 +67,24 @@ jobs:
 
       - name: Ruff (code quality)
         run: |
-          ruff check --exit-zero --output-format sarif -o ruff.sarif tlsscan tests
+          ruff check --exit-zero --output-format sarif -o ruff.sarif tlsscan prodscan tests
           python -I .github/scripts/sarif_relative.py ruff.sarif "$GITHUB_WORKSPACE"
           {
             echo "## Ruff"
             echo '```'
-            ruff check --exit-zero --statistics tlsscan tests
+            ruff check --exit-zero --statistics tlsscan prodscan tests
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # tlsscan only: the tests use assert by design (Bandit B101).
+      # The tools only, not the tests: they use assert by design (Bandit B101).
       - name: Bandit (security)
         run: |
-          bandit -q -r tlsscan --exit-zero -f sarif -o bandit.sarif
+          bandit -q -r tlsscan prodscan --exit-zero -f sarif -o bandit.sarif
           python -I .github/scripts/sarif_relative.py bandit.sarif "$GITHUB_WORKSPACE"
           {
             echo "## Bandit"
             echo '```'
-            bandit -q -r tlsscan --exit-zero -f txt
+            bandit -q -r tlsscan prodscan --exit-zero -f txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 

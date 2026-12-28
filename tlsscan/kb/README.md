@@ -2,9 +2,9 @@
 
 This folder holds the product "encyclopedia": per-product instructions that `tlsscan --product <id>` adds to a report. Each red or orange finding links to the steps that fix it on that product, with a config snippet and the documentation page the steps come from.
 
-Built in: `wso2-apim`, `wso2-is`, `wso2-integrator-ballerina`, `nginx`, `apache-httpd`, `python`, and the shared stacks `java-jsse` and `wso2-carbon`.
+Built in: `wso2-apim`, `wso2-is`, `wso2-integrator-ballerina`, `nginx`, `apache-httpd`, `python`, and the shared stack `java-jsse`.
 
-A product file can also hold a **production-setup catalogue**: the vendor's production security guidelines as a list of checks, and what the network probes of the `prod-setup` test look at. See [Production setup](#production-setup) below. The built-in WSO2 API Manager and Identity Server files have one.
+These files hold TLS fixes only. prodscan, the production-setup audit built on tlsscan, keeps its checklists and the fixes for its `prod-*` findings in its own knowledge base ([prodscan/kb/README.md](../../prodscan/kb/README.md)); each of its product files names a product of this one, and its fixes are added to that product at load time, so reports number both together. A `[prod_setup]` or `[[prod_checks]]` table here is an error.
 
 ## Adding a product
 
@@ -59,6 +59,8 @@ notes = "Caveats, version differences, anything not stated in the docs."
 
 A fix needs `id`, `title`, `findings`, `source`, and at least one of `steps` or `snippet`. Unknown keys are reported as errors, so typos don't go unnoticed.
 
+When a fix holds for several releases that each document it on their own page, such as the default `java.security` of each JDK, `source` can be a list of URLs. Put the main one first: the reports show every link, and the JSON report gives the first as `source` and all of them as `sources`.
+
 ### Finding ids
 
 | id | Raised when |
@@ -95,92 +97,3 @@ A fix needs `id`, `title`, `findings`, `source`, and at least one of `steps` or 
 - **Be honest when the product cannot do something.** Post-quantum support is the usual case. Say so plainly and give the realistic alternative, such as terminating TLS at a capable proxy.
 - **Products on the JDK's own TLS provider** can `extends = ["java-jsse"]` to inherit JVM-wide fixes. Products that bring their own TLS library (BoringSSL, OpenSSL) should not.
 - **Non-HTTPS services** can have entries. Those on implicit TLS (LDAPS, SMTPS, IMAPS, implicit FTPS, MQTT or AMQP over TLS, …) can be scanned with their scheme, e.g. `ldaps://host` or `tls://host:port`; the `server-header` check does not run for them. Services that upgrade to TLS with STARTTLS (PostgreSQL, SMTP on 25/587, LDAP StartTLS, explicit FTPS) cannot be scanned yet.
-
-## Production setup
-
-A vendor's production security guidelines become a list of **checks**. The completion report of the `prod-setup` test counts against that list: each check is verified by tlsscan, attested by the user, failed, or still to do (see "Production-setup audit" in the [readme](../../readme.md#production-setup-audit-wso2) for how users run it). Two tables describe it.
-
-### `[[prod_checks]]`: the catalogue
-
-```toml
-[[prod_checks]]
-id = "keystores"                    # stable: users' attestation files refer to it
-section = "runtime"                 # runtime, os or network: the guideline page's sections
-title = "Change the default keystores"
-source = "https://…/security-guidelines-for-production-deployment/#runtime-level-security"
-verified_by = ["prod-default-keystore", "cert-key"]   # finding ids that measure it
-component = "management"            # optional: only a scan of this component verifies it
-manual = "Remove the default certificate from the truststore."   # what no tool can see
-vm = "keytool -list -keystore <copy of the truststore> | grep -i wso2carbon"
-k8s = "Copy the truststore out of its Secret, then run the same keytool command on the copy."
-applies_if = "an external user store is used"   # optional: when the check applies; if not, the user may attest "not-applicable"
-notes = "Anything inferred or tested, labelled as such."
-```
-
-- A check needs `id`, `section`, `title`, `source`, and `verified_by`, `manual` or both. A check with only `verified_by` is fully automated: users cannot attest it. `vm` and `k8s` are read-only commands for the user to run, for the manual part; never commands that change the system, and never ones that print secrets (for example, `grep` one field rather than `cat` a file that also holds tokens).
-- **Check ids are a contract**: users keep attestation files that name them. Do not rename one; replace it with a new id only when the guideline itself changed.
-- **Every `prod-*` finding a product's checks name in `verified_by` needs a fix** (`[[fixes]]`) in that product or a file it extends, so that a failed check always points to how to fix it. `--check-kb` lists the gaps, and the built-in files are tested to have none.
-- `vm` and `k8s` appear in the report's to-do list and in the file `--attest-template` prints; `--deployment vm` or `k8s` (or a fleet system's `deployment`) shows only one of them. `manual` is what the user attests: write it so that a yes or no answers it.
-- **Inheritance.** Checks shared by several products live in a `kind = "stack"` file (`wso2-carbon.toml`) that the products `extends`. In a product file, an entry whose `id` is inherited **overrides only the keys it sets**, typically `source` (each product's report cites its own vendor page) or `component`. `disabled = true` with only an `id` drops an inherited check that the product's guidelines do not have. Whether a check is complete is validated on the merged result.
-
-### `[prod_setup]`: what the network probes look at
-
-```toml
-[prod_setup]
-base_port = 9443                    # default HTTPS port: a port offset is worked out from it
-guidelines = ["https://…/security-guidelines-for-production-deployment/"]
-frame_ancestors_none_breaks = false # true: frame-ancestors 'none' is reported (it breaks the product)
-config_rules = "wso2-apim"          # rule set for the review of a copied deployment.toml (wso2-apim, wso2-is)
-
-[[prod_setup.ports]]                # default ports, before any offset
-port = 9763
-role = "plain-http"                 # tls, plain-http (should not answer) or internal (never beyond the DMZ)
-severity = "red"                    # plain-http only: red or orange
-name = "HTTP servlet transport"
-source = "https://…/default-product-ports/"
-
-[[prod_setup.paths]]                # requested with an unauthenticated GET, no parameters
-path = "/carbon/"
-roles = ["admin"]                   # admin: should be blocked beyond the DMZ; portal: framing checked
-name = "Management console"
-source = "https://…"
-
-[prod_setup.default_cert]           # recognises the certificate the product ships with
-subject = { CN = "localhost", O = "WSO2", OU = "WSO2" }   # self-signed with all of these
-sha256 = ["30:31:1C:…"]             # and/or known fingerprints
-source = "https://…"
-
-[prod_setup.credentials_probe]      # the one request of --try-default-credentials
-path = "/api/am/admin/v4/settings"  # read-only, answers 200 only to valid credentials
-username = "admin"                  # the product's published defaults
-password = "admin"
-source = "https://…"
-```
-
-Profiles merge along `extends`, the product's own values winning: ports by number, paths by path, `guidelines` and default certificates added up. Every entry needs a `source`. Test what you can on a local, throwaway instance and say so in `notes`.
-
-`config_rules` names a rule set of `tlsscan/configreview.py`, the offline review of a copy of the product's `deployment.toml`. The rules are code, not TOML: they compare values with the product's published defaults (its `repository/resources/conf/default.json`) and report key paths, never values. A rule set that adds a finding id needs a check in the product's catalogue that names it in `verified_by` (tested).
-
-### Production-setup finding ids
-
-Fixes and checks can name these ids too. They are measured by the `prod-setup` test (over the network) or by its review of a copied `deployment.toml`.
-
-| id | Raised when |
-|---|---|
-| `prod-default-keystore` | a port serves the certificate the product ships with, or the configuration still uses the default keystores or their passwords |
-| `prod-default-credentials` | the published default admin credentials work, or are still in the configuration |
-| `prod-client-credentials` | the bundled web applications still use their default client credentials |
-| `prod-plain-http` | a plain-HTTP port answers, or the configuration leaves the HTTP transport on |
-| `prod-admin-exposed` | an admin path answers from outside the DMZ |
-| `prod-internal-ports` | an internal port (JMX, clustering, broker…) accepts connections from outside the DMZ |
-| `prod-frame-ancestors` | a portal sends no `Content-Security-Policy` `frame-ancestors`, or one the product breaks with |
-| `prod-default-ports` | the product runs on its default ports |
-| `prod-plaintext-secrets` | passwords or secrets stand in the configuration in plain text |
-| `prod-datastore` | an embedded H2 database, a database or LDAP connection without TLS, or a root-like account |
-| `prod-userstore-read-only` | an external user store is connected read-write |
-| `prod-encryption-key` | no symmetric encryption key is configured |
-| `prod-tryit` | the Try-It tool is enabled |
-| `prod-script-access` | scripts can reach any Java class or method |
-| `prod-mediator-access` | mediator access control is not configured |
-| `prod-wsdl-secret` | no WSDL URL generation secret, or one shorter than 32 characters |
-| `prod-sensitive-query` | credentials are accepted in query strings |

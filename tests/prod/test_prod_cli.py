@@ -1,4 +1,4 @@
-"""The production-setup options of the command line (--tests prod-setup, --config,
+"""The command line of prodscan: the production-setup options (--config,
 --attest, --attest-template, --with, --outside, --port-offset,
 --try-default-credentials), the completion report in text, JSON and HTML, and the
 per-check --compare."""
@@ -13,10 +13,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
 
-from tests.test_configreview import APIM_SHIPPED
-from tlsscan.cli import EXIT_ERROR, EXIT_MUST, EXIT_OK, main
+from tests.prod.test_configreview import APIM_SHIPPED
+from prodscan.cli import EXIT_ERROR, EXIT_MUST, EXIT_OK, main
 from tlsscan.constants import TLS12
-from tlsscan.prodsetup import CredentialsResult, PortProbe, ProdSetupResult
+from prodscan.prodsetup import CredentialsResult, PortProbe, ProdSetupResult
 from tlsscan.scanner import ScanResult
 
 # A value no knowledge-base text contains, in keys the review flags (a plain-text
@@ -50,8 +50,8 @@ class Run:
         prober.return_value.run.side_effect = (lambda *a, **kw: self.prod) if self.prod \
             else AssertionError("probed")
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
-                mock.patch("tlsscan.cli.Scanner", return_value=scanner), \
-                mock.patch("tlsscan.runner.ProdProber", prober):
+                mock.patch("prodscan.cli.Scanner", return_value=scanner), \
+                mock.patch("prodscan.run.ProdProber", prober):
             code = main(self.argv)
         self.scanner, self.prober = scanner, prober
         return code, out.getvalue(), err.getvalue()
@@ -96,34 +96,45 @@ class UsageTests(unittest.TestCase):
         self.files = Files()
         self.addCleanup(self.files.close)
 
-    def test_options_need_a_product(self):
-        for argv in (["https://h.test", "--tests", "prod-setup"],
-                     ["--config", "deployment.toml"], ["--attest-template"]):
-            with self.subTest(argv), self.assertRaises(SystemExit) as cm, \
-                    contextlib.redirect_stderr(io.StringIO()) as err:
-                main(argv)
-            self.assertEqual(cm.exception.code, EXIT_ERROR)
-            self.assertIn("need --product", err.getvalue())
+    def usage_error(self, argv: list[str]) -> str:
+        with self.assertRaises(SystemExit) as cm, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            main(argv)
+        self.assertEqual(cm.exception.code, EXIT_ERROR)
+        return err.getvalue()
 
-    def test_probe_options_need_the_test(self):
-        for opt in (["--outside"], ["--port-offset", "4"], ["--try-default-credentials"]):
-            with self.subTest(opt), self.assertRaises(SystemExit) as cm, \
-                    contextlib.redirect_stderr(io.StringIO()) as err:
-                main(["https://h.test", "--product", "wso2-apim", *opt])
-            self.assertEqual(cm.exception.code, EXIT_ERROR)
-            self.assertIn("only with --tests prod-setup", err.getvalue())
+    def test_product_is_required(self):
+        for argv in (["https://h.test"], ["--config", "deployment.toml"],
+                     ["--attest-template"]):
+            with self.subTest(argv):
+                self.assertIn("--product is required", self.usage_error(argv))
+
+    def test_scan_options_need_a_target(self):
+        for opt in (["--outside"], ["--port-offset", "4"], ["--try-default-credentials"],
+                    ["--tests", "certs"], ["--sni", "h.test"]):
+            with self.subTest(opt):
+                err = self.usage_error(["--product", "wso2-apim", "--config", "d.toml", *opt])
+                self.assertIn("only with a target", err)
+
+    def test_prod_setup_is_not_a_test(self):
+        """The probes always run: --tests picks tlsscan's TLS tests only."""
+        err = self.usage_error(["https://h.test", "--product", "wso2-apim", "--tests",
+                                "versions,prod-setup"])
+        self.assertIn("unknown test(s) prod-setup", err)
+
+    def test_offline_needs_an_input(self):
+        self.assertIn("give a target to scan, or --config",
+                      self.usage_error(["--product", "wso2-apim"]))
 
     def test_product_without_a_checklist(self):
-        code, _, err = Run("https://h.test", "--product", "python", "--tests",
-                           "prod-setup")()
+        code, _, err = Run("https://h.test", "--product", "python")()
         self.assertEqual(code, EXIT_ERROR)
         self.assertIn("no production-setup checklist", err)
         self.assertIn("wso2-apim", err)
 
     def test_bad_attestation_stops_before_the_scan(self):
         path = self.files.write("a.toml", '[checks."no-such-check"]\nstatus = "done"\n')
-        code, _, err = Run("https://h.test", "--product", "wso2-apim", "--tests",
-                           "prod-setup", "--attest", path)()
+        code, _, err = Run("https://h.test", "--product", "wso2-apim", "--attest", path)()
         self.assertEqual(code, EXIT_ERROR)
         self.assertIn("--attest", err)
 
@@ -138,14 +149,35 @@ class UsageTests(unittest.TestCase):
         other = self.files.write("gw.json", json.dumps(
             {"target": {"host": "other.test", "product": {"id": "wso2-apim"}},
              "findings": []}))
-        code, _, err = Run("https://h.test", "--product", "wso2-apim", "--tests",
-                           "prod-setup", "--with", other)()
+        code, _, err = Run("https://h.test", "--product", "wso2-apim", "--with", other)()
         self.assertEqual(code, EXIT_ERROR)
         self.assertIn("other.test", err)
 
+    def test_hand_edited_report_cannot_reach_the_terminal(self):
+        """Text from a --with report is cleaned before it is printed, in errors (stderr)
+        and in the report's "(from ...)" labels (stdout)."""
+        other = self.files.write("gw.json", json.dumps(
+            {"target": {"host": "other\x1b[2J.test", "product": {"id": "wso2-apim"}},
+             "findings": []}))
+        code, _, err = Run("https://h.test", "--product", "wso2-apim", "--with", other)()
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertNotIn("\x1b", err)
+        self.assertIn("other\\x1b[2J.test", err)
+        crafted = self.files.write("gw2.json", json.dumps(
+            {"target": {"host": "h.test", "product": {"id": "wso2-apim",
+                                                  "components": ["gateway"]}},
+             "started": "\x1b[2J\x1b[H", "sections": ["ciphers"],
+             "findings": [{"id": "cbc", "severity": "orange"}]}))
+        for fmt in ([], ["--json"]):
+            with self.subTest(fmt=fmt):
+                _, out, err = Run("https://h.test", "--product", "wso2-apim", "--with", crafted,
+                                  "--no-color", *fmt, result=scan_result(), prod=probes())()
+                self.assertIn("gw2.json (\\x1b[2J\\x1b[H)", out.replace("\\\\", "\\"))
+                for text in (out, err):
+                    self.assertTrue(all(ch.isprintable() or ch in "\n" for ch in text))
+
     def test_prod_setup_needs_an_http_scheme(self):
-        code, _, err = Run("imaps://h.test", "--product", "wso2-apim", "--tests",
-                           "prod-setup")()
+        code, _, err = Run("imaps://h.test", "--product", "wso2-apim")()
         self.assertEqual(code, EXIT_ERROR)
         self.assertIn("does not carry HTTP", err)
 
@@ -221,7 +253,7 @@ class OfflineTests(unittest.TestCase):
 
 
 class ScanTests(unittest.TestCase):
-    """A scan with --tests prod-setup: the probes run after the TLS sections."""
+    """A scan of a target: the probes run after tlsscan's TLS sections."""
 
     def setUp(self):
         self.files = Files()
@@ -232,7 +264,7 @@ class ScanTests(unittest.TestCase):
 
     def test_probes_get_the_options_and_the_config_offset(self):
         run = Run("https://h.test:9447", "--product", "wso2-apim:management", "--tests",
-                  "versions,prod-setup", "--config", self.config, "--outside",
+                  "versions", "--config", self.config, "--outside",
                   "--try-default-credentials", "--json", result=scan_result(),
                   prod=probes(outside=True))
         code, out, _ = run()
@@ -252,7 +284,7 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(data["target"]["product"]["components"], ["management"])
 
     def test_port_offset_option_wins(self):
-        run = Run("https://h.test:9447", "--product", "wso2-apim", "--tests", "prod-setup",
+        run = Run("https://h.test:9447", "--product", "wso2-apim",
                   "--config", self.config, "--port-offset", "7", "--json",
                   result=scan_result(), prod=probes())
         run()
@@ -260,13 +292,13 @@ class ScanTests(unittest.TestCase):
         self.assertEqual((kw["offset"], kw["offset_from"]), (7, "--port-offset"))
 
     def test_no_offset_given(self):
-        run = Run("https://h.test", "--product", "wso2-apim", "--tests", "prod-setup",
+        run = Run("https://h.test", "--product", "wso2-apim",
                   "--json", result=scan_result(), prod=probes())
         run()
         self.assertIsNone(run.prober.return_value.run.call_args.kwargs["offset"])
 
     def test_with_report_counts_and_compare_shows_check_changes(self):
-        first = Run("https://h.test", "--product", "wso2-apim", "--tests", "prod-setup",
+        first = Run("https://h.test", "--product", "wso2-apim",
                     "--json", result=scan_result(), prod=probes())
         _, out, _ = first()
         before = self.files.write("before.json", out)
@@ -276,7 +308,7 @@ class ScanTests(unittest.TestCase):
 
         attest = self.files.write("a.toml", '[checks."os-user"]\nstatus = "done"\n'
                                             'by = "ops"\ndate = 2026-12-20\n')
-        second = Run("https://h.test", "--product", "wso2-apim", "--tests", "prod-setup",
+        second = Run("https://h.test", "--product", "wso2-apim",
                      "--config", self.config, "--attest", attest, "--compare", before,
                      "--with", before, "--json", result=scan_result(), prod=probes())
         _, out, _ = second()
@@ -293,17 +325,27 @@ class ScanTests(unittest.TestCase):
     def test_compare_with_a_baseline_without_prod_setup(self):
         plain = self.files.write("plain.json", json.dumps(
             {"target": {"host": "h.test", "port": 9443}, "findings": [], "sections": []}))
-        run = Run("https://h.test", "--product", "wso2-apim", "--tests", "prod-setup",
+        run = Run("https://h.test", "--product", "wso2-apim",
                   "--compare", plain, "--no-color", result=scan_result(), prod=probes())
         code, out, _ = run()
         self.assertIn("no production-setup report", out)
+
+    def test_compare_warning_cleans_the_baseline_product(self):
+        other = self.files.write("other.json", json.dumps(
+            {"target": {"host": "h.test", "port": 9443}, "findings": [], "sections": [],
+             "prod_setup": {"product": "evil\x1b[2J", "checks": []}}))
+        run = Run("https://h.test", "--product", "wso2-apim",
+                  "--compare", other, "--no-color", result=scan_result(), prod=probes())
+        _, out, _ = run()
+        self.assertIn("is for evil\\x1b[2J, not wso2-apim", out)
+        self.assertNotIn("\x1b", out)
 
     def test_html_escapes_attestation_notes(self):
         attest = self.files.write("a.toml", '[checks."os-user"]\nstatus = "done"\n'
                                             'by = "<b>ops</b>"\ndate = 2026-12-20\n'
                                             'note = "<script>alert(1)</script>"\n')
         html_file = str(self.files.dir / "r.html")
-        Run("https://h.test", "--product", "wso2-apim", "--tests", "prod-setup",
+        Run("https://h.test", "--product", "wso2-apim",
             "--attest", attest, "--html", html_file, "--no-color", result=scan_result(),
             prod=probes())()
         html = Path(html_file).read_text(encoding="utf-8")

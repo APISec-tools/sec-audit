@@ -1,27 +1,22 @@
-"""Production-setup findings: the prod-* rules built from the network probes
-(ScanResult.prod) and the review of a copied deployment.toml (ScanResult.config)."""
+"""Production-setup findings: the prod-* rules built from the network probes and the
+review of a copied deployment.toml, which the prodscan extension of a scan result
+holds."""
 
 import unittest
 from datetime import UTC, datetime
 
-from tlsscan.configreview import ConfigIssue, ConfigReview
-from tlsscan.constants import TLS12
-from tlsscan.findings import (
-    PROD_FINDING_IDS,
-    PROD_FINDING_SECTIONS,
-    PROD_RULES,
-    Severity,
-    evaluate,
-    unknowns,
-    verdict,
-)
-from tlsscan.prodsetup import (
+from prodscan.configreview import ConfigIssue, ConfigReview
+from prodscan.extension import ProdSetupExtension
+from prodscan.findings import NAME, PROD_FINDING_IDS, PROD_FINDING_SECTIONS, PROD_RULES
+from prodscan.prodsetup import (
     CertProbe,
     CredentialsResult,
     PathProbe,
     PortProbe,
     ProdSetupResult,
 )
+from tlsscan.constants import TLS12
+from tlsscan.findings import Severity, evaluate, unknowns, verdict
 from tlsscan.scanner import ScanResult
 from tlsscan.x509 import CertInfo
 
@@ -39,7 +34,8 @@ def scan(prod=None, config=None) -> ScanResult:
     if config is not None:
         sections.add("config")
     r = ScanResult(host="h", port=9447, ip="127.0.0.1", sni="h", sections=sections,
-                   started=datetime.now(UTC), prod=prod, config=config)
+                   started=datetime.now(UTC))
+    r.extensions[NAME] = ProdSetupExtension(prod=prod, config=config)
     r.protocols = {TLS12: True}
     return r
 

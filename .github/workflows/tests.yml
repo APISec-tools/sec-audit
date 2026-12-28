@@ -43,6 +43,9 @@ jobs:
       - name: Knowledge base
         run: python -m tlsscan --check-kb
 
+      - name: Knowledge base (prodscan)
+        run: python -m prodscan --check-kb
+
   coverage:
     name: Coverage
     runs-on: ubuntu-latest
@@ -71,7 +74,7 @@ jobs:
 
       - name: Measure branch coverage
         run: |
-          coverage run --branch --source=tlsscan -m unittest discover tests
+          coverage run --branch --source=tlsscan,prodscan -m unittest discover tests
           coverage json -q -o coverage.json
           {
             echo "## Coverage"

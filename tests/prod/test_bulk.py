@@ -9,22 +9,22 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from unittest import mock
 
-from tests.test_configreview import APIM_SHIPPED
-from tests.test_inventory import Dir, load, no_network
-from tests.test_prod_cli import probes
-from tlsscan import bulk
-from tlsscan.cli import EXIT_ERROR, EXIT_MUST, EXIT_OK, main
+from tests.prod.test_configreview import APIM_SHIPPED
+from tests.prod.test_inventory import Dir, load, no_network
+from tests.prod.test_prod_cli import probes
+from prodscan import bulk
+from prodscan.cli import EXIT_ERROR, EXIT_MUST, EXIT_OK, main
 from tlsscan.constants import TLS12
-from tlsscan.inventory import load_inventory
-from tlsscan.kb import KnowledgeBase
+from prodscan.inventory import load_inventory
+from prodscan.kb import ProdKB
 from tlsscan.scanner import ScanError, ScanResult
 
-KB = KnowledgeBase.load([])
+KB = ProdKB.load()
 T0 = datetime(2026, 12, 26, 15, 0, 0, tzinfo=UTC)
 
 FLEET = """
 [defaults]
-tests = ["all", "prod-setup"]
+tests = ["all"]
 
 [[systems]]
 name = "apim"
@@ -37,6 +37,7 @@ targets = [{ url = "https://apim.test:9443", component = "management" },
 
 [[systems]]
 name = "down"
+product = "wso2-is"
 tests = ["versions"]
 targets = ["https://down.test"]
 """
@@ -70,7 +71,7 @@ def fake_network():
     prober = mock.Mock()
     prober.return_value.run.side_effect = lambda *a, **kw: probes()
     with mock.patch.object(bulk, "Scanner", FakeScanner), \
-            mock.patch("tlsscan.runner.ProdProber", prober):
+            mock.patch("prodscan.run.ProdProber", prober):
         yield prober
 
 
@@ -154,6 +155,7 @@ class CliTests(unittest.TestCase):
     def setUp(self):
         self.d = Dir(self)
         self.path = str(self.d.write("fleet.toml", '[[systems]]\nname = "a"\n'
+                                                   'product = "wso2-is"\n'
                                                    'targets = ["https://a.test"]\n'))
 
     def cli(self, *argv):

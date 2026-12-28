@@ -15,7 +15,7 @@ tlsscan is a simple auditing tool for TLS servers. It reports which protocol ver
 
 Every result is sorted into a traffic-light report: **must change** (red), **could change** (orange) and **OK** (green), each with the evidence and a suggested fix. A skills is also available, allowing your favorite coding agent to help you fix the reported issues.
 
-For WSO2 API Manager and Identity Server, tlsscan also reports how far a deployment is from WSO2's production security guidelines: what it could verify, what failed, what you attested, and what is left to do. Nothing runs on the server: see [Production-setup audit](#production-setup-audit-wso2). Many deployments can be audited in one run from an inventory file: see [Auditing a fleet](#auditing-a-fleet).
+This repository also ships **prodscan**, a second command built on tlsscan. It audits WSO2 API Manager and Identity Server deployments against the vendor's production security guidelines (default credentials and keystores, exposed admin paths, internal ports, a review of a copy of `deployment.toml`), and can audit a whole fleet from one inventory file. See [prodscan/README.md](prodscan/README.md). tlsscan itself only does what this page describes.
 
 > [!IMPORTANT]
 >
@@ -38,7 +38,7 @@ python3.11 -m venv .venv
 .venv/bin/pip install -e .
 ```
 
-After that, `.venv/bin/tlsscan` is on the venv's path. `python -m tlsscan` also works without installing.
+After that, `.venv/bin/tlsscan` (and `.venv/bin/prodscan`) are on the venv's path. `python -m tlsscan` also works without installing.
 
 ## Usage
 
@@ -99,9 +99,7 @@ Testing uses *implicit* TLS: the TLS handshake starts as soon as the connection 
 
 -  `certs` (the server certificate and its chain)
 
--  `prod-setup` (a product's production security guidelines; needs `--product`: see [Production-setup audit](#production-setup-audit-wso2))
-
--  `all`, the default: every test above except `prod-setup`, which contacts more of the host than a TLS scan does. Use `--tests all,prod-setup` for both.
+-  `all`, the default.
 
    Protocol versions are always probed, because every test needs to know which versions work; their findings only appear when `versions` or `ciphers` is selected.
 
@@ -165,120 +163,6 @@ Findings are matched by id and sorted into fixed, improved (red to orange), unch
 
 The other way round, a red or orange finding from a check the baseline did not run (fewer `--tests`, an older tlsscan without that check, or no result then) is a "new check", never "worse". So is a finding that got worse only through what the baseline could not see: an intermediate certificate or trust anchor it could not check (for example because the server's certificate had expired then), a test it depends on that did not run then, or scope an older tlsscan did not have, such as the secp521r1 and x448 groups. When a finding keeps its colour only through such a part, what the baseline flagged is listed as fixed and the rest as a new check. A baseline taken from a different host or port gives a warning.
 
-### Production-setup audit (WSO2)
-
-WSO2 publishes production security guidelines: for API Manager, [Security Guidelines for Production Deployment](https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/); for Identity Server, the [product-level](https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/), [OS-level](https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/os-level-security-guidelines/) and [network-level](https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/network-level-security-guidelines/) pages. Each guideline is a **check** in the knowledge base, and the report counts them per section of the guidelines (runtime, OS, network): verified, failed, attested, to do.
-
-Nothing runs on the production system. The evidence comes from three places:
-
-1. **Network probes** (`--tests prod-setup`), from a host in the same network and, optionally, one outside the DMZ (`--outside`). They are read-only: TLS handshakes, unauthenticated `GET`s of fixed paths and TCP connects.
-2. **A review of a copy of `deployment.toml`** (`--config FILE`). Copy the file off the server first: `scp` on a VM; on Kubernetes, from its ConfigMap (`kubectl get configmap NAME -o jsonpath=…`) or `helm template`. The report names key paths, never values.
-3. **Your answers** for what no tool can see (`--attest FILE`): JVM flags, OS hardening, firewall rules, log rotation and so on. These always show as *attested*, never as *verified*.
-
-```sh
-# The network part, plus the configuration copy
-tlsscan https://apim.example.com:9443 --product wso2-apim:management --tests all,prod-setup --config ./deployment.toml
-
-# The API gateway is another component: scan it, and pass its report to the main scan
-tlsscan https://apim.example.com:8243 --product wso2-apim:gateway --tests all,prod-setup --json > gateway.json
-tlsscan https://apim.example.com:9443 --product wso2-apim:management --tests all,prod-setup --config ./deployment.toml --with gateway.json
-
-# From a host outside the DMZ: are the admin consoles and the internal ports blocked?
-tlsscan https://apim.example.com --product wso2-apim --tests prod-setup --outside
-
-# The manual checks: print a file to fill in, then pass it in
-tlsscan --product wso2-apim --attest-template > answers.toml
-tlsscan https://apim.example.com:9443 --product wso2-apim --tests all,prod-setup --config ./deployment.toml --attest answers.toml
-
-# Offline: no target, nothing is sent
-tlsscan --product wso2-is --config ./deployment.toml --attest answers.toml
-```
-
-**What the probes send.** Ports are the product's defaults plus the port offset.
-
-| Probe | What is sent | When |
-| --- | --- | --- |
-| Shipped certificate | a TLS handshake on each of the product's TLS ports, to read the certificate | always |
-| Plain HTTP | a TCP connect, then `GET /` without TLS, on the product's HTTP ports | always |
-| Portal framing | an unauthenticated `GET` of each portal page (no query string, redirects not followed), to read its `Content-Security-Policy` | always |
-| Admin paths | an unauthenticated `GET` of the consoles and admin services (`/carbon/`, `/services/`, the Publisher, Admin portal or Console) | only with `--outside` |
-| Internal ports | a TCP connect, no data, to JMX, clustering, the message broker and other internal ports | only with `--outside` |
-| Default credentials | **one** `GET` of a read-only endpoint (API Manager `/api/am/admin/v4/settings`, Identity Server `/scim2/Me`) with the published `admin` password, never retried. A failed attempt may still count towards locking the account | only with `--try-default-credentials` |
-
-The paths go to the servlet port (9443 plus the offset) when the scanned port is another product port, such as the API gateway's. Admin paths and internal ports matter only from outside the DMZ, so without `--outside` those two findings are reported as unknown, not green.
-
-**The port offset** comes from `--port-offset`, else `[server] offset` in the `--config` copy, else the distance of the scanned port from the product's default port (9447 means offset 4). The report says which. When the scanned port is not a product port (443 on a load balancer, say), the offset is unknown: 0 is assumed for the probes, and the default-ports check is not judged.
-
-**The configuration review** compares the copy with the defaults the product ships (its `repository/resources/conf/default.json`). It flags shipped passwords and keystores, the default admin and client credentials, plain-text secrets (a value that is not a `$secret{…}`, `$env{…}` or `$sys{…}` reference), embedded H2 databases, database and LDAP connections without TLS or with a privileged account, the HTTP transport left on, the encryption key, and the product-specific settings in the table under [What is checked](#production-setup-wso2). It reads a copy of at most 4 MiB, and prints key paths, never values, even in error messages.
-
-**Attestations** are a TOML file you keep with your deployment's records. Start from `--attest-template`, which lists every check that has a manual part, with what to check and a read-only command for a VM and for Kubernetes:
-
-```toml
-product = "wso2-apim"
-
-[checks."client-renegotiation"]
-status = "done"                 # done, not-applicable or not-done
-by = "ops team"                 # required for done and not-applicable
-date = 2026-12-20               # a TOML date, required for done and not-applicable
-note = "JAVA_OPTS in the helm values, PR #123"
-```
-
-An unknown check id stops the run, with a suggestion. `not-applicable` is accepted only for checks the report marks "applies only if …". A check that tlsscan measures entirely cannot be attested: the line is ignored, with a note. **A measurement beats an attestation:** a check attested done whose finding is red or orange is *failed*, and the report shows the conflict.
-
-**The completion report** follows the findings, in the text, HTML and JSON reports. Each check is:
-
-- **failed**: a finding behind it is red or orange (with the fix number from the knowledge base);
-- **to do**: not measured yet, with the command that would measure it (rerun with `--config`, from outside with `--outside`, or scan the gateway and pass it with `--with`), or its manual part is not attested;
-- **attested**, **verified + attested** or **verified**: done;
-- **not applicable**: attested so, or shown by the configuration (for example the read-only check of an LDAP user store, when the user store is not LDAP). Not counted in the total.
-
-`--deployment vm` or `--deployment k8s` keeps only the matching commands in the to-do list. `--compare` with an earlier `--json` report also lists the checks whose status changed. The exit code still comes from the measured findings only: a to-do or attested check never changes it, and an offline run that measured nothing exits 3.
-
-### Auditing a fleet
-
-Most teams run many deployments and audit them regularly. An inventory file describes them all, and one command audits every one, with a summary of the whole fleet and a comparison with the previous run.
-
-```toml
-[defaults]
-tests = ["all", "prod-setup"]
-report_dir = "reports/{date}"       # one directory per run, named by its UTC start time
-formats = ["json", "html"]
-compare = "previous"                # compare each report with the same report of the latest earlier run
-max_config_age_days = 30            # warn when a deployment.toml copy is older
-
-[[systems]]
-name = "apim-prod-eu"
-product = "wso2-apim"
-deployment = "k8s"                  # vm or k8s: the commands the to-do list shows
-tags = ["prod", "eu"]
-config = "copies/apim-prod-eu/deployment.toml"
-attest = "attest/apim-prod-eu.toml"
-targets = [
-  { url = "https://apim-eu.example.com:9443", component = "management" },
-  { url = "https://apim-eu.example.com:8243", component = "gateway" },
-]
-
-[[systems]]
-name = "public-site"
-tests = ["all"]
-targets = ["https://www.example.com"]
-```
-
-```sh
-tlsscan --inventory-template > fleet.toml       # a commented file to start from
-tlsscan --inventory fleet.toml --dry-run        # check it, and list what a run would contact
-tlsscan --inventory fleet.toml                  # run it: a table on stdout, reports in reports/<run>/
-tlsscan --inventory fleet.toml --tag prod       # only the systems tagged prod (all tags given must match)
-tlsscan --inventory fleet.toml --select apim-prod-eu --parallel 2 --json
-```
-
-- **Checked before anything is sent.** Unknown keys (with a suggestion), unknown products, components or tests, unreadable files, bad URLs, duplicate names and reports that would overwrite each other are all listed at once, and the run exits 3. Paths are relative to the inventory file.
-- **No secrets, no fetching.** Keys that look like they hold a secret (`password`, `token`…) are refused. tlsscan fetches no file itself (no `kubectl`, `ssh` or `scp`): your own job refreshes the `deployment.toml` copies, and the report warns when one is older than `max_config_age_days`.
-- **`--dry-run`** lists every file a run would read, every port and path it would contact (including the default-credentials request, if `try_default_credentials = true`), and every report it would write, without sending anything, not even a DNS query. Use it to get a run approved.
-- **One system, one completion report.** Each target gets its own JSON and HTML report; the system's completion report, built from all its targets, appears in each. The production-setup probes run once per host, with its first target, and the configuration review is reported with the first target that answers.
-- **Run directories are never reused**, and reports are written atomically. Each run directory also holds `summary.json` and an `index.html` linking to every report. A system that cannot be reached is reported as an error; the others still run.
-- **Exit code:** the worst verdict of the fleet (0, 1 or 2), or 3 if any system could not be concluded, so a partial fleet never passes a CI job.
-
 ### Exit codes
 
 | Code | Meaning |
@@ -288,7 +172,7 @@ tlsscan --inventory fleet.toml --select apim-prod-eu --parallel 2 --json
 | 2 | at least one red finding |
 | 3 | no verdict: the scan failed (DNS, connection, or no TLS on the port), no selected test reached a result (e.g. `--tests http` on a server that answered 503), the command line was invalid (including a target without a scheme, `http://`, a STARTTLS scheme, or `--tests http` on a scheme that does not carry HTTP, and no arguments at all, which prints the help), or tlsscan hit an internal error. Codes 0 to 2 are only ever verdicts |
 
-This makes it usable as a CI or monitoring gate, e.g. `tlsscan https://host --brief -q || alert`. Checks of a production-setup report that are still to do, or only attested, never change the code. A fleet run exits with the worst verdict of its systems, or 3 if any of them could not be concluded.
+This makes it usable as a CI or monitoring gate, e.g. `tlsscan https://host --brief -q || alert`.
 
 ## What is checked
 
@@ -325,32 +209,6 @@ The baseline is [Mozilla Server Side TLS 6.0](https://docs.tlsref.org/server-sid
 
 The rules live in `tlsscan/findings.py`, one small function each, so thresholds and wording are easy to change.
 
-### Production setup (WSO2)
-
-With `--tests prod-setup` (network) and `--config` (a copy of `deployment.toml`), for products with a production checklist (`wso2-apim`, `wso2-is`). When both see a problem, they report it under the same finding, with the evidence of each.
-
-| Check | Red: must change | Orange: could change | Green: OK |
-|---|---|---|---|
-| Shipped keystore (`prod-default-keystore`) | a product TLS port serves the certificate WSO2 ships (by fingerprint, or self-signed with its subject); the configuration keeps a shipped keystore password | the configuration keeps a shipped keystore file name, or the truststore's shipped password; for Identity Server, no separate internal or TLS keystore | none of these |
-| Default admin credentials (`prod-default-credentials`) | the one request with the published `admin` password is accepted; API Manager's configuration keeps that password | Identity Server's configuration keeps it (it sets the password only when the account is created) | the request is refused (401, 403), and the configuration has another password |
-| Default client credentials (`prod-client-credentials`) | the configuration keeps the bundled web applications' shipped password or its hash | | both changed |
-| Plain HTTP (`prod-plain-http`) | a plain-HTTP port of the product accepts connections, even to redirect to HTTPS; the configuration leaves an HTTP transport on | | closed, and disabled |
-| Admin paths (`prod-admin-exposed`) | from outside the DMZ, a console or admin path answers (anything but 403, 404 or no answer) | | blocked. Without `--outside`: **unknown** |
-| Internal ports (`prod-internal-ports`) | from outside the DMZ, an internal port accepts a TCP connection | | all closed or filtered. Without `--outside`: **unknown** |
-| Portal framing (`prod-frame-ancestors`) | | a portal page has no `Content-Security-Policy` `frame-ancestors` (`X-Frame-Options` alone does not count); for Identity Server, `frame-ancestors 'none'`, which breaks the product | a `frame-ancestors` source list |
-| Default ports (`prod-default-ports`) | | port offset 0 | an offset. **Unknown** when the offset cannot be known |
-| Plain-text secrets (`prod-plaintext-secrets`) | | a password, secret, key or token value in clear instead of a `$secret{…}`, `$env{…}` or `$sys{…}` reference | all references |
-| Data stores (`prod-datastore`) | a production database on embedded H2 (API Manager `apim_db`, `shared_db`; Identity Server `identity_db`, `shared_db`) | a JDBC URL without TLS or with TLS off, a privileged account (`root`, `sa`, `postgres`…), `ldap://` | external, over TLS, with an application account |
-| Read-only user store (`prod-userstore-read-only`) | | an external LDAP or Active Directory user store connected read-write | read-only; not applicable when the user store is not LDAP |
-| Encryption key (`prod-encryption-key`) | Identity Server: no `[encryption] key` (it then uses the key it ships with) or the shipped key | API Manager: no key (from 4.7.0 each node generates its own, which breaks clusters) | a key of your own |
-| Try-It tool (`prod-tryit`) | | API Manager: not disabled | disabled |
-| Script access (`prod-script-access`) | | API Manager: scripts may use any Java class, or a block list instead of an allow list | an allow list |
-| Mediator access (`prod-mediator-access`) | | API Manager: no mediator allow list | an allow list |
-| WSDL URL secret (`prod-wsdl-secret`) | | API Manager: shorter than 32 characters | 32 characters or more, or a reference. Not set: a note (needed only for SOAP WSDL URLs) |
-| Sensitive query parameters (`prod-sensitive-query`) | | Identity Server: credentials accepted in query strings, or a restricted list that misses some | rejected |
-
-Checks with no measurable part (OS hardening, log rotation, JVM flags, failover…) appear only in the completion report, as to do until attested.
-
 ## How it works
 
 - **Protocols**: one ClientHello per version, offering every known suite; a version counts as supported only if the server answers with that exact version.
@@ -375,8 +233,6 @@ Checks with no measurable part (OS hardening, log rotation, JVM flags, failover�
   >
   > If you choose to keep the Server header, set it to a true value (say Apache) when the server is Nginx for example. Just to confuse automated scanners a bit :-) Be smart about this and use credible values depending on the hosting platform (no IIS server on Linux!)
 
-- **Production setup**: the probes in `tlsscan/prodsetup.py` reuse the HTTP code of the header check (no redirects followed, only the response head read, server text cleaned the same way) and plain TCP connects; a TCP connect cannot tell which program listens on a port, and the findings say so. The configuration review (`tlsscan/configreview.py`) is code, not TOML: one rule per finding, comparing the copy with the product's published defaults, following `$ref{…}` references, and recording key paths only. The completion report (`tlsscan/completion.py`) merges this scan, the `--with` reports and the attestations, and a fleet run (`tlsscan/inventory.py`, `tlsscan/bulk.py`) does the same for every system of an inventory, through the same code as a single run (`tlsscan/runner.py`).
-
 ## Limitations
 
 - Only one certificate is checked: the one the server picks for Python's ClientHello. A server with both an RSA and an ECDSA certificate shows one of them. Intermediate certificates are checked for broken signatures and weak keys only when the chain verifies, and their dates only through OpenSSL's chain verification. OpenSSL hands over the chain only after a successful verification, so an untrusted chain or an expired server certificate leaves the intermediates and the trust anchor unchecked: the certificate details and the key and signature findings then say so.
@@ -387,18 +243,19 @@ Checks with no measurable part (OS hardening, log rotation, JVM flags, failover�
 - No SSLv2, STARTTLS (explicit FTPS, SMTP, IMAP, LDAP and so on: see [Targets](#targets)), or vulnerability probes such as Heartbleed or ROBOT. You can use [testssh](https://testssl.sh) for that.
 - PSK, SRP and Kerberos suites (which need client credentials or tickets) and GOST suites (which need GOST server keys) are not tested.
 - Results reflect one IP address from one vantage point. Behind a load balancer, other backends may be configured differently.
-- The production-setup audit covers WSO2 API Manager 4.x and Identity Server 7.x, and only the security guideline pages (not the general deployment checklist). It sees what the network and one copy of `deployment.toml` show: other configuration files (`log4j2.properties`, `catalina-server.xml`, secondary user stores), JVM flags and the operating system are manual checks. From outside the DMZ, it can only test the paths and ports the knowledge base lists.
 - Only scan servers you own or are authorised to test.
 
 ## Agent skill: let an AI assistant fix the configuration
 
-[skills/tls-hardening/](skills/tls-hardening/) is a skill in the open [Agent Skills format](https://agentskills.io/specification): a folder containing `SKILL.md` (YAML frontmatter plus instructions) and a `references/` folder. Any assistant that supports the format can use it. It tells the assistant how to run tlsscan for a baseline, find the product in the code, apply only the knowledge-base fixes (citing each fix's source), and verify them with `--compare`. For a WSO2 production-setup audit, it also walks you through the to-do list and helps you fill the attestation file, without ever asking for a secret value.
+[skills/tls-hardening/](skills/tls-hardening/) is a skill in the open [Agent Skills format](https://agentskills.io/specification): a folder containing `SKILL.md` (YAML frontmatter plus instructions) and a `references/` folder. Any assistant that supports the format can use it. It tells the assistant how to run tlsscan for a baseline, find the product in the code, apply only the knowledge-base fixes (citing each fix's source), and verify them with `--compare`.
 
 The division of work is fixed in the skill. The assistant may run tlsscan and edit files. **You** start, stop and restart the server: the assistant asks you to restart it before each rescan and never does so itself. It also does not install packages or scan hosts you did not name.
 
 The assistant asks before every file change. It shows the exact diff, and edits only the files you approve; approval of an earlier round does not carry over. Before changing a file, it copies it to `.tlsscan-backup/<date-time>/` at the project root, checks the copy, and lists every file in a `MANIFEST.txt` there. If the copy fails, the file is not edited. The backup folder holds a `.gitignore` with `*`, so git ignores it. When a round touches a sensitive file (a `.env`, a private key, or a configuration with passwords such as WSO2 `deployment.toml`), the plan also adds `.tlsscan-backup/` to the project's `.gitignore` and to the `.dockerignore` of each Docker build context, and the copy is made only after those entries are in place. Secret values are masked in plans and diffs. TLS settings, including environment variables such as `OPENSSL_CONF`, go only in files under version control (code, Dockerfile, compose file, launcher script), never in a gitignored `.env`, so every checkout and deployment gets them. Restoring from a backup also needs your approval, and the assistant never deletes backups. It does not use `sudo`: for files that need it, such as `/etc/nginx/nginx.conf`, it gives you the commands to run.
 
 Where to put the folder depends on the client (each one documents its own skills directory). Copy or link the whole `tls-hardening` folder there, and make sure `tlsscan` is on the `PATH` the assistant uses, or that it can run `python3 -m tlsscan` from this repository.
+
+For production-readiness audits of WSO2 deployments, prodscan has its own skill, [skills/choreo-prod-audit/](skills/choreo-prod-audit/): see [prodscan/README.md](prodscan/README.md#agent-skill).
 
 ## Development
 
@@ -415,7 +272,7 @@ This tool was entirely developed using Claude Code.
 .venv/bin/python -m unittest discover tests
 ```
 
-Unit tests cover ClientHello encoding, ServerHello / HelloRetryRequest / alert parsing, cipher classification, certificate parsing (certificates built in the test, plus truncated and corrupted ones) and host-name matching, every findings rule, the three renderers, and the knowledge base. One certificate test starts a local TLS server with a throwaway self-signed certificate; it needs the `openssl` command and is skipped without it. Knowledge-base tests check that every built-in file validates, that each WSO2 product has a fix for every actionable finding, and cover override order, `extends`, component selection, error messages and HTML escaping. Skill tests check the frontmatter and size limits of the Agent Skills specification, and that the skill's references match the tool (every finding id, and the product and component ids). Compare tests cover baseline loading and the classification of changes. Production-setup tests cover the probes against local servers (including the one credentials request, sent only with the flag), the configuration review (asserting that no secret value from the file reaches any report), the attestation rules and check statuses, the CLI options, and fleet runs (validation before any socket is opened, a dry run that opens none, isolated failures, run directories never reused, comparison with the previous run). They need no network: the local servers listen on 127.0.0.1.
+Unit tests cover ClientHello encoding, ServerHello / HelloRetryRequest / alert parsing, cipher classification, certificate parsing (certificates built in the test, plus truncated and corrupted ones) and host-name matching, every findings rule, the three renderers, and the knowledge base. One certificate test starts a local TLS server with a throwaway self-signed certificate; it needs the `openssl` command and is skipped without it. Knowledge-base tests check that every built-in file validates, that each WSO2 product has a fix for every actionable finding, and cover override order, `extends`, component selection, error messages and HTML escaping. Skill tests check the frontmatter and size limits of the Agent Skills specification, and that the skill's references match the tool (every finding id, and the product and component ids). Compare tests cover baseline loading and the classification of changes. Extension tests cover, with a dummy extension, the interface prodscan builds on (`tlsscan/extension.py`). They need no network: the local TLS server listens on 127.0.0.1. prodscan's tests are in `tests/prod/` (see [prodscan/README.md](prodscan/README.md#development)); the same command runs them.
 
 ## License
 
