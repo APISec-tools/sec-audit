@@ -2,6 +2,7 @@
 
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -620,6 +621,26 @@ class CommentedSecretsTests(ReviewTestCase):
             # out of [secrets]: brackets do not make it encrypted
             ("red", "line 13: key_password"),
         })
+
+    def test_long_lines_do_not_stall_the_review(self):
+        """Valid TOML comments built to make a pattern backtrack: the review stays
+        linear. 100,000 characters took hours with the earlier header pattern."""
+        n = 100_000
+        text = "\n".join([
+            "#[" + " " * n + "x",
+            "#[[" + " " * n,
+            "# " + " . ".join(["a"] * (n // 4)),
+            "#a = '" + " " * n,
+            '#a = "' + "\\\\" * (n // 2),
+            "# password = \"" + "x" * n + "\"",
+            "#\t[ secrets\t]",
+            "#apikey = 'abc123'",
+        ]) + "\n"
+        started = time.perf_counter()
+        found = self.found(text)
+        self.assertLess(time.perf_counter() - started, 5)
+        # the tab-spaced header names [secrets]: the key there is ciphertext
+        self.assertEqual(found, set())
 
     def test_a_shipped_template_has_only_orange_examples(self):
         """The commented-out examples of the shipped templates: references, empty values,

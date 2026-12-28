@@ -46,8 +46,11 @@ _KEY_PART = r"""(?:[A-Za-z0-9_-]+|"[^"\n]*"|'[^'\n]*')"""
 _COMMENTED_RE = re.compile(
     rf"""^\s*#+\s*(?P<key>{_KEY_PART}(?:\s*\.\s*{_KEY_PART})*)\s*=\s*"""
     r"""(?:"(?P<basic>(?:[^"\\\n]|\\.)*)"|'(?P<literal>[^'\n]*)')""")
-# A table header, live or commented out: [a.b], [[a.b]], #[a.b]
-_HEADER_RE = re.compile(r"^\s*(?:#+\s*)?\[\[?\s*(?P<name>[^\[\]]+?)\s*\]\]?\s*(?:#.*)?$")
+# A table header, live or commented out: [a.b], [[a.b]], #[a.b]. The name keeps its
+# spaces, which the rule removes: a pattern that skipped them around a lazy name
+# would backtrack in cubic time on a long line of spaces (a file planted to stall
+# the review).
+_HEADER_RE = re.compile(r"^\s*(?:#+\s*)?\[\[?(?P<name>[^\[\]]*)\]\]?\s*(?:#.*)?$")
 # Values in commented-out lines that stand for a value: <password>, changeme, xxxx
 _PLACEHOLDER_RE = re.compile(r"<[^<>]*>|changeme|x{3,}", re.IGNORECASE)
 # Values that the products' shipped deployment.toml files carry in commented-out
@@ -312,7 +315,7 @@ def rule_commented_secrets(cfg: Config, rs: RuleSet, out: ConfigReview) -> None:
             continue
         header = _HEADER_RE.match(line)
         if header is not None:
-            table = header["name"].replace(" ", "").strip("'\"")
+            table = "".join(header["name"].split()).strip("'\"")
             continue
         m = _COMMENTED_RE.match(line)
         if m is None:
