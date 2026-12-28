@@ -15,7 +15,7 @@ from tlsscan.kb import KnowledgeBase, annotate, parse_fixes
 from tlsscan.report import render_html, render_text, to_json
 from tlsscan.scanner import ScanResult
 
-SECTION = "dummy"
+SECTION, SECTION2 = "dummy", "dummy2"
 
 
 def rule_dummy(r: ScanResult) -> Finding | None:
@@ -24,6 +24,19 @@ def rule_dummy(r: ScanResult) -> Finding | None:
     ext = r.extensions["dummy"]
     return Finding("dummy-bad", Severity.MUST if ext.bad else Severity.OK, "Dummy check",
                    "<b>detail</b>")
+
+
+def rule_dummy_merged(r: ScanResult) -> Finding | None:
+    """Built from both sections, as bad as the worst of those that ran (like a
+    network probe merged with a configuration review)."""
+    ext = r.extensions["dummy"]
+    if not ext.merged:
+        return None
+    seen = [bad for section, bad in ((SECTION, ext.merged_a), (SECTION2, ext.merged_b))
+            if section in r.sections and bad is not None]
+    if not seen:
+        return None
+    return Finding("dummy-merged", Severity.MUST if any(seen) else Severity.OK, "Merged")
 
 
 @dataclass
@@ -43,12 +56,18 @@ class Changes:
 @dataclass
 class Dummy:
     bad: bool = True
+    merged: bool = False     # whether dummy-merged is raised at all
+    merged_a: bool | None = False  # what each section says about it (None: nothing)
+    merged_b: bool | None = False
     name: str = "dummy"
     tool: tuple[str, str] = ("dummytool", "9.9")
     title: str = "Dummy report"
-    finding_ids: frozenset[str] = frozenset({"dummy-bad"})
-    finding_sections: dict = field(default_factory=lambda: {"dummy-bad": {SECTION}})
-    rules: tuple = (rule_dummy,)
+    finding_ids: frozenset[str] = frozenset({"dummy-bad", "dummy-merged"})
+    finding_sections: dict = field(default_factory=lambda: {
+        "dummy-bad": {SECTION}, "dummy-merged": {SECTION, SECTION2}})
+    finding_inputs: dict = field(default_factory=lambda: {
+        "dummy-merged": {SECTION, SECTION2}})
+    rules: tuple = (rule_dummy, rule_dummy_merged)
     css: str = ".dummy{color:red}"
 
     def unknowns(self, r):
@@ -67,9 +86,11 @@ class Dummy:
         nums = [ctx.fix_numbers[fx.key()] for fx in f.product_fixes] if f else []
         ctx.write("<h2>Dummy section</h2>" + " ".join(f"#{n}" for n in nums))
 
-    def compare(self, baseline, warnings):
-        warnings.append("dummy warning")
-        return Changes("from " + str(baseline.get("started")))
+    def compare(self, baseline, cmp):
+        cmp.warnings.append("dummy warning")
+        # The findings' part is complete when the extension's is made
+        return Changes("from " + str(baseline.get("started"))
+                       + " worse " + ",".join(c.id for c in cmp.worse))
 
 
 def result(ext=None, sections=("versions", SECTION)) -> ScanResult:
@@ -157,13 +178,72 @@ class ExtensionTests(unittest.TestCase):
         cmp = compare(baseline, "before.json", r, findings)
         self.assertEqual([c.id for c in cmp.worse], ["dummy-bad"])
         self.assertIn("dummy warning", cmp.warnings)
-        self.assertEqual(cmp.to_dict()["dummy_changes"], ["from " + baseline["started"]])
+        self.assertEqual(cmp.to_dict()["dummy_changes"],
+                         ["from " + baseline["started"] + " worse dummy-bad"])
         self.assertIn("dummy change: from", render_text(r, findings, colour=False, cmp=cmp))
         self.assertIn("<p>dummy change: from", render_html(r, findings, cmp=cmp))
         # A baseline that did not run the extension's section did not check its finding
         plain = to_json(result(sections=("versions",)), evaluate(result(sections=("versions",))))
         cmp = compare(plain, "plain.json", r, findings)
         self.assertEqual([c.id for c in cmp.new_checks], ["dummy-bad"])
+
+
+class MergedFindingCompareTests(unittest.TestCase):
+    """An extension's finding built from two sections (finding_inputs) is judged
+    again with only the sections the baseline ran."""
+
+    def compare(self, before: Dummy, before_sections, now: Dummy, now_sections):
+        before.merged = now.merged = True
+        then = result(before, before_sections)
+        baseline = to_json(then, evaluate(then))
+        r = result(now, now_sections)
+        return compare(baseline, "before.json", r, evaluate(r))
+
+    @staticmethod
+    def ids(changes):
+        return [c.id for c in changes if c.id == "dummy-merged"]
+
+    def test_red_only_through_a_section_the_baseline_did_not_run_is_a_new_check(self):
+        cmp = self.compare(Dummy(), (SECTION,), Dummy(merged_b=True), (SECTION, SECTION2))
+        self.assertEqual(self.ids(cmp.new_checks), ["dummy-merged"])
+        self.assertEqual(self.ids(cmp.worse), [])
+
+    def test_red_through_a_section_the_baseline_ran_is_worse(self):
+        cmp = self.compare(Dummy(), (SECTION,), Dummy(merged_a=True, merged_b=True),
+                           (SECTION, SECTION2))
+        self.assertEqual(self.ids(cmp.worse), ["dummy-merged"])
+
+    def test_green_without_the_section_that_made_it_red_is_not_rechecked(self):
+        cmp = self.compare(Dummy(merged_b=True), (SECTION, SECTION2), Dummy(), (SECTION,))
+        self.assertEqual(self.ids(cmp.not_rechecked), ["dummy-merged"])
+        self.assertEqual(self.ids(cmp.fixed), [])
+
+    def test_same_colour_from_another_section_is_fixed_and_a_new_check(self):
+        cmp = self.compare(Dummy(merged_a=True), (SECTION,), Dummy(merged_b=True),
+                           (SECTION, SECTION2))
+        self.assertEqual(self.ids(cmp.fixed), ["dummy-merged"])
+        self.assertEqual(self.ids(cmp.new_checks), ["dummy-merged"])
+        self.assertEqual(self.ids(cmp.unchanged), [])
+
+    def test_same_colour_while_the_baseline_part_measured_nothing_is_not_fixed(self):
+        """Its section ran, but measured nothing this time (a probe not asked for): what
+        the baseline flagged was not re-checked, and the rest is a new check."""
+        cmp = self.compare(Dummy(merged_a=True), (SECTION,), Dummy(merged_a=None, merged_b=True),
+                           (SECTION, SECTION2))
+        self.assertEqual(self.ids(cmp.fixed), [])
+        self.assertEqual(self.ids(cmp.not_rechecked), ["dummy-merged"])
+        self.assertEqual(self.ids(cmp.new_checks), ["dummy-merged"])
+        self.assertEqual([c.after for c in cmp.not_rechecked if c.id == "dummy-merged"], [None])
+
+    def test_worse_while_the_baseline_part_measured_nothing_is_a_new_check(self):
+        cmp = self.compare(Dummy(), (SECTION,), Dummy(merged_a=None, merged_b=True),
+                           (SECTION, SECTION2))
+        self.assertEqual(self.ids(cmp.new_checks), ["dummy-merged"])
+        self.assertEqual(self.ids(cmp.worse), [])
+
+    def test_absent_from_a_baseline_that_ran_neither_section_is_a_new_check(self):
+        cmp = self.compare(Dummy(), ("versions",), Dummy(merged_b=True), (SECTION, SECTION2))
+        self.assertEqual(self.ids(cmp.new_checks), ["dummy-merged"])
 
 
 class AddFixesTests(unittest.TestCase):

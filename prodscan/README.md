@@ -83,7 +83,7 @@ The paths go to the servlet port (9443 plus the offset) when the scanned port is
 
 ### The configuration review
 
-It compares the copy with the defaults the product ships (its `repository/resources/conf/default.json`). It flags shipped passwords and keystores, the default admin and client credentials, plain-text secrets (a value that is not a `$secret{…}`, `$env{…}` or `$sys{…}` reference), embedded H2 databases, database and LDAP connections without TLS or with a privileged account, the HTTP transport left on, the encryption key, and the product-specific settings in the table under [What is checked](#what-is-checked). It reads a copy of at most 4 MiB, and prints key paths, never values, even in error messages.
+It compares the copy with the defaults the product ships (its `repository/resources/conf/default.json`). It flags shipped passwords and keystores, the default admin and client credentials, plain-text secrets (a value that is not a `$secret{…}`, `$env{…}` or `$sys{…}` reference), secrets left in commented-out lines (which the cipher tool cannot encrypt), embedded H2 databases, database and LDAP connections without TLS or with a privileged account, the HTTP transport left on, the encryption key, and the product-specific settings in the table under [What is checked](#what-is-checked). It reads a copy of at most 4 MiB, and prints key paths (and line numbers, for commented-out lines), never values, even in error messages.
 
 ### Attestations
 
@@ -110,7 +110,7 @@ It follows the findings, in the text, HTML and JSON reports. Each check is:
 - **attested**, **verified + attested** or **verified**: done;
 - **not applicable**: attested so, or shown by the configuration (for example the read-only check of an LDAP user store, when the user store is not LDAP). Not counted in the total.
 
-`--deployment vm` or `--deployment k8s` keeps only the matching commands in the to-do list. `--compare` with an earlier `--json` report lists, besides the findings that changed, the checks whose status changed (progress, regress). The report format is described in [skills/choreo-prod-audit/references/report-format.md](../skills/choreo-prod-audit/references/report-format.md).
+`--deployment vm` or `--deployment k8s` keeps only the matching commands in the to-do list. `--compare` with an earlier `--json` report lists, besides the findings that changed, the checks whose status changed (progress, regress, and new-evidence for a check that fails only through something the baseline could not see, such as a configuration copy it did not have: not a regression). The report format is described in [skills/choreo-prod-audit/references/report-format.md](../skills/choreo-prod-audit/references/report-format.md).
 
 ## Auditing a fleet
 
@@ -176,7 +176,8 @@ The TLS and HTTP findings are tlsscan's: see [What is checked](../readme.md#what
 | Internal ports (`prod-internal-ports`) | from outside the DMZ, an internal port accepts a TCP connection | | all closed or filtered. Without `--outside`: **unknown** |
 | Portal framing (`prod-frame-ancestors`) | | a portal page has no `Content-Security-Policy` `frame-ancestors` (`X-Frame-Options` alone does not count); for Identity Server, `frame-ancestors 'none'`, which breaks the product | a `frame-ancestors` source list |
 | Default ports (`prod-default-ports`) | | port offset 0 | an offset. **Unknown** when the offset cannot be known |
-| Plain-text secrets (`prod-plaintext-secrets`) | a password, secret, key or token value in clear instead of a `$secret{…}`, `$env{…}` or `$sys{…}` reference, or a `[secrets]` value still in `[brackets]` (the cipher tool has not encrypted it) | | all references |
+| Plain-text secrets (`prod-plaintext-secrets`) | a value in clear, instead of a `$secret{…}`, `$env{…}` or `$sys{…}` reference, for a key whose name ends in password, passwd, pwd, passphrase, secret, token, key, credential(s), connectionstring or authorization (case, `_` and `-` aside; not `consumer_key` or `public_key`), or a `[secrets]` value still in `[brackets]` (the cipher tool has not encrypted it) | | all references |
+| Commented-out secrets (`prod-commented-secrets`) | a commented-out line (`# key = "value"`) gives such a key a value: the cipher tool encrypts only live values. Under a `[secrets]` header, live or commented out, only a `[bracketed]` value counts, whatever the key: any other is the cipher tool's output. Lines inside multi-line strings are text, not comments. Reported by line number and key name, never the value | the value (brackets aside) is one the shipped files carry as an example (`wso2carbon`, `admin`, `root`, `APIM+123`), which is public | none. Empty values, references and placeholders (`<…>`, `changeme`, `xxx`) are skipped |
 | Data stores (`prod-datastore`) | a production database on embedded H2 (API Manager `apim_db`, `shared_db`; Identity Server `identity_db`, `shared_db`) | a JDBC URL without TLS or with TLS off, a privileged account (`root`, `sa`, `postgres`…), `ldap://` | external, over TLS, with an application account |
 | Read-only user store (`prod-userstore-read-only`) | | an external LDAP or Active Directory user store connected read-write | read-only; not applicable when the user store is not LDAP |
 | Encryption key (`prod-encryption-key`) | Identity Server: no `[encryption] key` (it then uses the key it ships with) or the shipped key | API Manager: no key (from 4.7.0 each node generates its own, which breaks clusters) | a key of your own |

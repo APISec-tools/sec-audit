@@ -126,6 +126,7 @@ Fixes and checks can name these ids. They are measured by the network probes, or
 | `prod-frame-ancestors` | a portal sends no `Content-Security-Policy` `frame-ancestors`, or one the product breaks with |
 | `prod-default-ports` | the product runs on its default ports |
 | `prod-plaintext-secrets` | passwords or secrets stand in the configuration in plain text |
+| `prod-commented-secrets` | a commented-out line of the configuration holds a secret, which the cipher tool cannot encrypt |
 | `prod-datastore` | an embedded H2 database, a database or LDAP connection without TLS, or a root-like account |
 | `prod-userstore-read-only` | an external user store is connected read-write |
 | `prod-encryption-key` | no symmetric encryption key is configured |

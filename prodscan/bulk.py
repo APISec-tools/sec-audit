@@ -22,8 +22,9 @@ from tlsscan.report import CSS, html_tag, render_html, to_json
 from tlsscan.scanner import ScanError, Scanner, ScanResult
 
 from . import __version__
+from .compare import compare_checks, finding_changes
 from .completion import FAILED, TO_DO, Completion
-from .findings import NAME, PRODSETUP
+from .findings import CONFIG, NAME, PROD_FINDING_SECTIONS, PRODSETUP
 from .inventory import RUN_NAME, Inventory, InvTarget, System, prober_of, sections_of
 from .kb import ProdKB
 from .prodsetup import contacts
@@ -114,6 +115,26 @@ def previous_runs(inv: Inventory, current: str) -> list[Path]:
     return sorted(runs, key=lambda d: d.name, reverse=True)
 
 
+# The findings the configuration review evaluates: the review is the system's, and
+# goes with whichever target is reached first
+_REVIEWED = frozenset(fid for fid, sections in PROD_FINDING_SECTIONS.items()
+                      if CONFIG in sections)
+
+
+def reviewed_before(baselines: list[dict]) -> set[str]:
+    """The ids of the findings that a previous report of the system evaluated with
+    the configuration review, whichever of its targets carried it. The reports are
+    files from earlier runs: any other shape counts as nothing reviewed."""
+    out: set[str] = set()
+    for b in baselines:
+        sections = b.get("sections")
+        if not (isinstance(sections, list) and CONFIG in sections):
+            continue
+        out.update(f["id"] for f in b.get("findings", []) if isinstance(f, dict)
+                   and f.get("id") in _REVIEWED and f.get("severity") is not None)
+    return out
+
+
 def find_baseline(rel: str, runs: list[Path]) -> Path | None:
     for d in runs:
         f = d / f"{rel}.json"
@@ -160,19 +181,41 @@ def run_system(s: System, kb: ProdKB, inv: Inventory, run_dir: Path,
         out.comp = s.prod.complete(evidence, [tr.result for tr in out.targets
                                               if tr.result is not None])
 
+    compared: list[tuple[TargetRun, dict]] = []
+    previous: list[dict] = []  # the latest earlier report of each target, reached now or not
+    for tr in out.targets if inv.compare == "previous" else []:
+        path = find_baseline(tr.target.report, runs)
+        if path is None:
+            continue
+        try:
+            baseline = load_baseline(path)
+        except CompareError as e:
+            if tr.result is not None:
+                out.errors.append(f"{tr.target.url}: previous report: {e}")
+            continue
+        previous.append(baseline)
+        if tr.result is None:
+            continue
+        try:
+            tr.baseline = str(path)
+            tr.cmp = compare(baseline, path, tr.result, tr.findings)
+            compared.append((tr, baseline))
+        except CompareError as e:
+            out.errors.append(f"{tr.target.url}: previous report: {e}")
+    if out.comp is not None:
+        # The targets share one completion: a check failed only through new evidence
+        # on one target and through a worse finding on another regressed. A finding of
+        # the configuration review is new on a target whose previous report did not
+        # carry the review, but not to the system if another target's did.
+        new_checks, worse = finding_changes(tr.cmp for tr, _ in compared)
+        worse |= reviewed_before(previous) & new_checks
+        for tr, baseline in compared:
+            part = tr.cmp.extensions.get(NAME)
+            if part is not None:  # its warnings were given with the first comparison
+                part.changes = compare_checks(baseline, out.comp, [], new_checks, worse)
     for tr in out.targets:
         if tr.result is None:
             continue
-        baseline = None
-        if inv.compare == "previous":
-            path = find_baseline(tr.target.report, runs)
-            if path is not None:
-                try:
-                    baseline = load_baseline(path)
-                    tr.baseline = str(path)
-                    tr.cmp = compare(baseline, path, tr.result, tr.findings)
-                except CompareError as e:
-                    out.errors.append(f"{tr.target.url}: previous report: {e}")
         for fmt in inv.formats:
             rel = f"{tr.target.report}.{fmt}"
             if fmt == "json":

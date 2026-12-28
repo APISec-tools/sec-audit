@@ -26,7 +26,7 @@ from .completion import (
 )
 from .configreview import ConfigReview, review
 from .extension import attach
-from .findings import CONFIG, NAME, PRODSETUP
+from .findings import CONFIG, NAME, OFFSET_FROM_CONFIG, PRODSETUP
 from .kb import ProdCheck, ProdKB, ProdProfile, Product
 from .prodsetup import ProdProber, port_offset
 
@@ -82,7 +82,7 @@ class ProdSetup:
         if opts.port_offset is not None:
             return opts.port_offset, opts.offset_from
         if self.config is not None and self.config.offset is not None:
-            return self.config.offset, "deployment.toml"
+            return self.config.offset, OFFSET_FROM_CONFIG
         return None, ""
 
     def add_to(self, result: ScanResult, scanner: Scanner, sections: set[str],

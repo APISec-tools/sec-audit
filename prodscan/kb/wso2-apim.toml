@@ -249,6 +249,15 @@ source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/
 notes = "The snippet is the docs' example. The same applies to database, user store and [encryption] key values. Environment variables ($env{...}) and system properties ($sys{...}) are the docs' other way to keep values out of the file: https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/logins-and-passwords/set-passwords-using-vars-and-sys-props/"
 
 [[fixes]]
+id = "apim-prod-commented-secrets"
+findings = ["prod-commented-secrets"]
+title = "Delete the commented-out lines that hold secrets"
+file = "<APIM_HOME>/repository/conf/deployment.toml"
+steps = "Delete each commented-out line that the finding names (by line number). If a value was ever a real secret, change it as well, and keep the new one out of the file with Secure Vault."
+source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/logins-and-passwords/working-with-encrypted-passwords/"
+notes = "Inferred from the docs, not stated there: the cipher tool encrypts only the values listed in the [secrets] table, so a value in a commented-out line stays in the file as written. Mask the values in any plan or diff: show the line numbers and key names only."
+
+[[fixes]]
 id = "apim-prod-port-offset"
 findings = ["prod-default-ports"]
 title = "Move the server off its default ports with a port offset"

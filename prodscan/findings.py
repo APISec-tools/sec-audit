@@ -216,10 +216,18 @@ def rule_prod_frame_ancestors(r: ScanResult) -> Finding | None:
         "load balancer or with the product's header filter.")
 
 
+# ProdSetupResult.offset_from when the probes took the offset from the review
+OFFSET_FROM_CONFIG = "deployment.toml"
+
+
 def rule_prod_default_ports(r: ScanResult) -> Finding | None:
     p = _prod(r)
     measured: Measured | None = None
-    if p is not None and p.offset_known:
+    # An offset the probes took from deployment.toml is what the review read, not
+    # something the network showed: it counts only with the review's section (and
+    # --compare, judging with a baseline's sections, must not see it without).
+    if p is not None and p.offset_known and (p.offset_from != OFFSET_FROM_CONFIG
+                                             or CONFIG in r.sections):
         measured = [(Severity.COULD if p.offset == 0 else Severity.OK,
                      f"port offset {p.offset} (from {p.offset_from})")]
     return _prod_finding(
@@ -244,6 +252,19 @@ def rule_prod_plaintext_secrets(r: ScanResult) -> Finding | None:
         "Anyone who reads the file, or a backup or copy of it, gets these secrets.",
         "Encrypt them with Secure Vault (the cipher tool) and refer to them as "
         "$secret{alias}, or read them from the environment.")
+
+
+def rule_prod_commented_secrets(r: ScanResult) -> Finding | None:
+    return _prod_finding(
+        r, "prod-commented-secrets", None,
+        "Secrets in commented-out configuration lines",
+        "No secret in a commented-out configuration line",
+        "Commented-out lines keep their values in plain text. The cipher tool encrypts only "
+        "live values, so these stay readable in the file and in every copy or backup of it. "
+        "The vendor's production security guidelines ask for the passwords in configuration "
+        "files to be encrypted, which these cannot be.",
+        "Delete the commented-out lines. If a value was ever a real secret, change it as "
+        "well.")
 
 
 def rule_prod_datastore(r: ScanResult) -> Finding | None:
@@ -328,6 +349,7 @@ PROD_RULES = [
     rule_prod_frame_ancestors,
     rule_prod_default_ports,
     rule_prod_plaintext_secrets,
+    rule_prod_commented_secrets,
     rule_prod_datastore,
     rule_prod_userstore_read_only,
     rule_prod_encryption_key,
@@ -342,7 +364,7 @@ PROD_RULES = [
 PROD_FINDING_IDS = frozenset({
     "prod-default-keystore", "prod-default-credentials", "prod-client-credentials",
     "prod-plain-http", "prod-admin-exposed", "prod-internal-ports", "prod-frame-ancestors",
-    "prod-default-ports", "prod-plaintext-secrets", "prod-datastore",
+    "prod-default-ports", "prod-plaintext-secrets", "prod-commented-secrets", "prod-datastore",
     "prod-userstore-read-only", "prod-encryption-key", "prod-tryit", "prod-script-access",
     "prod-mediator-access", "prod-wsdl-secret", "prod-sensitive-query",
 })
@@ -358,6 +380,10 @@ PROD_FINDING_SECTIONS = {
     **{fid: {PRODSETUP} for fid in _PROD_NETWORK},
     **{fid: {CONFIG} for fid in PROD_FINDING_IDS - set(_PROD_BOTH) - set(_PROD_NETWORK)},
 }
+# The findings that merge the probes' evidence with the review's (see
+# tlsscan.findings FINDING_INPUTS): --compare judges them again with only the sections
+# the baseline ran, so that a review the baseline did not have is not a regression.
+PROD_FINDING_INPUTS = {fid: {PRODSETUP, CONFIG} for fid in _PROD_BOTH}
 
 def prod_unknowns(r: ScanResult) -> list[Unknown]:
     """Production-setup checks that ran but reached no verdict."""
@@ -392,9 +418,16 @@ def prod_unknowns(r: ScanResult) -> list[Unknown]:
         out.append(Unknown("prod-frame-ancestors", "Portal framing: not checked",
                            f"No portal page was received in full ({seen})."))
     if rule_prod_default_ports(r) is None:
-        out.append(Unknown(
-            "prod-default-ports", "Port offset: unknown",
-            f"The scanned port {p.scanned_port} is not one of the product's ports (a load "
-            "balancer's, perhaps), so the product's ports were probed with no offset. Give "
-            "the offset with --port-offset, or a copy of deployment.toml."))
+        if p.offset_known:  # from a deployment.toml this report does not review
+            out.append(Unknown(
+                "prod-default-ports", "Port offset: from the configuration review",
+                f"The probes used the port offset {p.offset} of deployment.toml, which this "
+                "report does not review: in a fleet run, the review is reported with the "
+                "system's first target, which judges the offset."))
+        else:
+            out.append(Unknown(
+                "prod-default-ports", "Port offset: unknown",
+                f"The scanned port {p.scanned_port} is not one of the product's ports (a "
+                "load balancer's, perhaps), so the product's ports were probed with no "
+                "offset. Give the offset with --port-offset, or a copy of deployment.toml."))
     return out

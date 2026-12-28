@@ -2,8 +2,9 @@
 
 The user copies the file off the server (scp, kubectl, helm template); prodscan reads
 the copy and never runs anything on the server. The file holds passwords: a review
-reports key paths, never a value. Values are compared with the product's published
-defaults (the ones in its repository/resources/conf/default.json), which are public.
+reports key paths (and, for commented-out lines, line numbers), never a value. Values
+are compared with the product's published defaults (the ones in its
+repository/resources/conf/default.json), which are public.
 """
 
 from __future__ import annotations
@@ -32,9 +33,28 @@ SHIPPED_APP_HASH = hashlib.sha256(SHIPPED_APP_PASSWORD.encode()).hexdigest()
 IS_SHIPPED_ENCRYPTION_KEY = "03BAFEB27A8E871CAD83C5CD4E771DAB"
 IS_SENSITIVE_QUERY_PARAMETERS = ("username", "password", "client_secret")
 
-# Last key segments that hold a secret, and a few that look like one but do not
-_SECRET_KEY_RE = re.compile(r"(?:^|[_.-])(?:password|secret|key|token)$", re.IGNORECASE)
-_NOT_SECRET_KEYS = {"consumer_key", "public_key"}
+# How the last part of a key's name ends when it holds a secret (lowercased, without
+# _ and -), and names that end like one but do not hold a secret. A name that ends in
+# "hash" ends in none of these.
+_SECRET_NAME_ENDS = ("password", "passwd", "pwd", "passphrase", "secret", "token", "key",
+                     "credential", "credentials", "connectionstring", "authorization")
+_NOT_SECRET_NAMES = {"consumerkey", "publickey"}
+
+# A commented-out assignment of a string: # key = "value" or # key = 'value', where
+# the key may be quoted or dotted (#persistent_notifier.password = "...")
+_KEY_PART = r"""(?:[A-Za-z0-9_-]+|"[^"\n]*"|'[^'\n]*')"""
+_COMMENTED_RE = re.compile(
+    rf"""^\s*#+\s*(?P<key>{_KEY_PART}(?:\s*\.\s*{_KEY_PART})*)\s*=\s*"""
+    r"""(?:"(?P<basic>(?:[^"\\\n]|\\.)*)"|'(?P<literal>[^'\n]*)')""")
+# A table header, live or commented out: [a.b], [[a.b]], #[a.b]
+_HEADER_RE = re.compile(r"^\s*(?:#+\s*)?\[\[?\s*(?P<name>[^\[\]]+?)\s*\]\]?\s*(?:#.*)?$")
+# Values in commented-out lines that stand for a value: <password>, changeme, xxxx
+_PLACEHOLDER_RE = re.compile(r"<[^<>]*>|changeme|x{3,}", re.IGNORECASE)
+# Values that the products' shipped deployment.toml files carry in commented-out
+# examples (the templates in the wso2/product-apim and wso2/product-is repositories,
+# read on 2026-12-28): public anyway
+SHIPPED_EXAMPLE_VALUES = frozenset({SHIPPED_KEYSTORE_PASSWORD, SHIPPED_ADMIN_PASSWORD,
+                                    "root", "APIM+123"})
 
 # A JDBC URL's TLS setting, by driver: True on, False off, None not set
 _JDBC_TLS = (
@@ -115,6 +135,14 @@ def plain(value: object) -> object:
     return value
 
 
+def is_secret_name(key: str) -> bool:
+    """Whether a key holds a secret, by the last part of its dotted name: it ends in
+    password, passwd, pwd, passphrase, secret, token, key, credential(s),
+    connectionstring or authorization, whatever its case, _ and -."""
+    name = key.rsplit(".", 1)[-1].lower().replace("_", "").replace("-", "")
+    return name.endswith(_SECRET_NAME_ENDS) and name not in _NOT_SECRET_NAMES
+
+
 def where(key: str) -> str:
     """A key path for a report: cleaned, as it comes from the user's file."""
     return clean_server_text(key)
@@ -129,11 +157,14 @@ def is_true(value: object) -> bool:
 
 
 class Config:
-    """A flattened deployment.toml with the product's defaults behind it."""
+    """A flattened deployment.toml with the product's defaults behind it, and the
+    file's lines (for what TOML drops: the comments)."""
 
-    def __init__(self, flat: dict[str, object], defaults: dict[str, object]):
+    def __init__(self, flat: dict[str, object], defaults: dict[str, object],
+                 lines: list[str] | None = None):
         self.flat = flat
         self.defaults = defaults
+        self.lines = lines or []
 
     def get(self, key: str) -> object:
         return self.flat.get(key)
@@ -261,12 +292,82 @@ def rule_plaintext_secrets(cfg: Config, rs: RuleSet, out: ConfigReview) -> None:
                 out.issue("prod-plaintext-secrets", "red", where(key),
                           "not encrypted yet: run the cipher tool")
             continue
-        last = key.rsplit(".", 1)[-1]
-        if (_SECRET_KEY_RE.search(last) and last.lower() not in _NOT_SECRET_KEYS
-                and not is_reference(value)):
+        if is_secret_name(key) and not is_reference(value):
             out.issue("prod-plaintext-secrets", "red", where(key),
                       "a secret in plain text: use a $secret{...} alias (Secure Vault), "
                       "$env{...} or $sys{...}")
+
+
+def rule_commented_secrets(cfg: Config, rs: RuleSet, out: ConfigReview) -> None:
+    """Secrets in commented-out lines, which the cipher tool leaves as they are. The
+    key is reported with its line number, as written, not as a full path: it may sit
+    under a commented-out table header. Under a [secrets] header (Secure Vault's
+    table, live or commented out), only a [bracketed] value is plain text: any other
+    is the cipher tool's output."""
+    out.evaluated.add("prod-commented-secrets")
+    in_string = multiline_string_lines(cfg.lines)
+    table = ""
+    for number, line in enumerate(cfg.lines, 1):
+        if number in in_string:
+            continue
+        header = _HEADER_RE.match(line)
+        if header is not None:
+            table = header["name"].replace(" ", "").strip("'\"")
+            continue
+        m = _COMMENTED_RE.match(line)
+        if m is None:
+            continue
+        parts = [x.strip("'\"") for x in re.findall(_KEY_PART, m["key"])]
+        if not is_secret_name(parts[-1]) and table != "secrets":
+            continue
+        value = plain(m["basic"] if m["basic"] is not None else m["literal"]).strip()
+        bracketed = value.startswith("[") and value.endswith("]")
+        if table == "secrets" and not bracketed:
+            continue
+        if bracketed:
+            value = value[1:-1].strip()  # what the cipher tool would encrypt
+        if not value or is_reference(value) or _PLACEHOLDER_RE.fullmatch(value):
+            continue
+        shipped = value in SHIPPED_EXAMPLE_VALUES
+        out.issue("prod-commented-secrets", "orange" if shipped else "red",
+                  f"line {number}: {where('.'.join(parts))}",
+                  "a secret in a commented-out line"
+                  + (", with a value the product ships as an example (public)"
+                     if shipped else ""))
+
+
+def multiline_string_lines(lines: list[str]) -> set[int]:
+    """The numbers of the lines that start inside a multi-line string, where a "#" is
+    text, not a comment. The file has been parsed as TOML, so a simple scan of its
+    strings and comments is enough."""
+    out: set[int] = set()
+    quote = ""  # the open string's delimiter: ", ', \"\"\" or \'\'\'
+    for number, line in enumerate(lines, 1):
+        if len(quote) == 3:
+            out.add(number)
+        i = 0
+        while i < len(line):
+            if quote:
+                if line[i] == "\\" and quote[0] == '"':
+                    i += 2
+                    continue
+                if line.startswith(quote, i):
+                    i += len(quote)
+                    quote = ""
+                    continue
+                i += 1
+                continue
+            c = line[i]
+            if c == "#":
+                break
+            if c in "\"'":
+                quote = c * 3 if line.startswith(c * 3, i) else c
+                i += len(quote)
+                continue
+            i += 1
+        if len(quote) == 1:
+            quote = ""  # a one-line string does not go on
+    return out
 
 
 def rule_client_credentials(cfg: Config, rs: RuleSet, out: ConfigReview) -> None:
@@ -458,8 +559,9 @@ def _file_name(path: str) -> str:
 
 
 _COMMON_RULES: tuple[Rule, ...] = (
-    rule_offset, rule_admin, rule_keystores, rule_plaintext_secrets, rule_client_credentials,
-    rule_datastores, rule_userstore, rule_plain_http, rule_encryption_key)
+    rule_offset, rule_admin, rule_keystores, rule_plaintext_secrets, rule_commented_secrets,
+    rule_client_credentials, rule_datastores, rule_userstore, rule_plain_http,
+    rule_encryption_key)
 
 _KEYSTORE_DEFAULTS = {
     "keystore.primary.password": SHIPPED_KEYSTORE_PASSWORD,
@@ -527,8 +629,8 @@ def review(path: str | Path, rules: str) -> ConfigReview:
             out.error = f"larger than {MAX_FILE_SIZE // (1024 * 1024)} MiB: not a deployment.toml"
             return out
         out.modified = datetime.fromtimestamp(st.st_mtime, UTC)
-        with p.open("rb") as f:
-            doc = tomllib.load(f)
+        text = p.read_bytes().decode("utf-8")
+        doc = tomllib.loads(text)
     except OSError as e:
         out.error = f"cannot read the file: {clean_server_text(e.strerror or str(e))}"
         return out
@@ -540,7 +642,8 @@ def review(path: str | Path, rules: str) -> ConfigReview:
         # Its message quotes the byte: give the position only
         out.error = f"not UTF-8 text (byte {e.start})"
         return out
-    cfg = Config(flatten(doc), rs.defaults)
+    # Lines as a text editor numbers them (str.splitlines also breaks at U+2028...)
+    cfg = Config(flatten(doc), rs.defaults, [x.rstrip("\r") for x in text.split("\n")])
     for rule in rs.rules:
         rule(cfg, rs, out)
     return out

@@ -139,9 +139,10 @@ prodscan https://HOST:9443 --product wso2-apim:management --config COPY --with "
   --attest ATTEST.toml --compare "$TMPDIR/prod-baseline.json" --json > "$TMPDIR/prod-after.json"
 ```
 
-Rescan the gateway first if anything changed there. Read `comparison`: `prod_checks` lists the checks whose status changed (`progress`, `regress`, `changed`), and the other lists the findings (`fixed`, `worse`, `unchanged`, `new_checks`, `not_rechecked`), as in tlsscan.
+Rescan the gateway first if anything changed there. Read `comparison`: `prod_checks` lists the checks whose status changed (`progress`, `regress`, `new-evidence`, `changed`), and the other lists the findings (`fixed`, `worse`, `unchanged`, `new_checks`, `not_rechecked`), as in tlsscan.
 
 - **A check regressed, or a finding is worse:** say so first. Propose restoring the backups of the change that caused it, and do it only if the user approves.
+- **A check is `new-evidence`, or a finding is in `new_checks`:** it failed only through something the baseline could not see, typically a configuration copy the baseline did not have. Your change did not cause it: report it as an existing problem, and do not restore backups because of it.
 - **A check attested done is failed** (`conflict` is set): the measurement wins. Tell the user what the finding shows.
 - **A fix did not take:** check with the user that the product was restarted with the new configuration and that the copy is fresh. Then propose one more round, through Steps 5 and 6 again: new approval and a new backup folder.
 - **Stop after three rounds,** and report what is left.

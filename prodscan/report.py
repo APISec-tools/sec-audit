@@ -15,6 +15,7 @@ from .completion import (
     ATTESTED,
     FAILED,
     NOT_APPLICABLE,
+    THIS_SCAN,
     TO_DO,
     VERIFIED,
     VERIFIED_ATTESTED,
@@ -132,9 +133,9 @@ def _failed_lines(cs: CheckStatus, by_id: dict[str, Finding], number: dict) -> l
         if m.severity is None or m.severity == Severity.OK:
             continue
         line = f"{m.finding}: {m.severity.colour}"
-        if m.source and m.source != "this scan":
+        if m.source and m.source != THIS_SCAN:
             line += f" (from {m.source})"
-        f = by_id.get(m.finding) if m.source == "this scan" else None
+        f = by_id.get(m.finding) if m.source == THIS_SCAN else None
         nums = sorted({number[fx.key()] for fx in f.product_fixes}) if f else []
         if nums:
             line += "; how to fix: " + ", ".join(f"#{n}" for n in nums)

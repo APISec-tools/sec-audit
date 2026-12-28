@@ -9,7 +9,7 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from unittest import mock
 
-from tests.prod.test_configreview import APIM_SHIPPED
+from tests.prod.test_configreview import APIM_HARDENED, APIM_SHIPPED
 from tests.prod.test_inventory import Dir, load, no_network
 from tests.prod.test_prod_cli import probes
 from prodscan import bulk
@@ -135,6 +135,91 @@ class FleetTests(unittest.TestCase):
         report = json.loads((second.run_dir / "apim-management.json").read_text())
         change = {c["id"]: c for c in report["comparison"]["prod_checks"]}["os-user"]
         self.assertEqual((change["before"], change["after"]), ("to-do", "attested"))
+
+    def test_a_system_judges_its_check_changes_with_every_target(self):
+        """The completion is the system's: new evidence on the first target (the
+        review, which the first run did not have) does not hide that the plain-HTTP
+        port of the other host now answers."""
+        two_hosts = """
+[[systems]]
+name = "apim"
+product = "wso2-apim"
+{config}
+targets = ["https://a.test:9443", "https://b.test:9443"]
+"""
+        def probes_for(open_on):
+            def prober(host, *a, **kw):
+                made = mock.Mock()
+                def run(*a, **kw):
+                    pr = probes()
+                    pr.plain_http[0].open = host == open_on
+                    return pr
+                made.run.side_effect = run
+                return made
+            return prober
+
+        def run(when, config, open_on):
+            self.d.write("fleet.toml", two_hosts.format(config=config))
+            inv = load_inventory(self.d.path / "fleet.toml", KB)
+            FakeScanner.made = []
+            with mock.patch.object(bulk, "Scanner", FakeScanner), \
+                    mock.patch("prodscan.run.ProdProber", side_effect=probes_for(open_on)):
+                return bulk.run_fleet(inv, inv.systems, KB, now=when)
+
+        run(T0, "", None)
+        second = run(T0 + timedelta(hours=1), 'config = "deployment.toml"', "b.test")
+        apim = second.systems[0]
+        a, b = (json.loads((second.run_dir / f"{n}.json").read_text())["comparison"]
+                for n in ("apim-target-1", "apim-target-2"))
+        self.assertIn("prod-plain-http", [c["id"] for c in a["new_checks"]])
+        self.assertIn("prod-plain-http", [c["id"] for c in b["worse"]])
+        # Both targets' reports, and the summary, call it a regression
+        for cmp in (a, b):
+            kinds = {c["id"]: c["kind"] for c in cmp["prod_checks"]}
+            self.assertEqual(kinds["open-ports"], "regress")
+        self.assertGreaterEqual(apim.changes()["regress"], 1)
+
+    def test_a_review_that_moved_to_another_target_still_regresses(self):
+        """Run N-1 reviews the configuration with target A; run N, A is down, so B
+        carries the review. A secret added in plain text since is a regression of the
+        system, though B's own previous report had no review."""
+        two_hosts = """
+[[systems]]
+name = "apim"
+product = "wso2-apim"
+config = "deployment.toml"
+targets = ["https://a.test:9443", "https://b.test:9443"]
+"""
+        def run(when, config, down=()):
+            self.d.write("deployment.toml", config)
+            self.d.write("fleet.toml", two_hosts)
+            inv = load_inventory(self.d.path / "fleet.toml", KB)
+
+            class Scanner(FakeScanner):
+                def __init__(self, host, port, **kw):
+                    if host in down:
+                        raise ScanError(f"{host}:{port}: connect: refused")
+                    super().__init__(host, port, **kw)
+            with mock.patch.object(bulk, "Scanner", Scanner), \
+                    mock.patch("prodscan.run.ProdProber") as prober:
+                prober.return_value.run.side_effect = lambda *a, **kw: probes()
+                return bulk.run_fleet(inv, inv.systems, KB, now=when)
+
+        first = run(T0, APIM_HARDENED)
+        a = json.loads((first.run_dir / "apim-target-1.json").read_text())
+        self.assertIn("config", a["sections"])
+        status = {c["id"]: c["status"] for c in a["prod_setup"]["checks"]}
+        self.assertEqual(status["secure-vault"], "verified")
+        leaked = APIM_HARDENED + '\n[custom.integration]\nclient_secret = "abc123"\n'
+        second = run(T0 + timedelta(hours=1), leaked, down={"a.test"})
+        b = json.loads((second.run_dir / "apim-target-2.json").read_text())
+        self.assertIn("config", b["sections"])
+        # B's own previous report had no review: a new check for B
+        self.assertIn("prod-plaintext-secrets", [c["id"] for c in b["comparison"]["new_checks"]])
+        # but the system had reviewed it: the check regressed
+        kinds = {c["id"]: c["kind"] for c in b["comparison"]["prod_checks"]}
+        self.assertEqual(kinds["secure-vault"], "regress")
+        self.assertGreaterEqual(second.systems[0].changes()["regress"], 1)
 
     def test_a_run_directory_is_never_reused(self):
         self.run_fleet(T0, self.inv.systems[:1])

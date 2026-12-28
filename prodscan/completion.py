@@ -83,6 +83,10 @@ class Attestations:
     notes: list[str] = field(default_factory=list)   # lines ignored, stale dates
 
 
+# Evidence.label of the scan being reported
+THIS_SCAN = "this scan"
+
+
 @dataclass
 class Evidence:
     """The findings of one scan: this one, or an earlier report (--with)."""
@@ -99,6 +103,7 @@ class Measurement:
     finding: str
     severity: Severity | None       # None: not evaluated
     source: str | None              # Evidence.label it came from
+    sources: tuple[str, ...] = ()   # every Evidence.label with that severity, source first
 
 
 @dataclass
@@ -267,7 +272,7 @@ def attestation_template(product: Product, checks: Iterable[ProdCheck], today: d
 
 def evidence_from_scan(findings: Iterable[Finding], component: str | None,
                        sections: Iterable[str], *, not_applicable: Iterable[str] = (),
-                       outside: bool = False, label: str = "this scan") -> Evidence:
+                       outside: bool = False, label: str = THIS_SCAN) -> Evidence:
     return Evidence(label, component, {f.id: f.severity for f in findings},
                     set(not_applicable), set(sections), outside)
 
@@ -330,7 +335,8 @@ def _measure(check: ProdCheck, evidence: list[Evidence]) -> list[Measurement]:
         seen = [(e.findings[fid], e.label) for e in sources if fid in e.findings]
         if seen:
             severity, label = max(seen, key=lambda x: x[0])
-            out.append(Measurement(fid, severity, label))
+            out.append(Measurement(fid, severity, label,
+                                   tuple(dict.fromkeys(lb for s, lb in seen if s == severity))))
         else:
             out.append(Measurement(fid, None, None))
     return out

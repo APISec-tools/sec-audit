@@ -762,12 +762,19 @@ RESCOPED_FINDING_IDS = frozenset({"cert-key", "cert-signature", "mozilla-interme
 def judged_with_less(r: ScanResult, fid: str, *, intermediates: bool = True,
                      trust_anchor: bool = True, newer_scope: bool = True,
                      sections: set[str] | None = None) -> Finding | None:
-    """`fid` (one of RESCOPED_FINDING_IDS) as a scan that saw less would have judged
-    it: without the intermediate certificates, without the trust anchor, or, with
-    newer_scope False, as tlsscan judged it before the report had a `checks` list
-    (no RSA exponent check, no elliptic curve groups outside the profile). `sections`,
-    if given, are those the other scan ran (for mozilla-intermediate). --compare
-    uses it to tell what a baseline could not have seen from a real change."""
+    """`fid` (one of RESCOPED_FINDING_IDS, or an extension's id in its
+    finding_inputs) as a scan that saw less would have judged it: without the
+    intermediate certificates, without the trust anchor, or, with newer_scope False,
+    as tlsscan judged it before the report had a `checks` list (no RSA exponent check,
+    no elliptic curve groups outside the profile). `sections`, if given, are those the
+    other scan ran (for mozilla-intermediate and the extensions' ids: their rules
+    read only the sections that ran). --compare uses it to tell what a baseline could
+    not have seen from a real change."""
+    for ext in r.extensions.values():
+        if fid in ext.finding_inputs:
+            less = r if sections is None else replace(r, sections=r.sections & sections)
+            return next((f for rule in ext.rules
+                         if (f := rule(less)) is not None and f.id == fid), None)
     if fid == "mozilla-intermediate":
         if sections is not None:
             r = replace(r, sections=r.sections & sections,
@@ -1191,6 +1198,14 @@ def finding_sections(r: ScanResult) -> dict[str, set[str]]:
     out = dict(FINDING_SECTIONS)
     for ext in r.extensions.values():
         out.update(ext.finding_sections)
+    return out
+
+
+def finding_inputs(r: ScanResult) -> dict[str, set[str]]:
+    """FINDING_INPUTS, with the extensions' ids added."""
+    out = dict(FINDING_INPUTS)
+    for ext in r.extensions.values():
+        out.update(ext.finding_inputs)
     return out
 
 

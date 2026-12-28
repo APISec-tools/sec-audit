@@ -114,7 +114,7 @@ id = "secure-vault"
 section = "runtime"
 title = "Encrypt passwords in configuration files"
 source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
-verified_by = ["prod-plaintext-secrets"]
+verified_by = ["prod-plaintext-secrets", "prod-commented-secrets"]
 
 [[prod_checks]]
 id = "default-ports"

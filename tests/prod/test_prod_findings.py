@@ -201,6 +201,18 @@ class NetworkTests(unittest.TestCase):
         self.assertNotIn("prod-default-credentials", findings(r))
         self.assertNotIn("prod-default-credentials", unknown_ids(r))
 
+    def test_an_offset_from_the_review_counts_only_with_it(self):
+        """The probes took it from deployment.toml: the network did not show it."""
+        p = prod(offset=0, offset_from="deployment.toml")
+        r = scan(p)  # the probes without the review (another target of a fleet system)
+        self.assertNotIn("prod-default-ports", findings(r))
+        # Not a lost check: an unknown says where the offset is judged
+        [u] = [u for u in unknowns(r) if u.id == "prod-default-ports"]
+        self.assertEqual(u.title, "Port offset: from the configuration review")
+        self.assertIn("offset 0 of deployment.toml", u.detail)
+        f = findings(scan(p, config(evaluated={"prod-default-ports"})))["prod-default-ports"]
+        self.assertIn("port offset 0 (from deployment.toml)", f.evidence)
+
     def test_port_offset(self):
         f = findings(scan(prod(offset=0, offset_from="--port-offset")))["prod-default-ports"]
         self.assertEqual((f.severity, f.evidence),

@@ -246,7 +246,8 @@ restricted_query_parameters = ["username", "password", "client_secret", "code_ve
 """
 
 APIM_IDS = {"prod-default-ports", "prod-default-credentials", "prod-default-keystore",
-            "prod-plaintext-secrets", "prod-client-credentials", "prod-datastore",
+            "prod-plaintext-secrets", "prod-commented-secrets", "prod-client-credentials",
+            "prod-datastore",
             "prod-userstore-read-only", "prod-plain-http", "prod-encryption-key",
             "prod-tryit", "prod-script-access", "prod-mediator-access", "prod-wsdl-secret"}
 IS_IDS = (APIM_IDS - {"prod-tryit", "prod-script-access", "prod-mediator-access",
@@ -421,6 +422,8 @@ class SecretsTests(ReviewTestCase):
             [secrets]
             admin_password = "[SENTINEL-22]"
             other = "SENTINEL-23"
+            #old_password = "SENTINEL-24"
+            # legacy.token = 'SENTINEL-25'
             """)
         for rules in configreview.RULE_SETS:
             with self.subTest(rules):
@@ -469,10 +472,177 @@ class SecretsTests(ReviewTestCase):
             key_manager = "abc"
             hash = "abc"
             empty_password = ""
+            password_hash = "abc"
             [b]
             api_key = "abc"
             """)
         self.assertEqual({w for _, _, w in self.issues(r, "prod-plaintext-secrets")}, {"b.api_key"})
+
+    def test_secret_names(self):
+        """The last part of the name, whatever its case, _ and -."""
+        for key in ("a.password", "a.db_passwd", "a.pwd", "a.key-passphrase", "a.client_secret",
+                    "a.refresh_token", "a.apikey", "a.moesifKey", "a.credential",
+                    "a.aws_credentials", "a.connectionString", "a.connection_string",
+                    "a.basic_authorization", "a.PASSWORD"):
+            with self.subTest(key):
+                self.assertTrue(configreview.is_secret_name(key))
+        for key in ("a.password_hash", "a.passwordHash", "a.consumer_key", "a.consumerKey",
+                    "a.public_key", "a.key_manager", "a.keystore", "a.password.enabled",
+                    "a.auth_header", "a.username"):
+            with self.subTest(key):
+                self.assertFalse(configreview.is_secret_name(key))
+
+
+class CommentedSecretsTests(ReviewTestCase):
+    def found(self, text: str, rules: str = "wso2-apim") -> set[tuple[str, str]]:
+        r = self.review(text, rules)
+        self.assertIsNone(r.error)
+        self.assertIn("prod-commented-secrets", r.evaluated)
+        return {(i.severity, i.where) for i in r.issues_for("prod-commented-secrets")}
+
+    def test_secrets_in_commented_out_lines(self):
+        found = self.found("""
+            [apim.ai.embedding_provider.properties]
+            #apikey = "abc123"
+              ## persistent_notifier.password = 'abc123'
+            # "quoted.key" . 'last_token' = "abc123"
+            #[keystore.internal]
+            #password = "abc123"
+            #connectionString = "Server=db;Password=abc123"
+            """)
+        self.assertEqual(found, {
+            ("red", "line 3: apikey"),
+            ("red", "line 4: persistent_notifier.password"),
+            ("red", "line 5: quoted.key.last_token"),
+            # under a commented-out table: the key as written, with its line
+            ("red", "line 7: password"),
+            ("red", "line 8: connectionString"),
+        })
+        r = self.review("#apikey = 'abc123'\n")
+        [i] = r.issues_for("prod-commented-secrets")
+        self.assertEqual(i.what, "a secret in a commented-out line")
+
+    def test_what_is_not_a_secret_or_not_one_of_yours(self):
+        found = self.found("""
+            #password = ""
+            #password = "   "
+            #password = "$secret{admin_password}"
+            #key_password = "$ref{keystore.primary.key_password}"
+            #token = "$env{TOKEN}"
+            #secret = "${admin.secret}"
+            #password = "<password>"
+            #password = "changeme"
+            #password= "xxxx"
+            #password = "XXX"
+            #password_hash = "abc123"
+            #consumer_key = "abc123"
+            #username = "abc123"
+            #enable_password = true
+            #retries_token = 3
+            #password = $secret{x}
+            # The admin password = "abc123" is not an assignment
+            password_x = 1
+            """)
+        self.assertEqual(found, set())
+
+    def test_shipped_example_values_are_orange(self):
+        found = self.found("""
+            #password =  "wso2carbon"
+            #service_password = "admin"
+            #persistent_notifier.password = "root"
+            #password = "APIM+123"
+            #password = "<![CDATA[wso2carbon]]>"
+            #password = "<![CDATA[abc123]]>"
+            """)
+        self.assertEqual(found, {
+            ("orange", "line 2: password"), ("orange", "line 3: service_password"),
+            ("orange", "line 4: persistent_notifier.password"), ("orange", "line 5: password"),
+            ("orange", "line 6: password"),
+            # a CDATA wrapper is not a placeholder
+            ("red", "line 7: password"),
+        })
+
+    def test_live_lines_and_trailing_comments_are_not_this_finding(self):
+        found = self.found("""
+            [a]
+            password = "$secret{p}"  # was "abc123"
+            name = "x" #password = "abc123"
+            """)
+        self.assertEqual(found, set())
+
+    def test_line_numbers_are_those_an_editor_shows(self):
+        """CRLF line ends, and a line separator (U+2028) in a comment, which TOML
+        allows and str.splitlines would count as a line break."""
+        path = self.dir / "crlf.toml"
+        path.write_bytes('[a]\r\n# note \u2028 here\r\n\r\n#apikey = "abc123"\r\n'
+                         .encode("utf-8"))
+        r = review(path, "wso2-apim")
+        self.assertIsNone(r.error)
+        self.assertEqual({i.where for i in r.issues_for("prod-commented-secrets")},
+                         {"line 4: apikey"})
+
+    def test_lines_inside_multi_line_strings_are_text(self):
+        found = self.found("""
+            [a]
+            note = \"\"\"
+            # password = "abc123"
+            says \\\"\"\" still open
+            \"\"\"
+            other = '''
+            #token = "abc123"
+            '''
+            one_line = "# secret = 'abc123'"
+            #apikey = "abc123"
+            """)
+        self.assertEqual(found, {("red", "line 11: apikey")})
+
+    def test_secure_vault_table(self):
+        """Under [secrets], live or commented out, a value is the cipher tool's output
+        unless it is in [brackets], whatever the key's name."""
+        found = self.found("""
+            [secrets]
+            admin_password = "a2V5"
+            #old_admin_password = "kXy7RVa3EncryptedBase64=="
+            #admin = "[abc123]"
+            #keystore_password = "[wso2carbon]"
+            #empty = "[ ]"
+            #[secrets]
+            #other = "kXy7RVa3EncryptedBase64=="
+            #[keystore.internal]
+            #password = "abc123"
+            [ "a" . b ]
+            #key_password = "[abc123]"
+            """)
+        self.assertEqual(found, {
+            ("red", "line 5: admin"),
+            ("orange", "line 6: keystore_password"),
+            ("red", "line 11: password"),
+            # out of [secrets]: brackets do not make it encrypted
+            ("red", "line 13: key_password"),
+        })
+
+    def test_a_shipped_template_has_only_orange_examples(self):
+        """The commented-out examples of the shipped templates: references, empty values,
+        placeholders and public example values (excerpts of wso2/product-apim and
+        wso2/product-is)."""
+        found = self.found("""
+            #[keystore.tls]
+            #file_name =  "wso2carbon.jks"
+            #password =  "wso2carbon"
+            #key_password =  "wso2carbon"
+            #[apim.key_manager]
+            #password = "$ref{super_admin.password}"
+            #[apim.notification]
+            #password = "APIM+123"
+            #persistent_notifier.password = "root"
+            #service_password = "admin"
+            #[output_adapter.email]
+            #password= "xxxx"
+            #site_key = ""
+            #secret_key = ""
+            """)
+        self.assertEqual({s for s, _ in found}, {"orange"})
+        self.assertEqual(len(found), 5)
 
 
 class RuleTests(ReviewTestCase):

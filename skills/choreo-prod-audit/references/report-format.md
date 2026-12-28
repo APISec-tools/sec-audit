@@ -21,7 +21,7 @@ tlsscan's finding ids (`legacy-protocols`, `cbc`, `cert-key`, `hsts`, `server-he
 
 | Field | Meaning |
 |---|---|
-| `id` | Production-setup finding id: `prod-default-keystore`, `prod-default-credentials`, `prod-client-credentials`, `prod-plain-http`, `prod-admin-exposed`, `prod-internal-ports`, `prod-frame-ancestors`, `prod-default-ports`, `prod-plaintext-secrets`, `prod-datastore`, `prod-userstore-read-only`, `prod-encryption-key`, `prod-tryit`, `prod-script-access`, `prod-mediator-access`, `prod-wsdl-secret`, `prod-sensitive-query` |
+| `id` | Production-setup finding id: `prod-default-keystore`, `prod-default-credentials`, `prod-client-credentials`, `prod-plain-http`, `prod-admin-exposed`, `prod-internal-ports`, `prod-frame-ancestors`, `prod-default-ports`, `prod-plaintext-secrets`, `prod-commented-secrets`, `prod-datastore`, `prod-userstore-read-only`, `prod-encryption-key`, `prod-tryit`, `prod-script-access`, `prod-mediator-access`, `prod-wsdl-secret`, `prod-sensitive-query` |
 
 Their `evidence` for configuration issues reads `deployment.toml: KEY.PATH: what is wrong`, with no value. For the probes, it names the port (with its role and the offset) or the path, and what answered.
 
@@ -64,7 +64,7 @@ Each entry of `checks`:
 
 ## comparison (only with --compare BASELINE.json)
 
-As in tlsscan: `fixed`, `improved`, `unchanged`, `worse`, `new_checks` and `not_rechecked` list the findings by colour, and `warnings` flags problems such as a baseline from another host. prodscan adds `prod_checks`: the checks whose status changed, each with `id`, `title`, `before` (null if the baseline did not have the check), `after` and `kind` (`progress`, `regress` or `changed`). It is empty, with a warning, when the baseline had no `prod_setup`.
+As in tlsscan: `fixed`, `improved`, `unchanged`, `worse`, `new_checks` and `not_rechecked` list the findings by colour, and `warnings` flags problems such as a baseline from another host. prodscan adds `prod_checks`: the checks whose status changed, each with `id`, `title`, `before` (null if the baseline did not have the check), `after` and `kind` (`progress`, `regress`, `new-evidence` or `changed`). It is empty, with a warning, when the baseline had no `prod_setup`. `new-evidence` is a check that is failed now only through findings listed in `new_checks`, such as a finding that merges the network probes with the configuration review, from a baseline that had no review: the problem may well predate the baseline, so it is not a regression. A check that failed through a report passed with `--with`, or that the baseline had measured through one, counts as `regress`, since that report was not compared. In a fleet run, a finding of the configuration review counts as compared when any target's previous report carried the review: the review goes with the system's first reachable target, which may change between runs.
 
 ## Fleet runs (prodscan --inventory)
 

@@ -7,15 +7,23 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from tlsscan.compare import Comparison
 from tlsscan.extension import HtmlContext, TextContext
 from tlsscan.findings import Finding, Unknown
 from tlsscan.scanner import ScanResult
 
 from . import __version__
-from .compare import CheckChanges, compare_checks
+from .compare import CheckChanges, compare_checks, finding_changes
 from .completion import Completion
 from .configreview import ConfigReview
-from .findings import NAME, PROD_FINDING_IDS, PROD_FINDING_SECTIONS, PROD_RULES, prod_unknowns
+from .findings import (
+    NAME,
+    PROD_FINDING_IDS,
+    PROD_FINDING_INPUTS,
+    PROD_FINDING_SECTIONS,
+    PROD_RULES,
+    prod_unknowns,
+)
 from .prodsetup import ProdSetupResult
 from .report import CSS, STATUS_LABEL, prod_html, prod_json, prod_text
 
@@ -34,6 +42,8 @@ class ProdSetupExtension:
     finding_ids: frozenset[str] = PROD_FINDING_IDS
     finding_sections: dict[str, set[str]] = field(
         default_factory=lambda: dict(PROD_FINDING_SECTIONS))
+    finding_inputs: dict[str, set[str]] = field(
+        default_factory=lambda: dict(PROD_FINDING_INPUTS))
     rules: Sequence = tuple(PROD_RULES)
     css: str = CSS
 
@@ -51,11 +61,11 @@ class ProdSetupExtension:
         if self.completion is not None:
             prod_html(self, self.completion, ctx)
 
-    def compare(self, baseline: dict, warnings: list[str]) -> CheckChanges | None:
+    def compare(self, baseline: dict, cmp: Comparison) -> CheckChanges | None:
         if self.completion is None:
             return None
-        return CheckChanges(compare_checks(baseline, self.completion, warnings),
-                            STATUS_LABEL)
+        return CheckChanges(compare_checks(baseline, self.completion, cmp.warnings,
+                                           *finding_changes([cmp])), STATUS_LABEL)
 
 
 def attach(r: ScanResult) -> ProdSetupExtension:

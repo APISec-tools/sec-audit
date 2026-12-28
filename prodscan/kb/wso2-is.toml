@@ -373,6 +373,15 @@ source = "https://is.docs.wso2.com/en/latest/deploy/security/encrypt-passwords-w
 notes = "Environment variables and system properties are the docs' other way to keep values out of the file: https://is.docs.wso2.com/en/latest/deploy/security/set-passwords-using-environment-variables-or-system-properties/"
 
 [[fixes]]
+id = "is-prod-commented-secrets"
+findings = ["prod-commented-secrets"]
+title = "Delete the commented-out lines that hold secrets"
+file = "<IS_HOME>/repository/conf/deployment.toml"
+steps = "Delete each commented-out line that the finding names (by line number). If a value was ever a real secret, change it as well, and keep the new one out of the file with the cipher tool."
+source = "https://is.docs.wso2.com/en/latest/deploy/security/encrypt-passwords-with-cipher-tool/"
+notes = "Inferred from the docs, not stated there: the cipher tool encrypts only the values listed in the [secrets] table, so a value in a commented-out line stays in the file as written. Mask the values in any plan or diff: show the line numbers and key names only."
+
+[[fixes]]
 id = "is-prod-port-offset"
 findings = ["prod-default-ports"]
 title = "Move the server off its default ports with a port offset"

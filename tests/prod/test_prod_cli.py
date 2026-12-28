@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
 
-from tests.prod.test_configreview import APIM_SHIPPED
+from tests.prod.test_configreview import APIM_SHIPPED, IS_SHIPPED
 from prodscan.cli import EXIT_ERROR, EXIT_MUST, EXIT_OK, main
 from tlsscan.constants import TLS12
 from prodscan.prodsetup import CredentialsResult, PortProbe, ProdSetupResult
@@ -315,12 +315,78 @@ class ScanTests(unittest.TestCase):
         changes = {c["id"]: c for c in json.loads(out)["comparison"]["prod_checks"]}
         self.assertEqual((changes["os-user"]["before"], changes["os-user"]["after"],
                           changes["os-user"]["kind"]), ("to-do", "attested", "progress"))
-        # deployment.toml still has admin/admin: measured, so it fails
+        # deployment.toml still has admin/admin: measured, so it fails, but only through
+        # the review, which the baseline did not have: no regression
         self.assertEqual((changes["admin-credentials"]["after"],
-                          changes["admin-credentials"]["kind"]), ("failed", "regress"))
+                          changes["admin-credentials"]["kind"]), ("failed", "new-evidence"))
         checks = {c["id"]: c for c in json.loads(out)["prod_setup"]["checks"]}
         sources = {m["from"] for c in checks.values() for m in c["verified_by"] if m["from"]}
         self.assertIn("this scan", sources)
+
+    def compare_plain_http(self, first_open: bool, then_open: bool) -> tuple[dict, str]:
+        """An Identity Server scanned without a configuration copy, then with one
+        that leaves plain HTTP on (the shipped default), its port answering or not."""
+        def is_probes(open_):
+            pr = ProdSetupResult(offset=0, offset_from="the scanned port", outside=False,
+                                 paths_port=9443, scanned_port=9443)
+            pr.plain_http = [PortProbe(9763, 9763, "plain-http", "HTTP servlet transport",
+                                       "red", open_, "accepts connections" if open_
+                                       else "no answer (filtered)")]
+            return pr
+        first = Run("https://h.test", "--product", "wso2-is", "--json",
+                    result=scan_result(), prod=is_probes(first_open))
+        _, out, _ = first()
+        before = self.files.write("before.json", out)
+        config = self.files.write("is.toml", IS_SHIPPED)
+        args = ("https://h.test", "--product", "wso2-is", "--config", config,
+                "--compare", before)
+        _, out, _ = Run(*args, "--json", result=scan_result(), prod=is_probes(then_open))()
+        _, text, _ = Run(*args, "--no-color", result=scan_result(),
+                         prod=is_probes(then_open))()
+        return json.loads(out)["comparison"], text
+
+    def test_a_firewalled_transport_the_new_review_finds_on_is_no_regression(self):
+        """The port was filtered both times (a firewall): only the review, which the
+        baseline did not have, says the transport is on."""
+        cmp, text = self.compare_plain_http(False, False)
+        self.assertIn("prod-plain-http", [c["id"] for c in cmp["new_checks"]])
+        self.assertNotIn("prod-plain-http", [c["id"] for c in cmp["worse"]])
+        changes = {c["id"]: c for c in cmp["prod_checks"]}
+        self.assertEqual((changes["disable-http"]["before"], changes["disable-http"]["after"],
+                          changes["disable-http"]["kind"]),
+                         ("verified", "failed", "new-evidence"))
+        self.assertNotIn("regress", [c["kind"] for c in cmp["prod_checks"]])
+        self.assertIn("check new-evidence", text)
+        self.assertNotIn("check regress", text)
+
+    def test_a_transport_that_now_answers_is_a_regression(self):
+        cmp, _ = self.compare_plain_http(False, True)
+        self.assertIn("prod-plain-http", [c["id"] for c in cmp["worse"]])
+        changes = {c["id"]: c for c in cmp["prod_checks"]}
+        self.assertEqual(changes["disable-http"]["kind"], "regress")
+
+    def test_a_login_not_tried_again_is_not_fixed(self):
+        """The baseline's login with the default credentials worked; this run reviews
+        a configuration that still has them, without trying the login: what the
+        baseline saw was not re-checked, and the review's part is a new check."""
+        accepted = probes()
+        accepted.credentials = CredentialsResult("/api/am/admin/v4/settings", "admin",
+                                                 status="HTTP/1.1 200", code=200)
+        _, out, _ = Run("https://h.test", "--product", "wso2-apim", "--json",
+                        result=scan_result(), prod=accepted)()
+        self.assertIn(("prod-default-credentials", "red"),
+                      {(f["id"], f["severity"]) for f in json.loads(out)["findings"]})
+        before = self.files.write("before.json", out)
+        not_tried = probes()
+        not_tried.credentials = None
+        _, out, _ = Run("https://h.test", "--product", "wso2-apim", "--config", self.config,
+                        "--compare", before, "--json", result=scan_result(), prod=not_tried)()
+        cmp = json.loads(out)["comparison"]
+        ids = {k: [c["id"] for c in cmp[k]] for k in ("fixed", "unchanged", "not_rechecked",
+                                                      "new_checks")}
+        self.assertNotIn("prod-default-credentials", ids["fixed"])
+        self.assertIn("prod-default-credentials", ids["not_rechecked"])
+        self.assertIn("prod-default-credentials", ids["new_checks"])
 
     def test_compare_with_a_baseline_without_prod_setup(self):
         plain = self.files.write("plain.json", json.dumps(

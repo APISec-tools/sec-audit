@@ -14,7 +14,10 @@ that got worse only through intermediate certificates the baseline could not
 check, and a mozilla-intermediate finding whose cause is in a test the baseline
 did not run. When a finding keeps its colour only through such a part, what the
 baseline had flagged is gone: it is listed as fixed (or improved), and the rest as a
-new check.
+new check. An extension's finding built from several sections (its finding_inputs,
+such as a network probe merged with a configuration review) is judged the same way.
+
+The extensions' parts of the comparison are made last, with the findings' part.
 """
 
 from __future__ import annotations
@@ -26,10 +29,10 @@ from typing import TYPE_CHECKING
 
 from .findings import (
     CERT_FINDING_IDS,
-    FINDING_INPUTS,
     RESCOPED_FINDING_IDS,
     Finding,
     Severity,
+    finding_inputs,
     finding_sections,
     judged_with_less,
 )
@@ -101,10 +104,6 @@ def compare(baseline: dict, path: str | Path, r: ScanResult,
     # every value of it that a report prints is cleaned like server text (_shown).
     started = baseline.get("started")
     cmp = Comparison(str(path), None if started is None else _shown(started))
-    for name, ext in r.extensions.items():
-        changes = ext.compare(baseline, cmp.warnings)
-        if changes is not None:
-            cmp.extensions[name] = changes
     target = baseline.get("target") or {}
     if (target.get("host"), target.get("port")) != (r.host, r.port):
         cmp.warnings.append(
@@ -123,8 +122,9 @@ def compare(baseline: dict, path: str | Path, r: ScanResult,
             "the baseline scan reached no TLS handshake (the server was down, or did not "
             "speak TLS then), so it checked nothing: no finding of this scan counts as worse")
 
-    checked = (_checked_by(baseline, r.sections, finding_sections(r)) if reached
-               else (lambda _fid: False))
+    inputs = finding_inputs(r)
+    checked = (_checked_by(baseline, r.sections, finding_sections(r), inputs) if reached
+               else (lambda _fid, whole=True: False))
     for fid, old in before.items():
         new = now.get(fid)
         b = old["severity"]
@@ -147,19 +147,19 @@ def compare(baseline: dict, path: str | Path, r: ScanResult,
             (cmp.fixed if a == "green" else cmp.improved).append(change)
         elif _RANK[a] > _RANK[b]:
             # A rescoped finding is judged again by what the baseline could see.
-            if _seen_only_now(fid, baseline, r, b) if fid in RESCOPED_FINDING_IDS \
+            if _seen_only_now(fid, baseline, r, b) if _rescoped(fid, r) \
                     else not checked(fid):
                 cmp.new_checks.append(change)
             else:
                 cmp.worse.append(change)
         elif a != "green":
             then = _baseline_view(fid, baseline, r)
-            if then is None or _RANK[then] >= _RANK[b]:
+            if then is None or (then != _UNMEASURED and _RANK[then] >= _RANK[b]):
                 cmp.unchanged.append(change)
                 continue
             # Same colour, but only through what the baseline could not see.
             old_part = Change(fid, _shown(old.get("title", fid)), b, then)
-            if not _inputs_rechecked(fid, baseline, r):
+            if then == _UNMEASURED or not _inputs_rechecked(fid, baseline, r):
                 old_part.after = None
                 cmp.not_rechecked.append(old_part)
             else:
@@ -169,11 +169,19 @@ def compare(baseline: dict, path: str | Path, r: ScanResult,
         if fid not in before and new.severity != Severity.OK:
             change = Change(fid, new.title, None, new.severity.colour)
             was_checked = checked(fid)
-            if fid == "mozilla-intermediate" and reached:
-                # Absent from a baseline that ran only the groups test and found none
-                # outside the profile: that part was checked, the ciphers were not.
-                was_checked = not _seen_only_now(fid, baseline, r, "green")
+            if fid in inputs and reached:
+                # Absent from a baseline that ran only some of its sections and found
+                # nothing there (mozilla-intermediate with the groups test only, and
+                # none outside the profile): that part was checked, the rest was not.
+                was_checked = checked(fid, whole=False) \
+                    and not _seen_only_now(fid, baseline, r, "green")
             (cmp.worse if was_checked else cmp.new_checks).append(change)
+    # The extensions' parts come last: they may need to know which findings got
+    # worse and which are new checks.
+    for name, ext in r.extensions.items():
+        changes = ext.compare(baseline, cmp)
+        if changes is not None:
+            cmp.extensions[name] = changes
     return cmp
 
 
@@ -209,31 +217,45 @@ def _read_cas(baseline: dict) -> bool:
         or isinstance(cert.get("trust_anchor"), dict)
 
 
+def _rescoped(fid: str, r: ScanResult) -> bool:
+    """Whether `fid` can be judged again with only what the baseline could see
+    (judged_with_less): tlsscan's rescoped findings, and every finding built from
+    several sections, tlsscan's or an extension's."""
+    return fid in RESCOPED_FINDING_IDS or fid in finding_inputs(r)
+
+
+# _baseline_view: this scan measured none of what the baseline could see of a finding
+_UNMEASURED = "unmeasured"
+
+
 def _baseline_view(fid: str, baseline: dict, r: ScanResult) -> str | None:
-    """The colour of `fid` in this scan, judged by what the baseline could see, or
-    None when that cannot be told: `fid` has one fixed scope, or the baseline read some
-    CA certificates but not all, so its colour may come from one that it did read."""
-    if fid not in RESCOPED_FINDING_IDS:
+    """The colour of `fid` in this scan, judged by what the baseline could see;
+    _UNMEASURED when this scan measured none of that (a probe that did not run, a
+    certificate it could not fetch); None when that cannot be told: `fid` has one
+    fixed scope, or the baseline read some CA certificates but not all, so its colour
+    may come from one that it did read."""
+    if not _rescoped(fid, r):
         return None
     if fid in CHAIN_FINDING_IDS and _read_cas(baseline) \
             and _baseline_cert(baseline).get("intermediates_checked") is not True:
         return None
     then = _judged_as_baseline(fid, baseline, r)
-    return then.severity.colour if then else "green"
+    return then.severity.colour if then else _UNMEASURED
 
 
 def _inputs_rechecked(fid: str, baseline: dict, r: ScanResult) -> bool:
     """Whether this scan ran every test that the baseline's `fid` was built from."""
     ran = _strings(baseline.get("sections"))
-    inputs = FINDING_INPUTS.get(fid, set())
+    inputs = finding_inputs(r).get(fid, set())
     return (inputs if ran is None else inputs & ran) <= r.sections
 
 
 def _seen_only_now(fid: str, baseline: dict, r: ScanResult, before: str) -> bool:
     """True when `fid` got worse only through what the baseline could not see:
     judged as the baseline could have judged it, it is no worse than the baseline's
-    colour."""
-    if fid not in RESCOPED_FINDING_IDS:
+    colour. When this scan measured none of what the baseline could see, all that
+    made it worse is new: a regression needs that part measured again."""
+    if not _rescoped(fid, r):
         return False
     then = _judged_as_baseline(fid, baseline, r)
     return _RANK[then.severity.colour if then else "green"] <= _RANK[before]
@@ -276,19 +298,21 @@ def _strings(value) -> set[str] | None:
     return {x for x in value if isinstance(x, str)}
 
 
-def _checked_by(baseline: dict, now_sections: set[str], sections: dict[str, set[str]]):
+def _checked_by(baseline: dict, now_sections: set[str], sections: dict[str, set[str]],
+                inputs: dict[str, set[str]]):
     """Whether the baseline evaluated a finding id: the tlsscan that wrote it had
     the check (`checks`), its test ran (`sections`) and did not end in an unknown,
-    and, for a finding built from several sections, all of them that ran now ran
-    then too. A red/orange finding absent from a baseline that did not evaluate it
-    is not a regression: the problem may well predate it."""
+    and, for a finding built from several sections (`inputs`), all of them that ran
+    now ran then too, unless `whole` is False (the caller judges that part). A
+    red/orange finding absent from a baseline that did not evaluate it is not a
+    regression: the problem may well predate it."""
     ran = _strings(baseline.get("sections"))
     known = _strings(baseline.get("checks"))
     unknown = baseline.get("unknown")
     unknown = {u.get("id") for u in unknown if isinstance(u, dict)
                and isinstance(u.get("id"), str)} if isinstance(unknown, list) else set()
 
-    def checked(fid: str) -> bool:
+    def checked(fid: str, whole: bool = True) -> bool:
         if fid in unknown or ("certificate" in unknown and fid in CERT_FINDING_IDS):
             return False
         had_check = fid in known if known is not None else fid not in ADDED_WITH_CHECKS_LIST
@@ -297,5 +321,6 @@ def _checked_by(baseline: dict, now_sections: set[str], sections: dict[str, set[
         needs = sections.get(fid)
         if ran is None or needs is None:
             return True  # nothing says it was not checked
-        return bool(needs & ran) and FINDING_INPUTS.get(fid, set()) & now_sections <= ran
+        return bool(needs & ran) and (
+            not whole or inputs.get(fid, set()) & now_sections <= ran)
     return checked

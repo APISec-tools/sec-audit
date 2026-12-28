@@ -6,7 +6,10 @@ its `name`, before calling `findings.evaluate`. tlsscan then:
 
 - runs its `rules` with tlsscan's own, and adds its `unknowns`;
 - counts its `finding_ids` and `finding_sections` in the JSON report's `checks` and
-  in `--compare`, and adds the result of its `compare` to the comparison;
+  in `--compare`, and adds the result of its `compare` to the comparison. A finding
+  in its `finding_inputs` is built from several sections: `--compare` judges it again
+  by running its `rules` on the result with only the sections the baseline ran, so
+  the rules must read only the sections in `ScanResult.sections`;
 - adds its `to_json` block to the JSON report under `name`, and its text and HTML
   sections after the unknowns, before "How to fix". `css` is added to the HTML
   report's style sheet. The reports' headers name the extension's `tool` (with
@@ -24,6 +27,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
+    from .compare import Comparison
     from .findings import Finding, Unknown
     from .scanner import ScanResult
 
@@ -67,6 +71,9 @@ class Extension(Protocol):
     title: str                                # the HTML report's title, e.g. "TLS report"
     finding_ids: frozenset[str]               # the ids its rules can raise
     finding_sections: Mapping[str, set[str]]  # id -> the sections that evaluate it
+    # id -> the sections it is built from, for an id that merges several of them
+    # (see findings.FINDING_INPUTS)
+    finding_inputs: Mapping[str, set[str]]
     rules: Sequence[Rule]
     css: str                                  # added to the HTML style sheet
 
@@ -78,6 +85,7 @@ class Extension(Protocol):
 
     def render_html(self, r: ScanResult, ctx: HtmlContext) -> None: ...
 
-    def compare(self, baseline: dict, warnings: list[str]) -> ExtensionChanges | None:
+    def compare(self, baseline: dict, cmp: Comparison) -> ExtensionChanges | None:
         """Its part of the comparison with an earlier JSON report (None: nothing to
-        say). Problems with the baseline go to `warnings`."""
+        say). `cmp` is the comparison of the findings, complete but for the
+        extensions' parts; problems with the baseline go to `cmp.warnings`."""

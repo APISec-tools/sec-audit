@@ -13,6 +13,7 @@ from prodscan.completion import (
     FAILED,
     NOT_APPLICABLE,
     SECTION_HOW,
+    THIS_SCAN,
     TO_DO,
     VERIFIED,
     VERIFIED_ATTESTED,
@@ -28,7 +29,9 @@ from prodscan.completion import (
     how_to_evaluate,
     load_attestations,
 )
+from prodscan.compare import compare_checks, finding_changes
 from prodscan.kb import BUILTIN_DIR, ProdCheck, ProdKB, Product
+from tlsscan.compare import Change, Comparison
 from tlsscan.findings import Finding, Severity
 from tlsscan.kb import Component
 from tlsscan.kb import Product as TlsProduct
@@ -360,6 +363,72 @@ class EvidenceTests(unittest.TestCase):
                                not_applicable=["x"], outside=True)
         self.assertEqual((e.findings, e.sections, e.not_applicable, e.outside),
                          ({"hsts": Severity.OK}, {"http"}, {"x"}, True))
+
+
+
+class CheckChangeTests(unittest.TestCase):
+    """compare_checks: a check failed only through new checks of the comparison is
+    new evidence, not a regression."""
+
+    BASELINE = {"prod_setup": {"product": "p", "checks": [{"id": "auto", "status": "verified"}]}}
+
+    def kind(self, evidence, new_checks=frozenset({"hsts"}), worse=frozenset()):
+        comp = completion(PRODUCT, [check("auto", verified_by=["hsts"])], [SRC], evidence)
+        [ch] = compare_checks(self.BASELINE, comp, [], set(new_checks), set(worse))
+        self.assertEqual((ch.before, ch.after), ("verified", "failed"))
+        return ch.kind
+
+    @staticmethod
+    def evidence(severity, label=THIS_SCAN):
+        return Evidence(label, None, {"hsts": severity})
+
+    def test_failed_through_a_new_check_is_new_evidence(self):
+        self.assertEqual(self.kind([self.evidence(Severity.MUST)]), "new-evidence")
+        # an earlier report that has it green does not change that
+        self.assertEqual(self.kind([self.evidence(Severity.MUST),
+                                    self.evidence(Severity.OK, "gw.json")]), "new-evidence")
+
+    def test_failed_through_a_worse_finding_regressed(self):
+        self.assertEqual(self.kind([self.evidence(Severity.MUST)], worse={"hsts"}), "regress")
+        self.assertEqual(self.kind([self.evidence(Severity.MUST)], new_checks=()), "regress")
+
+    def test_failed_in_a_report_passed_with_with_regressed(self):
+        """That report was not compared: even at the same severity as this scan's."""
+        for first in (THIS_SCAN, "gw.json"):
+            with self.subTest(first=first):
+                ev = [self.evidence(Severity.MUST, first),
+                      self.evidence(Severity.MUST, "gw.json" if first == THIS_SCAN
+                                    else THIS_SCAN)]
+                self.assertEqual(self.kind(ev), "regress")
+
+    def test_measured_through_another_report_in_the_baseline_regressed(self):
+        """The baseline verified it with a --with report, which the comparison of the
+        findings did not see: failing now is a regression."""
+        comp = completion(PRODUCT, [check("auto", verified_by=["hsts"])], [SRC],
+                          [self.evidence(Severity.MUST)])
+        for source, kind in (("gw.json (2026-12-20)", "regress"), (THIS_SCAN, "new-evidence"),
+                             (None, "new-evidence")):
+            with self.subTest(source=source):
+                row = {"id": "auto", "status": "verified",
+                       "verified_by": [{"id": "hsts", "severity": "green", "from": source}]}
+                baseline = {"prod_setup": {"product": "p", "checks": [row]}}
+                [ch] = compare_checks(baseline, comp, [], {"hsts"}, set())
+                self.assertEqual(ch.kind, kind)
+        # A hand-edited baseline of another shape counts as nothing measured
+        baseline = {"prod_setup": {"product": "p", "checks": [
+            {"id": "auto", "status": "verified", "verified_by": "gw.json"}]}}
+        [ch] = compare_checks(baseline, comp, [], {"hsts"}, set())
+        self.assertEqual(ch.kind, "new-evidence")
+
+    def test_a_system_unites_its_targets_comparisons(self):
+        def cmp(new=(), worse=()):
+            c = Comparison("b.json", None)
+            c.new_checks = [Change(fid, fid, None, "red") for fid in new]
+            c.worse = [Change(fid, fid, "green", "red") for fid in worse]
+            return c
+        new, worse = finding_changes([cmp(new=["hsts"]), cmp(worse=["hsts", "cbc"])])
+        self.assertEqual((new, worse), ({"hsts"}, {"hsts", "cbc"}))
+        self.assertEqual(self.kind([self.evidence(Severity.MUST)], new, worse), "regress")
 
 
 if __name__ == "__main__":
