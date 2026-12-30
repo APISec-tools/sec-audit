@@ -106,10 +106,33 @@ class LoadTests(unittest.TestCase):
             load_acceptances(write(d, "[findings.cbc]\nseverity = \"red\"\n"), FINDING_IDS)
         self.assertIn("needs by, date, expires, reason", str(cm.exception))
 
-    def test_a_future_date_is_noted(self):
+    def test_a_future_date_is_refused(self):
+        """The one-year limit counts from 'date': a date in the future would keep an
+        acceptance in force for as long as it likes (here until 2099)."""
+        far = GOOD.replace("2026-12-29", "2099-01-01").replace("2027-06-30", "2099-12-31")
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(AcceptanceError) as cm:
+            load_acceptances(write(d, far), FINDING_IDS, today=date(2026, 12, 30))
+        self.assertIn("[findings.server-header]: 'date' is 2099-01-01, in the future "
+                      "(today is 2026-12-30)", str(cm.exception))
+        # A day ahead is a time zone, not a trick; two days ahead is refused
         with tempfile.TemporaryDirectory() as d:
-            acc = load_acceptances(write(d, GOOD), FINDING_IDS, today=date(2026, 12, 1))
-        self.assertIn("in the future", acc.notes[0])
+            acc = load_acceptances(write(d, GOOD), FINDING_IDS, today=date(2026, 12, 28))
+            self.assertIn("server-header", acc.entries)
+            self.assertEqual(acc.notes, [])
+            with self.assertRaises(AcceptanceError):
+                load_acceptances(write(d, GOOD), FINDING_IDS, today=date(2026, 12, 27))
+
+    def test_a_future_date_fails_the_cli_before_anything_is_sent(self):
+        far = GOOD.replace("2026-12-29", "2099-01-01").replace("2027-06-30", "2099-12-31")
+        from tlsscan.cli import EXIT_ERROR, main
+        with tempfile.TemporaryDirectory() as d, in_temp_dir(), \
+                unittest.mock.patch("tlsscan.cli.Scanner") as scanner:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = main(["https://example.test", "--accept", write(d, far)])
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("in the future", err.getvalue())
+        scanner.assert_not_called()
 
     def test_unreadable_and_invalid_files(self):
         with tempfile.TemporaryDirectory() as d:

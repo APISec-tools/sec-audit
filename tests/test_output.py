@@ -102,5 +102,41 @@ class WriteTests(InTempDir):
             write_reports([Report("html", "f/r.html")], {"html": lambda: ""})
 
 
+@unittest.skipUnless(hasattr(os, "symlink") and hasattr(os, "fchmod"), "POSIX only")
+class AtomicWriteTests(InTempDir):
+    """In a directory another local user can write to, a planted link is never
+    followed: the temporary file's name is random and it is created exclusively, and
+    the rename replaces a link at the report's path, not its target."""
+
+    def test_links_at_the_old_temporary_name_and_at_the_path_are_not_followed(self):
+        from tlsscan.output import write_atomic
+        victim = self.dir / "victim"
+        victim.write_text("precious")
+        # The name the temporary file used to have, easy to guess
+        old_tmp = self.dir / f".r.html.{os.getpid()}.tmp"
+        old_tmp.symlink_to(victim)
+        # And the report's own path, between the check that it is free and the write
+        (self.dir / "r.html").symlink_to(victim)
+        write_atomic(self.dir / "r.html", "<p>report")
+        self.assertEqual(victim.read_text(), "precious")
+        self.assertFalse((self.dir / "r.html").is_symlink())
+        self.assertEqual((self.dir / "r.html").read_text(), "<p>report")
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()),
+                         sorted([".r.html." + str(os.getpid()) + ".tmp", "r.html", "victim"]))
+
+    def test_permissions_follow_the_umask(self):
+        from tlsscan.output import _UMASK, write_atomic
+        write_atomic(self.dir / "r.json", "{}")
+        self.assertEqual((self.dir / "r.json").stat().st_mode & 0o777, 0o666 & ~_UMASK)
+
+    def test_no_temporary_file_is_left_when_the_rename_fails(self):
+        from unittest import mock
+
+        from tlsscan.output import write_atomic
+        with mock.patch("os.replace", side_effect=OSError("no")), self.assertRaises(OSError):
+            write_atomic(self.dir / "r.html", "x")
+        self.assertEqual(list(self.dir.iterdir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -52,6 +52,42 @@ by = ""
 """
 
 
+EVIL = "javascript:alert(1)"
+
+
+def evil_checks():
+    return [dataclasses.replace(c, source=EVIL) for c in IS_CHECKS]
+
+
+class WebLinkTests(unittest.TestCase):
+    """A guideline URL that is not http(s) is shown as text on every page."""
+
+    def test_attestation_page(self):
+        files = Files()
+        self.addCleanup(files.close)
+        att = load_attestations(files.write("a.toml", ATTEST), IS_CHECKS, "wso2-is",
+                                today=TODAY)
+        page = render_attestations_html(KB.products["wso2-is"], evil_checks(), att)
+        self.assertIn(EVIL, page)
+        self.assertNotIn("href='javascript", page)
+
+    def test_report(self):
+        """The completion report's guideline links. The loader refuses such a source,
+        so this renders a completion built around it."""
+        from prodscan.completion import Evidence, completion
+        from prodscan.report import prod_html, prod_overview
+        from tlsscan.extension import HtmlContext
+        comp = completion(KB.products["wso2-is"], evil_checks(), [EVIL],
+                          [Evidence("this scan", None, {}, {"config"})])
+        parts = []
+        for render in (prod_overview, prod_html):
+            render(None, comp, HtmlContext(parts.append, {}, {}))
+        page = "".join(parts)
+        self.assertIn(f"Guidelines: {EVIL}", page)
+        self.assertIn(f"Guideline: {EVIL}", page)
+        self.assertNotIn("href='javascript", page)
+
+
 class AttestationPageTests(unittest.TestCase):
     def setUp(self):
         self.files = Files()

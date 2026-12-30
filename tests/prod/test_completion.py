@@ -1,6 +1,7 @@
 """The production-setup completion report (tlsscan/completion.py): attestations,
 evidence from scans and earlier reports, and the status of each check."""
 
+import re
 import tempfile
 import textwrap
 import tomllib
@@ -278,20 +279,48 @@ class AttestationFileTests(unittest.TestCase):
         self.assertEqual(set(a.entries), {"userstore"})  # n/a is a decision, not a measure
         self.assertEqual(a.notes, ["[checks.auto] ignored: this check is measured, not attested"])
 
-    def test_old_and_future_dates(self):
+    def test_old_dates(self):
         a = self.load("""
             [checks.manual]
             status = "done"
             by = "ops"
             date = 2026-01-01
-            [checks.mixed]
+            """, max_age_days=90)
+        self.assertEqual(a.notes, [
+            "[checks.manual]: attested 359 days ago, more than 90: check it again"])
+
+    def test_future_dates_are_refused(self):
+        """In every table of the file: an acceptance's year counts from its date, and an
+        answer dated ahead would never grow old enough to be checked again."""
+        with self.assertRaises(AttestationError) as cm:
+            self.load("""
+                [checks.manual]
+                status = "done"
+                by = "ops"
+                date = 2027-01-01
+                [checks.optional]
+                status = "accepted-risk"
+                by = "ops"
+                date = 2099-01-01
+                expires = 2099-12-31
+                reason = "later"
+                [findings.hsts]
+                severity = "red"
+                by = "dev"
+                date = 2099-01-01
+                expires = 2099-12-31
+                reason = "silence it"
+                """)
+        msg = str(cm.exception)
+        for where in ("[checks.manual]", "[checks.optional]", "[findings.hsts]"):
+            self.assertRegex(msg, re.escape(where) + r": 'date' is \d{4}-\d\d-\d\d, in the future")
+        a = self.load("""
+            [checks.manual]
             status = "done"
             by = "ops"
-            date = 2027-01-01
-            """, max_age_days=90)
-        self.assertEqual(sorted(a.notes), [
-            "[checks.manual]: attested 359 days ago, more than 90: check it again",
-            "[checks.mixed]: dated 2027-01-01, in the future"])
+            date = 2026-12-27
+            """)   # a day ahead: another time zone
+        self.assertIn("manual", a.entries)
 
     def test_unreadable_files(self):
         with self.assertRaises(AttestationError) as cm:

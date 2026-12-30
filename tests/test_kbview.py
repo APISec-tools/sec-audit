@@ -176,6 +176,46 @@ class FindingIdTests(unittest.TestCase):
         self.assertIn("href='#fix-1'", page)
 
 
+class WebLinkTests(unittest.TestCase):
+    """Links taken from a knowledge base are written only for http(s) URLs, wherever
+    they appear, whatever the loader checked (it could change, or be bypassed)."""
+
+    EVIL = "javascript:alert(1)"
+
+    def test_web_link(self):
+        from tlsscan.report import web_link
+        self.assertEqual(web_link(self.EVIL), self.EVIL)
+        self.assertEqual(web_link(" JAVASCRIPT:x", "a <b>"), "a &lt;b&gt;")
+        self.assertEqual(web_link("https://a.test/?q='<", "t"),
+                         "<a href='https://a.test/?q=&#x27;&lt;' rel='noopener noreferrer'>t</a>")
+
+    def test_fix_sources_in_the_report(self):
+        import dataclasses
+        kb = KnowledgeBase.load(dirs=[BUILTIN_DIR])
+        findings = evaluate(weak_scan())
+        sel = kb.select("wso2-is", 9443)
+        annotate(findings, kb, sel)
+        for f in findings:
+            f.product_fixes = [dataclasses.replace(fx, source=self.EVIL, more_sources=())
+                               for fx in f.product_fixes]
+        self.assertTrue(any(f.product_fixes for f in findings))
+        page = render_html(weak_scan(), findings, sel)
+        self.assertIn(f"Source: {self.EVIL}", page)
+        self.assertNotIn("href='javascript", page)
+
+    def test_only_the_helper_writes_a_link_from_a_variable(self):
+        """Every href built from a value goes through web_link, except in-page anchors
+        and the fleet index's links to the report files it wrote itself."""
+        root = Path(__file__).resolve().parent.parent
+        allowed = {("tlsscan/report.py", "web_link"), ("prodscan/bulk.py", "rel")}
+        for path in [*root.glob("tlsscan/*.py"), *root.glob("prodscan/*.py")]:
+            rel = str(path.relative_to(root))
+            for m in re.finditer(r"href='\{(?:e\()?(\w+)", path.read_text()):
+                if (rel, m.group(1)) == ("tlsscan/report.py", "url"):
+                    continue    # inside web_link itself
+                self.assertIn((rel, m.group(1)), allowed, f"{rel}: href from {m.group(1)}")
+
+
 class UnknownIdHintTests(unittest.TestCase):
     def test_hints(self):
         from tlsscan.accept import unknown_id_hint, unknown_key

@@ -9,7 +9,7 @@ import html
 
 from tlsscan.extension import HtmlContext, SummaryContext
 from tlsscan.findings import Severity
-from tlsscan.report import html_tag, md
+from tlsscan.report import html_tag, md, web_link
 
 from .completion import (
     ATTESTED,
@@ -257,12 +257,10 @@ def prod_html(ext, comp: Completion, ctx: HtmlContext) -> None:
     e = html.escape
     p(f"<h2 id='prod-setup'>Production setup checks <small>{e(comp.product_name)}</small></h2>")
     for url in comp.guidelines:
-        p(f"<p class='src'>Guidelines: <a href='{e(url, quote=True)}' "
-          f"rel='noopener noreferrer'>{e(url)}</a></p>")
+        p(f"<p class='src'>Guidelines: {web_link(url)}</p>")
 
     def source(cs: CheckStatus) -> str:
-        return (f"<p class='src'>Guideline: <a href='{e(cs.check.source, quote=True)}' "
-                f"rel='noopener noreferrer'>{e(cs.check.source)}</a></p>")
+        return f"<p class='src'>Guideline: {web_link(cs.check.source)}</p>"
 
     def head(cs: CheckStatus, colour: str) -> str:
         return (f"<div class='card {colour}' id='check-{e(cs.check.id, quote=True)}'>"

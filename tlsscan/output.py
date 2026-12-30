@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -81,13 +82,31 @@ def use_colour(no_color: bool, stream: TextIO) -> bool:
     return not no_color and stream.isatty() and "NO_COLOR" not in os.environ
 
 
+def _umask() -> int:
+    """The process's umask (read once: setting it to read it is not thread-safe, and a
+    fleet run writes from several threads)."""
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return mask
+
+
+_UMASK = _umask()
+
+
 def write_atomic(path: Path, text: str) -> None:
     """Write through a temporary file in the same directory, then rename: a reader
-    never sees a half-written report."""
+    never sees a half-written report. The temporary file has a random name and is
+    created exclusively (mkstemp), so a link planted in a directory others can write
+    to is never followed; the rename replaces a link at `path`, never its target. The
+    report gets the permissions any new file would (0666 less the umask)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp = Path(name)
     try:
-        tmp.write_text(text, encoding="utf-8")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            if hasattr(os, "fchmod"):     # not on Windows before Python 3.13
+                os.fchmod(f.fileno(), 0o666 & ~_UMASK)
+            f.write(text)
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)

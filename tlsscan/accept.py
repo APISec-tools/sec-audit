@@ -86,6 +86,20 @@ def is_date(value: object) -> bool:
     return isinstance(value, date) and not isinstance(value, datetime)
 
 
+# A 'date' may be a day ahead of the local date (written in another time zone), no more
+FUTURE_TOLERANCE_DAYS = 1
+
+
+def date_error(given: date, today: date) -> str | None:
+    """What is wrong with the day a risk was accepted or a check answered, if anything.
+    A date in the future is refused: the one-year limit counts from it, so a future
+    date would keep an acceptance in force for as long as it likes."""
+    if (given - today).days > FUTURE_TOLERANCE_DAYS:
+        return (f"'date' is {given.isoformat()}, in the future (today is {today.isoformat()}): "
+                "give the day it was decided")
+    return None
+
+
 def term_error(given: date, expires: date) -> str | None:
     """What is wrong with an acceptance's term, if anything."""
     if expires < given:
@@ -163,6 +177,8 @@ def parse_acceptances(entries: object, known_ids: Iterable[str], errors: list[st
                 problems.append(f"'{key}' must be a date, written without quotes "
                                 f"({key} = {today.isoformat()})")
                 dated = False
+        if dated and "date" in entry:
+            problems += [x for x in (date_error(given, today),) if x]
         if dated and "date" in entry and "expires" in entry:
             problem = term_error(given, expires)
             if problem:
@@ -170,8 +186,6 @@ def parse_acceptances(entries: object, known_ids: Iterable[str], errors: list[st
         if problems:
             errors += [f"{where}: {p}" for p in problems]
             continue
-        if given > today:
-            notes.append(f"{where}: dated {given.isoformat()}, in the future")
         out[fid] = Acceptance(fid, ACCEPT_SEVERITIES[severity],
                               clean_server_text(texts["by"].strip()), given, expires,
                               clean_server_text(texts["reason"].strip(), MAX_REASON),

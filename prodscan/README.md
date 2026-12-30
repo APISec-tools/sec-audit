@@ -104,7 +104,7 @@ product = "wso2-apim"
 [checks."client-renegotiation"]
 status = "done"                 # done, not-applicable or not-done
 by = "ops team"                 # required for done and not-applicable
-date = 2026-12-20               # a TOML date, required for done and not-applicable
+date = 2026-12-20               # a TOML date, required for done and not-applicable; never in the future
 note = "JAVA_OPTS in the helm values, PR #123"
 ```
 

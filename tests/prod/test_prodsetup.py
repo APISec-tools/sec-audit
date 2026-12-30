@@ -172,6 +172,7 @@ class Listener:
 
     def __init__(self):
         self.accepted = 0
+        self.counted = threading.Condition()
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
         threading.Thread(target=self._serve, daemon=True).start()
@@ -182,8 +183,17 @@ class Listener:
                 conn, _ = self.sock.accept()
             except OSError:
                 return
-            self.accepted += 1
+            with self.counted:
+                self.accepted += 1
+                self.counted.notify_all()
             conn.close()
+
+    def wait_for(self, n: int, timeout: float = 5.0) -> int:
+        """The count once it reaches n, or after the timeout. A client's connect
+        completes in the kernel's queue before this thread's accept() counts it."""
+        with self.counted:
+            self.counted.wait_for(lambda: self.accepted >= n, timeout)
+            return self.accepted
 
     def close(self):
         self.sock.close()
@@ -326,7 +336,7 @@ class ProberLocalTests(unittest.TestCase):
         internal = {p.name: p for p in result.internal_ports}
         self.assertTrue(internal["JMX"].open)
         self.assertFalse(internal["Clustering"].open)
-        self.assertEqual(self.internal.accepted, 1)
+        self.assertEqual(self.internal.wait_for(1), 1)
         self.assertIsNone(result.credentials)
 
     def test_scanning_the_gateway_requests_paths_on_the_servlet_port(self):

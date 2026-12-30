@@ -11,7 +11,7 @@ import html
 from datetime import date
 
 from tlsscan.report import CSS as TLS_CSS
-from tlsscan.report import html_tag, md
+from tlsscan.report import html_tag, md, web_link
 
 from . import __version__
 from .completion import (
@@ -121,8 +121,7 @@ def render_attestations_html(product: Product, checks: list[ProdCheck],
             a = answered[c.id]
             colour, label = _STATUS[a.status]
             note = a.note or (a.reason if a.status == ATTEST_ACCEPTED_RISK else "")
-            p(f"<tr><td><a href='{e(c.source, quote=True)}' rel='noopener noreferrer'>"
-              f"{e(c.title)}</a><br><code class='fid'>{e(c.id)}</code></td>"
+            p(f"<tr><td>{web_link(c.source, c.title)}<br><code class='fid'>{e(c.id)}</code></td>"
               f"<td>{html_tag(colour, label)}</td><td>{e(a.by)}</td>"
               f"<td>{a.date.isoformat() if a.date else ''}</td><td>{e(note)}</td></tr>")
         p("</table></details>")
@@ -141,8 +140,7 @@ def render_attestations_html(product: Product, checks: list[ProdCheck],
           + (f"<p class='cmd'><b>Applies only if</b>{md(c.applies_if)}</p>"
              if c.applies_if else "")
           + f"<p class='hint'>Answer it in <code>[checks.\"{e(c.id)}\"]</code></p>"
-          f"<p class='src'>Guideline: <a href='{e(c.source, quote=True)}' "
-          f"rel='noopener noreferrer'>{e(c.source)}</a></p></div>")
+          f"<p class='src'>Guideline: {web_link(c.source)}</p></div>")
 
     for note in att.notes:
         p(f"<p class='note'>{e(note)}</p>")

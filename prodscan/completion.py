@@ -27,6 +27,7 @@ from tlsscan.accept import (
     MAX_TICKET,
     Acceptance,
     apply_acceptances,
+    date_error,
     is_date,
     parse_acceptances,
     read_toml,
@@ -254,7 +255,7 @@ def load_attestations(path: str | Path, checks: Iterable[ProdCheck], product_id:
             continue
         accept = {}
         if status == ATTEST_ACCEPTED_RISK:
-            accept = _accepted_check(entry, where, errors)
+            accept = _accepted_check(entry, where, errors, today)
             if accept is None:
                 continue
         elif set(entry) & _ACCEPT_ONLY_KEYS:
@@ -272,9 +273,10 @@ def load_attestations(path: str | Path, checks: Iterable[ProdCheck], product_id:
         if not check.manual and status not in (ATTEST_NOT_APPLICABLE, ATTEST_ACCEPTED_RISK):
             out.notes.append(f"{where} ignored: this check is measured, not attested")
             continue
-        if when is not None and when > today:
-            out.notes.append(f"{where}: dated {when.isoformat()}, in the future")
-        elif when is not None and max_age_days is not None and (today - when).days > max_age_days:
+        if when is not None and date_error(when, today):
+            errors.append(f"{where}: {date_error(when, today)}")
+            continue
+        if when is not None and max_age_days is not None and (today - when).days > max_age_days:
             out.notes.append(f"{where}: attested {(today - when).days} days ago, more than "
                              f"{max_age_days}: check it again")
         out.entries[cid] = Attestation(cid, status, clean_server_text(by.strip()), when,
@@ -284,7 +286,7 @@ def load_attestations(path: str | Path, checks: Iterable[ProdCheck], product_id:
     return out
 
 
-def _accepted_check(entry: dict, where: str, errors: list[str]) -> dict | None:
+def _accepted_check(entry: dict, where: str, errors: list[str], today: date) -> dict | None:
     """The accepted-risk part of a [checks.<id>] table (expires, reason, ticket), or
     None after adding its problems to `errors`."""
     problems = []
@@ -306,6 +308,8 @@ def _accepted_check(entry: dict, where: str, errors: list[str]) -> dict | None:
         problem = term_error(entry["date"], expires)
         if problem:
             problems.append(problem)
+    if is_date(entry.get("date")) and date_error(entry["date"], today):
+        problems.append(date_error(entry["date"], today))
     if problems:
         errors += [f"{where}: {x}" for x in problems]
         return None

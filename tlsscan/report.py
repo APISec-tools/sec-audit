@@ -465,6 +465,20 @@ def md(text: str) -> str:
     return re.sub(r"`([^`]+)`", r"<code>\1</code>", html.escape(text))
 
 
+def web_link(url: str, text: str | None = None, *, cls: str = "", tooltip: bool = False) -> str:
+    """A link to `url`, shown as `text` (by default the URL itself), all escaped.
+    Anything but an http(s) URL is shown as text, never as a link: a javascript: URL
+    in a shared knowledge-base file would run on a click. Every link a report or page
+    takes from a knowledge base goes through here, whatever the loader checked."""
+    e = html.escape
+    shown = e(url if text is None else text)
+    if not url.startswith(("https://", "http://")):
+        return shown
+    attrs = (f" class='{e(cls, quote=True)}'" if cls else "") + (
+        f" title='{e(url, quote=True)}'" if tooltip else "")
+    return f"<a href='{e(url, quote=True)}'{attrs} rel='noopener noreferrer'>{shown}</a>"
+
+
 def html_tag(colour: str, text: str) -> str:
     return f'<span class="tag {colour}">{html.escape(text)}</span>'
 
@@ -622,8 +636,7 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
                 p(f"<pre><code class='lang-{e(fx.lang or 'text')}'>{e(fx.snippet)}</code></pre>")
             if fx.notes:
                 p(f"<p class='note'><b>Note:</b> {md(fx.notes)}</p>")
-            links = "<br>".join(f"<a href='{e(src, quote=True)}' rel='noopener noreferrer'>"
-                                f"{e(src)}</a>" for src in fx.sources)
+            links = "<br>".join(web_link(src) for src in fx.sources)
             label = "Source" if len(fx.sources) == 1 else "Sources"
             p(f"<p class='src'>{label}: {links}</p></div>")
 

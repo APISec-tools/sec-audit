@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 from . import __version__
 from .findings import FINDING_IDS
 from .kb import ACTIONABLE, KnowledgeBase, Product, ProductFix
-from .report import md
+from .report import md, web_link
 
 # One accent per product, in turn: the index tile, the section's title and badge
 ACCENTS = ("#58a6ff", "#bc8cff", "#3fb950", "#f0883e", "#d29922", "#f778ba", "#79c0ff",
@@ -191,10 +191,8 @@ def links(urls: Iterable[str], short: bool = False) -> str:
     """Links, one per line; anything but an http(s) URL is shown as text, never as a
     link (a javascript: URL in a shared knowledge-base file would run on a click).
     `short`: show short_url, with the whole URL as the tooltip."""
-    e = html.escape
-    return "<br>".join(f"<a class='src' href='{e(u, quote=True)}' title='{e(u, quote=True)}' "
-                       f"rel='noopener noreferrer'>{e(short_url(u) if short else u)}</a>"
-                       if u.startswith(("https://", "http://")) else e(u) for u in urls)
+    return "<br>".join(web_link(u, short_url(u) if short else None, cls="src", tooltip=True)
+                       for u in urls)
 
 
 def attrs(**data: str) -> str:
