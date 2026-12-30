@@ -252,7 +252,7 @@ APIM_IDS = {"prod-default-ports", "prod-default-credentials", "prod-default-keys
             "prod-userstore-read-only", "prod-plain-http", "prod-encryption-key",
             "prod-tryit", "prod-script-access", "prod-mediator-access", "prod-wsdl-secret"}
 IS_IDS = (APIM_IDS - {"prod-tryit", "prod-script-access", "prod-mediator-access",
-                      "prod-wsdl-secret", "prod-userstore-read-only"}
+                      "prod-wsdl-secret"}
           | {"prod-sensitive-query"})
 
 
@@ -309,15 +309,17 @@ class ShippedAndHardenedTests(ReviewTestCase):
             "keystore.tls.password", "keystore.tls.key_password"})  # not the ${...} references
         # A secret in plain text is red: anyone with the file, a backup or a copy has it
         self.assertEqual({s for _, s, _ in self.issues(r, "prod-plaintext-secrets")}, {"red"})
-        self.assertEqual(r.evaluated, APIM_IDS - {"prod-userstore-read-only", "prod-wsdl-secret"})
-        self.assertEqual(r.not_applicable, {"prod-userstore-read-only"})
+        self.assertEqual(r.evaluated, APIM_IDS - {"prod-wsdl-secret"})
+        # The primary user store is not LDAP: green for what the file shows, and a note
+        # that the secondary ones were not seen (the check stays for the user to answer)
+        self.assertTrue(any("secondary user stores are saved outside deployment.toml" in n
+                            for n in r.notes))
         self.assertTrue(any("url_generation_secret is not set" in n for n in r.notes))
 
     def test_apim_hardened(self):
         r = self.review(APIM_HARDENED)
         self.assertEqual(r.issues, [])
         self.assertEqual(r.evaluated, APIM_IDS)
-        self.assertEqual(r.not_applicable, set())
         self.assertEqual(r.offset, 10)
         # database.local stays on H2 by design: a note, not a finding
         self.assertTrue(any("database.local" in n for n in r.notes))
@@ -362,7 +364,7 @@ class ShippedAndHardenedTests(ReviewTestCase):
                 reached = set()
                 for text in (shipped, hardened):
                     r = self.review(text, rules)
-                    reached |= r.evaluated | r.not_applicable
+                    reached |= r.evaluated
                 verified = {f for c in kb.prod_checks(pid) for f in c.verified_by}
                 self.assertLessEqual(reached, PROD_FINDING_IDS)
                 self.assertLessEqual(reached, verified)

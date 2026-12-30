@@ -276,7 +276,7 @@ id = "apim-prod-read-only-ldap"
 findings = ["prod-userstore-read-only"]
 title = "Connect to the external LDAP or Active Directory read-only"
 file = "<APIM_HOME>/repository/conf/deployment.toml"
-steps = "Use the read-only user store type, as the docs' read-only LDAP page shows, over ldaps://, and restart."
+steps = "Use the read-only user store type, as the docs' read-only LDAP page shows, over ldaps://, and restart. Secondary LDAP or Active Directory user stores need the read-only type too. If the product uses no LDAP or Active Directory user store at all, there is nothing to fix: attest the check not-applicable instead, in a `[checks.\"userstore-read-only\"]` table with `status = \"not-applicable\"`."
 snippet = '''
 [user_store]
 type = "read_only_ldap_unique_id"

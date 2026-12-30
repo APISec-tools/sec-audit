@@ -119,3 +119,11 @@ def finish(out: TextIO, summary: str, written: list[str], seconds: float, *,
     for path in written:
         print(f"Report: {path}", file=out)
     out.flush()
+
+
+def write_page(path: str, text: str) -> str | None:
+    """Write one standalone page (a catalogue, an attestation view) to `path`, or to
+    stdout for "-". The file's full path, or None for stdout. OutputError if it
+    cannot be written."""
+    written = write_reports([Report("html", path)], {"html": lambda: text})
+    return written[0] if written else None

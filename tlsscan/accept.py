@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import difflib
 import tomllib
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -96,12 +96,35 @@ def term_error(given: date, expires: date) -> str | None:
     return None
 
 
+def unknown_id_hint(given: str, known: Iterable[str], what: str = "finding") -> str:
+    """"; did you mean cbc?", or how to find the right id when nothing is close."""
+    match = difflib.get_close_matches(given, sorted(known), n=1)
+    if match:
+        return f"; did you mean {match[0]}?"
+    return (f"; {what} ids look like {next(iter(sorted(known)), '?')}: the HTML report shows "
+            f"each {what}'s id, with the table to copy")
+
+
+def unknown_key(key: str, top_keys: Iterable[str] = ()) -> str:
+    """"unknown key 'x'", explained when it is a top-level key written inside a table."""
+    msg = f"unknown key '{clean_server_text(key)}'"
+    if key in set(top_keys):
+        msg += (f" ({clean_server_text(key)} is a top-level key: in TOML, a key below a "
+                "[table] line belongs to that table, so move it above the first table)")
+    return msg
+
+
 def parse_acceptances(entries: object, known_ids: Iterable[str], errors: list[str],
                       notes: list[str], *, table: str = "findings",
-                      today: date | None = None) -> dict[str, Acceptance]:
+                      today: date | None = None,
+                      hint: Callable[[str], str | None] | None = None,
+                      top_keys: Iterable[str] = ()) -> dict[str, Acceptance]:
     """Validate the [findings.<id>] tables of a TOML document (`entries`: its
     `findings` value). Problems go to `errors`, remarks to `notes`; the file is the
-    user's, so every value of it that a message or a report shows is cleaned."""
+    user's, so every value of it that a message or a report shows is cleaned.
+    `hint(id)` may explain an unknown id better than a close match (a tool built on
+    tlsscan knows its other kinds of id). `top_keys` are the file's own top-level keys:
+    one found in a table was written below the table's header line."""
     known = set(known_ids)
     today = today or date.today()
     out: dict[str, Acceptance] = {}
@@ -111,15 +134,15 @@ def parse_acceptances(entries: object, known_ids: Iterable[str], errors: list[st
     for fid, entry in entries.items():
         where = f"[{table}.{clean_server_text(fid)}]"
         if fid not in known:
-            hint = difflib.get_close_matches(fid, sorted(known), n=1)
+            better = hint(fid) if hint is not None else None
             errors.append(f"{where}: no such finding"
-                          + (f"; did you mean {hint[0]}?" if hint else ""))
+                          + (f"; {better}" if better else unknown_id_hint(fid, known)))
             continue
         if not isinstance(entry, dict):
             errors.append(f"{where}: must be a table with severity, by, date, expires and "
                           "reason")
             continue
-        problems = [f"unknown key '{clean_server_text(k)}'" for k in sorted(set(entry) - ACCEPT_KEYS)]
+        problems = [unknown_key(k, top_keys) for k in sorted(set(entry) - ACCEPT_KEYS)]
         missing = [k for k in ("severity", "by", "date", "expires", "reason") if k not in entry]
         if missing:
             problems.append("needs " + ", ".join(missing)

@@ -398,7 +398,7 @@ source = "https://is.docs.wso2.com/en/latest/references/default-ports/#change-th
 id = "is-prod-read-only-userstore"
 findings = ["prod-userstore-read-only"]
 title = "Connect to the external user store read-only, over TLS"
-steps = "Configure the external LDAP or Active Directory user store as read-only, as the user store guide describes, with an ldaps:// connection URL. Restart if you changed the primary user store in deployment.toml."
+steps = "Configure every external LDAP or Active Directory user store, primary or secondary, as read-only, as the user store guide describes, with an ldaps:// connection URL. Restart if you changed the primary user store in deployment.toml. If the product uses no LDAP or Active Directory user store at all, there is nothing to fix: attest the check not-applicable instead, in a `[checks.\"userstore-read-only\"]` table with `status = \"not-applicable\"`."
 source = "https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#read-only-access"
 notes = "User store configuration: https://is.docs.wso2.com/en/latest/guides/users/user-stores/ . The ldaps:// URL follows the guideline's TLS section (https://is.docs.wso2.com/en/latest/deploy/security/security-guidelines/product-level-security-guidelines/#tls)."
 

@@ -24,8 +24,10 @@ from .output import (
     finish,
     plan_reports,
     use_colour,
+    write_page,
     write_reports,
 )
+from .kbview import render_kb_html
 from .progress import Progress
 from .report import render_html, render_summary, to_json
 from .scanner import SECTIONS, ScanError, Scanner
@@ -279,6 +281,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "Later directories override earlier ones by product id")
     kb.add_argument("--check-kb", action="store_true",
                     help="validate the knowledge-base files and exit (1 on errors)")
+    kb.add_argument("--kb-html", metavar="FILE",
+                    help="write the knowledge base as a readable HTML catalogue (every "
+                         "product and fix, the finding ids) to FILE ('-': stdout) and exit")
     return ap
 
 
@@ -320,6 +325,18 @@ def check_kb(kb: KnowledgeBase) -> int:
     return 0
 
 
+def write_standalone_page(path: str, text: str, tool: str = "tlsscan") -> int:
+    """Write a standalone page (--kb-html) and say where; exit 0, or 3 if it cannot."""
+    try:
+        written = write_page(path, text)
+    except OutputError as e:
+        print(f"{tool}: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    if written:
+        print(f"Written: {written}")
+    return EXIT_OK
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run tlsscan. Exit codes 0, 1 and 2 are verdicts, so every failure exits 3.
 
@@ -347,7 +364,7 @@ def _main(argv: list[str] | None) -> int:
         return EXIT_ERROR
     args = parser.parse_args(argv)
     kb: KnowledgeBase | None = None
-    if args.list_products or args.check_kb or args.product:
+    if args.list_products or args.check_kb or args.product or args.kb_html:
         kb = KnowledgeBase.load(args.kb)
         if args.check_kb:
             return check_kb(kb)
@@ -358,6 +375,8 @@ def _main(argv: list[str] | None) -> int:
                 print(f"tlsscan: knowledge base: {e}", file=sys.stderr)
             print("tlsscan: fix these, or check them with --check-kb", file=sys.stderr)
             return EXIT_ERROR
+        if args.kb_html:
+            return write_standalone_page(args.kb_html, render_kb_html(kb))
     if not args.target:
         parser.error("a target is required, e.g. tlsscan https://example.com "
                      "(or use --list-products / --check-kb; see --help)")

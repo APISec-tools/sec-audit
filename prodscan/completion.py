@@ -31,6 +31,8 @@ from tlsscan.accept import (
     parse_acceptances,
     read_toml,
     term_error,
+    unknown_id_hint,
+    unknown_key,
 )
 from tlsscan.findings import FINDING_IDS, FINDING_SECTIONS, Finding, Severity
 from tlsscan.text import clean_server_text
@@ -49,6 +51,9 @@ NOT_APPLICABLE = "not-applicable"
 STATUSES = (FAILED, TO_DO, RISK_ACCEPTED, ATTESTED, VERIFIED_ATTESTED, VERIFIED,
             NOT_APPLICABLE)
 DONE = (VERIFIED, VERIFIED_ATTESTED, ATTESTED)
+# Done, split by evidence: measured by a scan (whether or not also attested), or only
+# on someone's word
+MEASURED_DONE = (VERIFIED, VERIFIED_ATTESTED)
 
 # What a user may attest
 ATTEST_DONE = "done"
@@ -134,7 +139,6 @@ class Evidence:
     label: str                      # "this scan", or "gateway.json (2026-12-20)"
     component: str | None           # the component scanned, if the scan named one
     findings: dict[str, Severity]   # finding id -> severity; absent: not evaluated
-    not_applicable: set[str] = field(default_factory=set)  # green because they do not apply
     sections: set[str] = field(default_factory=set)        # the scan sections that ran
     outside: bool = False           # the prod-setup probes ran from outside the DMZ
 
@@ -174,13 +178,15 @@ class Completion:
 
     def summary(self) -> dict[str, dict[str, int]]:
         """Per section, and in total: the count of each status, `done` (verified,
-        verified and attested, attested) and `total`, which leaves out the checks
-        that do not apply."""
+        verified and attested, attested), `measured` (the done checks a scan measured:
+        verified, or verified and attested; the rest of done is `attested`, on someone's
+        word only) and `total`, which leaves out the checks that do not apply."""
         out: dict[str, dict[str, int]] = {}
         for section in (*PROD_SECTIONS, "total"):
             rows = [c for c in self.checks if section in ("total", c.check.section)]
             counts = {s: sum(c.status == s for c in rows) for s in STATUSES}
             counts["done"] = sum(counts[s] for s in DONE)
+            counts["measured"] = sum(counts[s] for s in MEASURED_DONE)
             counts["total"] = len(rows) - counts[NOT_APPLICABLE]
             out[section] = counts
         return out
@@ -216,20 +222,24 @@ def load_attestations(path: str | Path, checks: Iterable[ProdCheck], product_id:
         entries = {}
     if "findings" in doc:
         out.findings = parse_acceptances(doc["findings"], ACCEPTABLE_FINDINGS, errors, out.notes,
-                                         today=today)
+                                         today=today, hint=lambda fid: _finding_hint(fid, by_id),
+                                         top_keys=_TOP_KEYS)
     for cid, entry in entries.items():
         where = f"[checks.{clean_server_text(cid)}]"
         check = by_id.get(cid)
         if check is None:
-            hint = difflib.get_close_matches(cid, list(by_id), n=1)
-            errors.append(f"{where}: no such check for {product_id}"
-                          + (f"; did you mean {hint[0]}?" if hint else ""))
+            if cid in ACCEPTABLE_FINDINGS:
+                hint = (f"; {clean_server_text(cid)} is a finding: accept it in its own "
+                        f'[findings."{clean_server_text(cid)}"] table')
+            else:
+                hint = unknown_id_hint(cid, by_id, "check")
+            errors.append(f"{where}: no such check for {product_id}{hint}")
             continue
         if not isinstance(entry, dict):
             errors.append(f"{where}: must be a table with status, by, date and note")
             continue
         for key in sorted(set(entry) - _ENTRY_KEYS):
-            errors.append(f"{where}: unknown key '{clean_server_text(key)}'")
+            errors.append(f"{where}: {unknown_key(key, _TOP_KEYS)}")
         status = entry.get("status")
         if status not in ATTEST_STATUSES:
             errors.append(f"{where}: 'status' must be one of {', '.join(ATTEST_STATUSES)}")
@@ -303,6 +313,17 @@ def _accepted_check(entry: dict, where: str, errors: list[str]) -> dict | None:
             "ticket": clean_server_text(ticket.strip(), MAX_TICKET)}
 
 
+def _finding_hint(fid: str, checks: dict[str, ProdCheck]) -> str | None:
+    """Why an id in a [findings.<id>] table is not a finding, when prodscan can tell."""
+    if fid in checks:
+        return (f"{clean_server_text(fid)} is a check: answer it in its "
+                f'[checks."{clean_server_text(fid)}"] table')
+    if difflib.get_close_matches(fid, sorted(ACCEPTABLE_FINDINGS), n=1):
+        return None  # "did you mean"
+    return ("finding ids look like prod-admin-exposed or cbc: the HTML report shows each "
+            "finding's id, with the table to copy")
+
+
 def _comment(text: str) -> list[str]:
     return [f"# {line}".rstrip() for line in text.splitlines() or [""]]
 
@@ -317,8 +338,11 @@ def attestation_template(product: Product, checks: Iterable[ProdCheck], today: d
         "# \"not-applicable\" where the check says it may be; give who checked (by) and",
         "# when (date, without quotes). Never write a password, key or token here.",
         "# Pass the file with --attest. A check that prodscan measures cannot be attested:",
-        "# its status comes from the scan.",
-        "#",
+        "# its status comes from the scan. The HTML report shows each check's and each",
+        "# finding's id, with the table to copy; prodscan --kb-html lists every check.",
+        "",
+        f'product = "{product.id}"   # keep this line above every [table]',
+        "",
         "# To accept a risk rather than fix it, set status = \"accepted-risk\" and add",
         "# expires (at most a year after date) and reason; ticket (your risk register's",
         "# entry) is optional. That covers what the check still has to do. A red or orange",
@@ -331,8 +355,6 @@ def attestation_template(product: Product, checks: Iterable[ProdCheck], today: d
         f"# expires = {(today + timedelta(days=180)).isoformat()}",
         '# reason = ""',
         '# ticket = ""',
-        "",
-        f'product = "{product.id}"',
     ]
     section = None
     for c in checks:
@@ -362,17 +384,17 @@ def attestation_template(product: Product, checks: Iterable[ProdCheck], today: d
 
 
 def evidence_from_scan(findings: Iterable[Finding], component: str | None,
-                       sections: Iterable[str], *, not_applicable: Iterable[str] = (),
-                       outside: bool = False, label: str = THIS_SCAN) -> Evidence:
+                       sections: Iterable[str], *, outside: bool = False,
+                       label: str = THIS_SCAN) -> Evidence:
     return Evidence(label, component, {f.id: f.severity for f in findings},
-                    set(not_applicable), set(sections), outside)
+                    set(sections), outside)
 
 
 def evidence_from_report(data: dict, path: str | Path, host: str, product_id: str) -> Evidence:
     """The findings of an earlier --json report of the same host and product (a
     report of another of its components, typically). Reads target.host,
     target.product (id, components), started, sections, findings and, when present,
-    prod_setup.not_applicable_findings and prod_setup.outside.
+    prod_setup.outside.
 
     The report is a file the user passes in, which could have been edited by hand:
     every value of it that reaches an error or the label is cleaned like server text,
@@ -394,11 +416,9 @@ def evidence_from_report(data: dict, path: str | Path, host: str, product_id: st
         if isinstance(f, dict) and isinstance(f.get("id"), str) and f.get("severity") in _COLOUR:
             found[f["id"]] = _COLOUR[f["severity"]]
     prod = data.get("prod_setup") or {}
-    na = prod.get("not_applicable_findings") or []
     sections = data.get("sections") or []
     return Evidence(f"{name} ({started})" if started else name,
                     components[0] if len(components) == 1 else None, found,
-                    {x for x in na if isinstance(x, str)},
                     {x for x in sections if isinstance(x, str)}, prod.get("outside") is True)
 
 
@@ -464,8 +484,6 @@ def check_status(check: ProdCheck, evidence: list[Evidence], att: Attestation | 
     missing = [m for m in measured if m.severity is None]
     done = att is not None and att.status == ATTEST_DONE
     relevant = [e for e in evidence if check.component is None or e.component == check.component]
-    measured_na = bool(measured) and not missing and all(
-        any(m.finding in e.not_applicable for e in relevant) for m in measured)
 
     if open_bad:
         out.status = FAILED
@@ -483,8 +501,6 @@ def check_status(check: ProdCheck, evidence: list[Evidence], att: Attestation | 
         out.status = RISK_ACCEPTED
         out.reason = "; ".join(f"{m.finding} is {m.severity.colour} ({m.source}), "
                                + out.acceptances[m.finding].describe() for m in bad)
-    elif measured_na:
-        out.status, out.reason = NOT_APPLICABLE, "the scan shows it does not apply"
     elif att is not None and att.status == ATTEST_NOT_APPLICABLE:
         out.status, out.reason = NOT_APPLICABLE, f"attested by {att.by} on {att.date}"
     elif check.automated and not missing:

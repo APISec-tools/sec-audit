@@ -45,7 +45,7 @@ def _port_label(port: int, default_port: int, name: str, offset: int) -> str:
 
 
 def _prod_finding(r: ScanResult, fid: str, measured: Measured | None, bad: str, good: str,
-                  detail: str, fix: str, not_applicable: str = "") -> Finding | None:
+                  detail: str, fix: str) -> Finding | None:
     """The finding for `fid` from the network evidence (None: not measured) and the
     config review's issues. None when neither reached a verdict."""
     lines = list(measured or [])
@@ -56,8 +56,6 @@ def _prod_finding(r: ScanResult, fid: str, measured: Measured | None, bad: str, 
         lines += [(_CONFIG_SEVERITY[i.severity], f"deployment.toml: {i.where}: {i.what}")
                   for i in c.issues_for(fid)]
     if not judged:
-        if c is not None and fid in c.not_applicable and not_applicable:
-            return Finding(fid, Severity.OK, not_applicable)
         return None
     severity = max((s for s, _ in lines), default=Severity.OK)
     lines.sort(key=lambda x: -x[0])
@@ -239,10 +237,9 @@ def rule_prod_default_ports(r: ScanResult) -> Finding | None:
         "Set a port offset, and update the load balancer, firewall rules and client URLs.")
 
 
-def _config_rule(r: ScanResult, fid: str, bad: str, good: str, detail: str, fix: str,
-                 not_applicable: str = "") -> Finding | None:
-    return _prod_finding(r, fid, None, bad, good, detail + " " + _GUIDELINE, fix,
-                         not_applicable)
+def _config_rule(r: ScanResult, fid: str, bad: str, good: str, detail: str,
+                 fix: str) -> Finding | None:
+    return _prod_finding(r, fid, None, bad, good, detail + " " + _GUIDELINE, fix)
 
 
 def rule_prod_plaintext_secrets(r: ScanResult) -> Finding | None:
@@ -281,11 +278,10 @@ def rule_prod_datastore(r: ScanResult) -> Finding | None:
 def rule_prod_userstore_read_only(r: ScanResult) -> Finding | None:
     return _config_rule(
         r, "prod-userstore-read-only", "External user store connected read-write",
-        "External user store connected read-only",
+        "No read-write LDAP or Active Directory user store in deployment.toml",
         "A product that only needs to read users should not be able to change the "
         "directory.",
-        "Use the read-only user store type.",
-        "No external LDAP or Active Directory user store: read-only access does not apply")
+        "Use the read-only user store type.")
 
 
 def rule_prod_encryption_key(r: ScanResult) -> Finding | None:

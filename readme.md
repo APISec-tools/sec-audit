@@ -66,6 +66,8 @@ The reports always go to files. Without `--html` or `--json`, a run writes both,
 
 While it runs, tlsscan prints each step as it finishes, with its time (protocol versions, cipher suites, key exchange groups, the HTTP headers, the certificate). In a terminal, the step under way is shown on one line, updated in place ("cipher suites: 6 accepted so far"); in a log, a step that takes longer than 15 seconds prints a "still …" line. Then it prints a summary, the verdict and every red, orange, accepted and unknown finding, and the paths of the reports. The detail tables are in the reports. `-q` leaves out the progress.
 
+The HTML report shows each finding's id next to its title and, for a red or orange one, the `[findings."id"]` table that would accept it as a risk (see [Accepted risks](#accepted-risks)).
+
 `-` as a file name writes that report to stdout, for a pipe. The progress and the summary then go to stderr, so that stdout holds the report alone. Only one report can go to stdout.
 
 A misspelled option, test name or scheme is refused with a suggestion, e.g. `--jsno` (did you mean `--json`?), `--tests cert` (did you mean `certs`?), `--tests hsts` (a finding, checked by the `http` test) or `htps://` (did you mean `https://`?).
@@ -137,6 +139,7 @@ tlsscan https://apim.example.com:443  --product wso2-apim:gateway  # behind a lo
 tlsscan https://is.example.com:9443   --product wso2-is --html is-report.html
 tlsscan --list-products                                            # what the knowledge base knows
 tlsscan --check-kb --kb ~/company-tls-kb                           # validate your own entries
+tlsscan --kb-html kb.html                                          # every product and fix as a readable page
 ```
 
 Built-in products: 

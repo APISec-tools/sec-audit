@@ -10,7 +10,7 @@ These files hold TLS fixes only. prodscan, the production-setup audit built on t
 
 1. Read the product's documentation on TLS: protocols, cipher suites, key exchange groups / post-quantum, DH parameters, and where the server certificate, its intermediates and its private key are configured.
 2. Create `<product-id>.toml` (format below). Write one fix per config change, and list in `findings` every finding that change resolves.
-3. Run `tlsscan --kb <your-dir> --check-kb`. It reports format errors and which findings have no fix yet.
+3. Run `tlsscan --kb <your-dir> --check-kb`. It reports format errors and which findings have no fix yet. `tlsscan --kb <your-dir> --kb-html kb.html` shows the result as a page: an index, every product with its own and inherited fixes, and which products fix each finding id, with a search box and filters.
 4. Scan a real instance with `--product <id>`, apply the suggested snippet, and rescan. The findings it targets should turn green.
 
 ### Where files can live
@@ -34,7 +34,7 @@ versions = "3.x"                   # free text, shown in reports
 extends = ["java-jsse"]            # optional: inherit fixes from other files
 reviewed = "2026-12-23"            # when you last checked the entries against the docs
 kind = "product"                   # or "stack" for shared runtime files like java-jsse
-docs = ["https://help.sonatype.com/..."]
+docs = ["https://help.sonatype.com/..."]   # http(s) links only
 
 [[components]]                     # optional: parts of the product with their own TLS settings
 id = "ui"

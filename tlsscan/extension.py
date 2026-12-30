@@ -11,7 +11,8 @@ its `name`, before calling `findings.evaluate`. tlsscan then:
   by running its `rules` on the result with only the sections the baseline ran, so
   the rules must read only the sections in `ScanResult.sections`;
 - adds its `to_json` block to the JSON report under `name`, and its HTML section
-  after the unknowns, before "How to fix". Its `render_summary` adds a few lines to
+  after the unknowns, before "How to fix", with its `html_nav` entries in the
+  report's navigation bar and its `render_overview` under the verdict. Its `render_summary` adds a few lines to
   the end-of-run summary (report.render_summary), after the findings'. `css` is
   added to the HTML report's style sheet. The reports' headers name the extension's `tool` (with
   tlsscan's version beside it) and its `title`.
@@ -69,6 +70,7 @@ class Extension(Protocol):
     name: str                                 # its key in the JSON report
     tool: tuple[str, str]                     # the tool's name and version, for headers
     title: str                                # the HTML report's title, e.g. "TLS report"
+    accept_file: str                          # where accepted risks go, e.g. "the --attest file"
     finding_ids: frozenset[str]               # the ids its rules can raise
     finding_sections: Mapping[str, set[str]]  # id -> the sections that evaluate it
     # id -> the sections it is built from, for an id that merges several of them
@@ -83,8 +85,16 @@ class Extension(Protocol):
 
     def render_html(self, r: ScanResult, ctx: HtmlContext) -> None: ...
 
+    def render_overview(self, r: ScanResult, ctx: HtmlContext) -> None:
+        """Its part of the HTML report's summary, right under the verdict: short, its
+        counts linked to the parts of its section that they count."""
+
     def render_summary(self, r: ScanResult, ctx: SummaryContext) -> None:
         """Its lines of the end-of-run summary: short, the full story is in the reports."""
+
+    def html_nav(self, r: ScanResult) -> list[tuple[str, str]]:
+        """Its entries in the HTML report's navigation bar: (anchor, label), the anchors
+        being ids its render_html writes."""
 
     def compare(self, baseline: dict, cmp: Comparison) -> ExtensionChanges | None:
         """Its part of the comparison with an earlier JSON report (None: nothing to

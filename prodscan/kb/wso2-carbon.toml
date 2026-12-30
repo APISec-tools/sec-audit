@@ -129,7 +129,11 @@ section = "runtime"
 title = "Read-only access to external user stores"
 source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/#runtime-level-security"
 verified_by = ["prod-userstore-read-only"]
+manual = "deployment.toml shows only the primary user store. Secondary user stores are added in the Console and saved in their own files, which no scan sees: check that every LDAP or Active Directory user store, primary or secondary, is read-only. If the product uses no LDAP or Active Directory user store at all, attest this check not-applicable."
+vm = "grep -o 'UserStoreManager class=\"[^\"]*\"' <PRODUCT_HOME>/repository/deployment/server/userstores/*.xml <PRODUCT_HOME>/repository/tenants/*/userstores/*.xml   (prints only each file's user store class: a class with LDAP or ActiveDirectory in its name and without ReadOnly is read-write)"
+k8s = "Run the same grep in a running pod (kubectl exec), or read the user store files from the ConfigMap or volume that provides them."
 applies_if = "the product reads users from an external user store such as LDAP or Active Directory"
+notes = "Where secondary user stores are saved: <PRODUCT_HOME>/repository/deployment/server/userstores for the super tenant, <PRODUCT_HOME>/repository/tenants/<tenant id>/userstores for a tenant (https://apim.docs.wso2.com/en/latest/administer/managing-users-and-roles/managing-user-stores/configuring-secondary-user-stores/ ; Identity Server: https://is.docs.wso2.com/en/latest/guides/users/user-stores/). That each file names its class in a UserStoreManager element is inferred from the user store configuration format, not tested."
 
 [[prod_checks]]
 id = "external-tls"

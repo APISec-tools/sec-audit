@@ -40,6 +40,14 @@ def _tool_line(r: ScanResult) -> str:
     return f"{name} {version}" + (f" (tlsscan {__version__})" if name != "tlsscan" else "")
 
 
+def _accept_file(r: ScanResult) -> str:
+    """Where accepted risks are written: tlsscan's --accept file, or the file the
+    extension names (prodscan's --attest)."""
+    for ext in r.extensions.values():
+        return ext.accept_file
+    return "the --accept file"
+
+
 def _has_verdict(r: ScanResult, findings: list[Finding]) -> bool:
     """Whether the findings make a verdict: some were found, or there was a scan and
     nothing was left unknown."""
@@ -399,7 +407,7 @@ border-radius:12px;background:#fff;border:1px solid var(--line)}
 .pill{font-weight:700;font-size:18px;padding:6px 16px;border-radius:999px;color:#fff}
 .pill.red{background:var(--red)}.pill.orange{background:var(--orange)}.pill.green{background:var(--green)}
 .counts{display:flex;gap:18px;font-size:14px}
-.counts span{display:inline-flex;align-items:center;gap:6px}
+.counts .count{display:inline-flex;align-items:center;gap:6px}
 .dot{width:10px;height:10px;border-radius:50%;display:inline-block}
 .dot.red{background:var(--red)}.dot.orange{background:var(--orange)}.dot.green{background:var(--green)}
 h2{font-size:18px;margin:36px 0 12px;padding-bottom:6px;border-bottom:1px solid var(--line)}
@@ -409,7 +417,17 @@ padding:14px 18px;margin:10px 0;break-inside:avoid}
 .card.red{border-left-color:var(--red)}.card.orange{border-left-color:var(--orange)}
 .card.green{border-left-color:var(--green);padding:10px 18px}
 .card.grey{border-left-color:#8e8e93}.pill.grey{background:#8e8e93}h2.grey{color:#636366}.dot.grey{background:#8e8e93}
+nav.jump{position:sticky;top:0;z-index:10;display:flex;flex-wrap:wrap;gap:4px 6px;margin:16px -8px 0;
+padding:8px;background:rgba(246,246,248,.94);backdrop-filter:blur(6px);border-bottom:1px solid var(--line)}
+nav.jump a{font-size:13px;color:var(--ink);text-decoration:none;padding:3px 10px;border-radius:999px;
+background:#fff;border:1px solid var(--line);white-space:nowrap}
+nav.jump a:hover{border-color:#0b57d0;color:#0b57d0}nav.jump a.top{color:var(--muted)}
+[id]{scroll-margin-top:64px}
+a.count{color:inherit;text-decoration:none;border-bottom:1px dotted var(--muted)}a.count:hover{color:#0b57d0}
+h2 small{color:var(--muted);font-weight:400;font-size:14px}
 .card h3{margin:0;font-size:15px}
+code.fid{font-weight:400;color:var(--muted);margin-left:6px;user-select:all}
+.card .hint{font-size:12.5px;color:var(--muted);margin-top:8px}.card .hint code{user-select:all}
 .card p{margin:6px 0 0}
 .card .fix{margin-top:10px;padding:8px 12px;border-radius:6px;background:var(--bg)}
 .card .fix b{margin-right:4px}
@@ -435,7 +453,7 @@ font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre}
 .card .src a{color:var(--muted)}
 h4{margin:18px 0 6px;font-size:14px}h4 small{color:var(--muted);font-weight:400}
 footer{margin-top:40px;color:var(--muted);font-size:12px}
-@media print{body{background:#fff}main{padding:0}.verdict,.card,table{border-color:#ccc}
+@media print{body{background:#fff}main{padding:0}nav.jump{display:none}.verdict,.card,table{border-color:#ccc}
 h2{break-after:avoid}.card pre{white-space:pre-wrap;word-break:break-all}}
 """
 
@@ -464,7 +482,7 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
     p("<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>")
     p("<meta name='viewport' content='width=device-width,initial-scale=1'>")
     css = CSS + "".join(ext.css for ext in r.extensions.values())
-    p(f"<title>{e(_tool(r)[2])}: {e(_where(r))}</title><style>{css}</style></head><body><main>")
+    p(f"<title>{e(_tool(r)[2])}: {e(_where(r))}</title><style>{css}</style></head><body><main id='top'>")
 
     sni = f" · SNI {e(r.sni)}" if r.sni and r.sni != r.host else ""
     if r.scheme:
@@ -482,28 +500,51 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
             p(f"<div class='meta'>{e(sel.note)}</div>")
     p("</header>")
 
+    # The navigation bar: every part of the report, with its count, always in view
+    nav = [(f"group-{name}", f"{_GROUP_LABEL[name]} {len(_group(findings, name))}")
+           for name in _GROUPS if _group(findings, name)]
+    if unknowns(r):
+        nav.append(("unknown", f"Unknown {len(unknowns(r))}"))
+    if cmp is not None:
+        nav.append(("changes", "Changes"))
+    for ext in r.extensions.values():
+        nav += ext.html_nav(r)
+    if entries and sel is not None:
+        nav.append(("howto", "How to fix"))
+    nav.append(("details", "Details"))
+    p("<nav class='jump'><a href='#top' class='top'>↑ Top</a>"
+      + "".join(f"<a href='#{e(a, quote=True)}'>{e(label)}</a>" for a, label in nav) + "</nav>")
+
+    def count(n: int, colour: str, label: str, anchor: str) -> str:
+        text = f"<i class='dot {colour}'></i>{n} {label}"
+        return (f"<a class='count' href='#{anchor}'>{text}</a>" if n
+                else f"<span class='count'>{text}</span>")
     p("<section class='verdict'>"
       + (f"<span class='pill {v.colour}'>{e(v.label)}</span>" if _has_verdict(r, findings)
          else "<span class='pill grey'>Unknown</span>")
       + "<div class='counts'>"
-      f"<span><i class='dot red'></i>{c[Severity.MUST]} must change</span>"
-      f"<span><i class='dot orange'></i>{c[Severity.COULD]} could change</span>"
-      + (f"<span><i class='dot grey'></i>{len(_accepted(findings))} accepted</span>"
+      + count(c[Severity.MUST], "red", "must change", "group-red")
+      + count(c[Severity.COULD], "orange", "could change", "group-orange")
+      + (count(len(_accepted(findings)), "grey", "accepted", "group-accepted")
          if _accepted(findings) else "")
-      + f"<span><i class='dot green'></i>{c[Severity.OK]} OK</span>"
-      + (f"<span><i class='dot grey'></i>{len(unknowns(r))} unknown</span>" if unknowns(r) else "")
+      + count(c[Severity.OK], "green", "OK", "group-green")
+      + (count(len(unknowns(r)), "grey", "unknown", "unknown") if unknowns(r) else "")
       + "</div></section>")
+    for ext in r.extensions.values():
+        ext.render_overview(r, HtmlContext(p, number, by_id))
 
     for name in _GROUPS:
         group = _group(findings, name)
         if not group:
             continue
-        p(f"<h2 class='{'grey' if name == 'accepted' else name}'>{e(_GROUP_LABEL[name])}</h2>")
+        p(f"<h2 id='group-{name}' class='{'grey' if name == 'accepted' else name}'>"
+          f"{e(_GROUP_LABEL[name])} <small>{len(group)}</small></h2>")
         for f in group:
             sev = f.severity
             tag = f" {html_tag(sev.colour, sev.colour)}" if f.accepted is not None else ""
-            p(f"<div class='card {'grey' if f.accepted is not None else sev.colour}'>"
-              f"<h3>{e(f.title)}{tag}</h3>")
+            p(f"<div class='card {'grey' if f.accepted is not None else sev.colour}' "
+              f"id='finding-{e(f.id, quote=True)}'>"
+              f"<h3>{e(f.title)}{tag} <code class='fid'>{e(f.id)}</code></h3>")
             if f.accepted is not None:
                 p(f"<p class='accepted'><b>Accepted risk:</b> {e(f.accepted.describe())}</p>")
             if f.acceptance_note:
@@ -519,10 +560,14 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
                 n = number[fx.key()]
                 tag = "Also check" if fx.inherited else "How to fix"
                 p(f"<div class='pref'>{tag} <a href='#fix-{n}'>#{n} {e(fx.title)}</a></div>")
+            if sev != Severity.OK and f.accepted is None:
+                p(f"<p class='hint'>To accept this risk instead, until a date: a "
+                  f"<code>[findings.\"{e(f.id)}\"]</code> table ({e(_accept_file(r))})</p>")
             p("</div>")
 
     if cmp is not None:
-        p(f"<h2>Changes since baseline <small>{e(cmp.baseline)}</small></h2><div class='card'>")
+        p(f"<h2 id='changes'>Changes since baseline <small>{e(cmp.baseline)}</small></h2>"
+          "<div class='card'>")
         for warning in cmp.warnings:
             p(f"<p>{html_tag('orange', 'warning')} {e(warning)}</p>")
         rows = [(label, ch) for label, items in (
@@ -548,7 +593,7 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
         p("</div>")
 
     if unknowns(r):
-        p("<h2 class='grey'>Unknown</h2>")
+        p("<h2 id='unknown' class='grey'>Unknown</h2>")
         for u in unknowns(r):
             p(f"<div class='card grey'><h3>{e(u.title)}</h3><p>{e(u.detail)}</p></div>")
 
@@ -556,7 +601,7 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
         ext.render_html(r, HtmlContext(p, number, by_id))
 
     if entries and sel is not None:
-        p(f"<h2 class='howto'>How to fix on {e(sel.label)}</h2>")
+        p(f"<h2 id='howto' class='howto'>How to fix on {e(sel.label)}</h2>")
         for n, fx, fs in entries:
             worst = max(f.severity for f in fs)
             p(f"<div class='card howto {worst.colour}' id='fix-{n}'>")
@@ -582,7 +627,7 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
             label = "Source" if len(fx.sources) == 1 else "Sources"
             p(f"<p class='src'>{label}: {links}</p></div>")
 
-    p("<h2>Details</h2>")
+    p("<h2 id='details'>Details</h2>")
     if r.protocols:
         p("<h4>Protocols</h4><table><tr><th>Version</th><th>Status</th></tr>")
         for ver, ok in sorted(r.protocols.items(), reverse=True):

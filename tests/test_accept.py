@@ -187,8 +187,8 @@ class ReportTests(unittest.TestCase):
 
     def test_html_shows_accepted_risks_apart(self):
         page = render_html(self.r, self.findings)
-        self.assertIn("<h2 class='grey'>Accepted risk</h2>", page)
-        self.assertIn("1 accepted</span>", page)
+        self.assertIn("<h2 id='group-accepted' class='grey'>Accepted risk <small>1</small></h2>", page)
+        self.assertIn("href='#group-accepted'><i class='dot grey'></i>1 accepted</a>", page)
         self.assertIn("<b>Accepted risk:</b> accepted (red) by security officer", page)
 
 

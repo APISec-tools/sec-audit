@@ -167,7 +167,8 @@ def _parse_file(path: Path, errors: list[str]) -> Product | None:
         err("[product]", "'extends' must be a list of product ids")
         extends = []
     docs = meta.get("docs", [])
-    if not (isinstance(docs, list) and all(_str(d) for d in docs)):
+    if not (isinstance(docs, list)
+            and all(_str(d) and d.startswith(("https://", "http://")) for d in docs)):
         err("[product]", "'docs' must be a list of URLs")
         docs = []
 

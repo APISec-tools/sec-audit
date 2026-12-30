@@ -25,7 +25,7 @@ from .findings import (
     prod_unknowns,
 )
 from .prodsetup import ProdSetupResult
-from .report import CSS, STATUS_LABEL, prod_html, prod_json, prod_summary
+from .report import CSS, STATUS_LABEL, prod_html, prod_json, prod_nav, prod_overview, prod_summary
 
 
 @dataclass
@@ -38,6 +38,7 @@ class ProdSetupExtension:
 
     name: str = NAME
     tool: tuple[str, str] = ("prodscan", __version__)
+    accept_file: str = "the --attest file"
     title: str = "Production setup report"
     finding_ids: frozenset[str] = PROD_FINDING_IDS
     finding_sections: dict[str, set[str]] = field(
@@ -56,6 +57,13 @@ class ProdSetupExtension:
     def render_html(self, r: ScanResult, ctx: HtmlContext) -> None:
         if self.completion is not None:
             prod_html(self, self.completion, ctx)
+
+    def render_overview(self, r: ScanResult, ctx: HtmlContext) -> None:
+        if self.completion is not None:
+            prod_overview(self, self.completion, ctx)
+
+    def html_nav(self, r: ScanResult) -> list[tuple[str, str]]:
+        return prod_nav(self.completion) if self.completion is not None else []
 
     def render_summary(self, r: ScanResult, ctx: SummaryContext) -> None:
         if self.completion is not None:

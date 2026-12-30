@@ -10,7 +10,7 @@ from dataclasses import replace
 from datetime import UTC, date, datetime
 
 from tlsscan import __version__ as tlsscan_version
-from tlsscan.cli import TESTS, Parser, check_cafile, parse_tests, sections_for
+from tlsscan.cli import TESTS, Parser, write_standalone_page, check_cafile, parse_tests, sections_for
 from tlsscan.compare import CompareError, compare, load_baseline
 from tlsscan.findings import evaluate
 from tlsscan.kb import KBError, annotate
@@ -30,10 +30,12 @@ from tlsscan.scanner import SECTIONS, ScanError, Scanner
 from tlsscan.target import TargetError, host_name_error, parse_target
 
 from . import __version__
+from .attestview import render_attestations_html
 from .completion import attestation_template
 from .extension import attach
 from .findings import CONFIG
 from .kb import ProdKB
+from .kbview import render_prod_kb_html
 from .run import (
     ALWAYS_SECTIONS,
     DEPLOYMENTS,
@@ -116,6 +118,10 @@ def build_parser() -> argparse.ArgumentParser:
                            "(start from --attest-template)")
     prod.add_argument("--attest-template", action="store_true",
                       help="print a ready-to-fill attestation file for --product and exit")
+    prod.add_argument("--attest-html", metavar="FILE",
+                      help="write the --attest file as a readable HTML page (the accepted "
+                           "risks and their terms, the answers, the checks still open) to "
+                           "FILE ('-': stdout) and exit; nothing is sent")
     prod.add_argument("--with", dest="with_reports", metavar="REPORT", action="append",
                       default=[],
                       help="an earlier --json report of another component of the same host "
@@ -179,6 +185,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "(repeatable; also $TLSSCAN_KB)")
     kb.add_argument("--check-kb", action="store_true",
                     help="validate the knowledge-base files and exit (1 on errors)")
+    kb.add_argument("--kb-html", metavar="FILE",
+                    help="write the production checklists as a readable HTML catalogue "
+                         "(every check, what measures it, what the probes contact, every "
+                         "fix) to FILE ('-': stdout) and exit")
 
     fleet = ap.add_argument_group(
         "fleet (several systems from one inventory file)",
@@ -303,6 +313,11 @@ def _main(argv: list[str] | None) -> int:
         return _fleet(parser, args)
     if args.check_kb:
         return check_kb(ProdKB.load(args.kb, tls_dirs=args.tls_kb))
+    if args.kb_html:
+        kb = _load_kb(args)
+        if kb is None:
+            return EXIT_ERROR
+        return write_standalone_page(args.kb_html, render_prod_kb_html(kb), PROG)
     if args.list_products:
         return list_products(ProdKB.load(args.kb, tls_dirs=args.tls_kb))
     if not args.product:
@@ -315,6 +330,11 @@ def _main(argv: list[str] | None) -> int:
             ("--sni", args.sni is not None), ("--cafile", args.cafile is not None)) if on]
         if scan_options and not args.attest_template:
             parser.error(f"{', '.join(scan_options)}: only with a target")
+    if args.attest_html is not None:
+        if not args.attest:
+            parser.error("--attest-html: give the file to show with --attest FILE")
+        if args.target:
+            parser.error("--attest-html only reads the --attest file: give no target")
     if args.port_offset is not None and not 0 <= args.port_offset < 65535:
         parser.error("--port-offset: must be between 0 and 65534")
     started = datetime.now(UTC)
@@ -326,6 +346,10 @@ def _main(argv: list[str] | None) -> int:
             prod = load_prod_setup(kb, args.product)
             print(attestation_template(prod.product, prod.checks, date.today()), end="")
             return EXIT_OK
+        if args.attest_html is not None:
+            prod = load_prod_setup(kb, args.product, attest=args.attest)
+            return write_standalone_page(args.attest_html, render_attestations_html(
+                prod.product, prod.checks, prod.attestations), PROG)
         prod = load_prod_setup(kb, args.product, config=args.config, attest=args.attest,
                                with_reports=args.with_reports, deployment=args.deployment)
     except RunError as e:

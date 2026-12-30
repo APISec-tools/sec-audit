@@ -62,6 +62,7 @@ class Dummy:
     name: str = "dummy"
     tool: tuple[str, str] = ("dummytool", "9.9")
     title: str = "Dummy report"
+    accept_file: str = "the dummy file"
     finding_ids: frozenset[str] = frozenset({"dummy-bad", "dummy-merged"})
     finding_sections: dict = field(default_factory=lambda: {
         "dummy-bad": {SECTION}, "dummy-merged": {SECTION, SECTION2}})
@@ -78,6 +79,12 @@ class Dummy:
 
     def render_summary(self, r, ctx):
         ctx.write("DUMMY SUMMARY")
+
+    def html_nav(self, r):
+        return [("dummy", "Dummy section")]
+
+    def render_overview(self, r, ctx):
+        ctx.write("<p>DUMMY OVERVIEW <a href='#dummy'>go</a></p>")
 
     def render_html(self, r, ctx):
         f = ctx.findings.get("dummy-bad")
@@ -161,7 +168,14 @@ class ExtensionTests(unittest.TestCase):
         # The section comes before "How to fix", and names the fix's number there
         number = page.split("<h2>Dummy section</h2>")[1][:4].split("<")[0].strip()
         self.assertRegex(number, r"^#\d+$")
-        howto = page.index("<h2 class='howto'>How to fix")
+        howto = page.index("<h2 id='howto' class='howto'>How to fix")
+        # Its navigation entry sits in the bar, between tlsscan's own
+        nav = page.split("<nav class='jump'>")[1].split("</nav>")[0]
+        self.assertLess(nav.index("href='#dummy'>Dummy section</a>"), nav.index("href='#howto'"))
+        # Its overview sits right under the verdict, before every finding
+        overview = page.index("DUMMY OVERVIEW")
+        self.assertLess(page.index("<section class='verdict'>"), overview)
+        self.assertLess(overview, page.index("<h2 id='group-"))
         self.assertLess(page.index("<h2>Dummy section</h2>"), howto)
         self.assertIn(f"<h3>{number} Fix it</h3>", page[howto:])
         self.assertIn("dummytool 9.9 (tlsscan", render_summary(r, findings, colour=False))

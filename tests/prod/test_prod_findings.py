@@ -47,10 +47,10 @@ def prod(**kw) -> ProdSetupResult:
     return ProdSetupResult(**base)
 
 
-def config(evaluated=(), issues=(), not_applicable=(), error=None) -> ConfigReview:
+def config(evaluated=(), issues=(), error=None) -> ConfigReview:
     return ConfigReview(path="deployment.toml", rules="wso2-apim", offset=4,
                         evaluated=set(evaluated) | {i.finding for i in issues},
-                        not_applicable=set(not_applicable), issues=list(issues), error=error)
+                        issues=list(issues), error=error)
 
 
 def findings(r: ScanResult) -> dict:
@@ -258,10 +258,13 @@ class ConfigTests(unittest.TestCase):
         self.assertNotIn("prod-wsdl-secret", f)
         self.assertEqual(verdict(evaluate(scan(p, c))), Severity.MUST)
 
-    def test_not_applicable(self):
-        f = findings(scan(config=config(not_applicable={"prod-userstore-read-only"})))
-        self.assertEqual(f["prod-userstore-read-only"].severity, Severity.OK)
-        self.assertIn("does not apply", f["prod-userstore-read-only"].title)
+    def test_green_says_only_what_the_file_shows(self):
+        """No user store in deployment.toml is LDAP read-write; secondary user stores
+        live elsewhere, so the title claims nothing about them."""
+        f = findings(scan(config=config(evaluated={"prod-userstore-read-only"})))
+        self.assertEqual((f["prod-userstore-read-only"].severity, f["prod-userstore-read-only"].title),
+                         (Severity.OK, "No read-write LDAP or Active Directory user store in "
+                                       "deployment.toml"))
 
     def test_unreadable_config(self):
         r = scan(config=config(error="not valid TOML: Invalid value (at line 3, column 9)"))

@@ -92,7 +92,6 @@ class ConfigReview:
     modified: datetime | None = None
     offset: int | None = None       # [server] offset, for the network probes
     evaluated: set[str] = field(default_factory=set)       # ids with a verdict
-    not_applicable: set[str] = field(default_factory=set)  # ids the file shows do not apply
     issues: list[ConfigIssue] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     error: str | None = None        # the file could not be read
@@ -444,13 +443,13 @@ def jdbc_tls(url: str) -> bool | None:
 def rule_userstore(cfg: Config, rs: RuleSet, out: ConfigReview) -> None:
     kind, key = cfg.resolve("user_store.type")
     kind = kind.strip().lower() if isinstance(kind, str) else ""
-    if "ldap" not in kind and "active_directory" not in kind:
-        out.not_applicable.add("prod-userstore-read-only")
-        out.notes.append("the primary user store is not LDAP or Active Directory: the read-only "
-                         "check does not apply to it (secondary user stores are configured "
-                         "elsewhere and were not reviewed)")
-        return
+    # The file holds only the primary user store: a secondary one may still be LDAP, so
+    # whether the check applies is the user's to say, never this review's
     out.evaluated.add("prod-userstore-read-only")
+    if "ldap" not in kind and "active_directory" not in kind:
+        out.notes.append("the primary user store is not LDAP or Active Directory; secondary "
+                         "user stores are saved outside deployment.toml and were not reviewed")
+        return
     if "read_only" not in kind:
         out.issue("prod-userstore-read-only", "orange", where(key or "user_store.type"),
                   "the external user store is connected read-write")

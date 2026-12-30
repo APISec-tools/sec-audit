@@ -113,10 +113,8 @@ class ProdSetup:
         component = (selection.components[0].id
                      if selection is not None and len(selection.components) == 1 else None)
         ext = result.extensions.get(NAME)
-        cfg = ext.config if ext is not None else None
         prod = ext.prod if ext is not None else None
-        na = cfg.not_applicable if cfg is not None and not cfg.error else set()
-        return evidence_from_scan(findings, component, result.sections, not_applicable=na,
+        return evidence_from_scan(findings, component, result.sections,
                                   outside=prod is not None and prod.outside)
 
     def complete(self, evidence: Iterable[Evidence],

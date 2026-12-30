@@ -55,7 +55,8 @@ CHECKS = [
     check("manual", section="os", manual="Check the OS user."),
     check("optional", section="network", manual="Check failover.", applies_if="one node only"),
     check("gateway", verified_by=["cbc"], component="gateway"),
-    check("userstore", verified_by=["prod-userstore-read-only"], applies_if="no LDAP"),
+    check("userstore", verified_by=["prod-userstore-read-only"],
+          manual="Check the secondary user stores.", applies_if="LDAP is used"),
     check("outside", section="network", verified_by=["prod-admin-exposed"]),
     check("wsdl", verified_by=["prod-wsdl-secret"], manual="Is SOAP used?", applies_if="no SOAP"),
 ]
@@ -65,9 +66,8 @@ PRODUCT = Product("p", "Product P", Path("p.toml"), reviewed="2026-12-01",
 
 
 def ev(findings=None, component=None, sections=("versions", "ciphers", "http", "certs"),
-       not_applicable=(), outside=False, label="this scan"):
-    return Evidence(label, component, dict(findings or {}), set(not_applicable), set(sections),
-                    outside)
+       outside=False, label="this scan"):
+    return Evidence(label, component, dict(findings or {}), set(sections), outside)
 
 
 def done(cid, by="ops", when=date(2026, 12, 20), status="done", note=""):
@@ -110,11 +110,20 @@ class StatusTests(unittest.TestCase):
         s = self.status("optional", [ev()], done("optional", status="not-applicable"))
         self.assertEqual((s.status, s.reason), (NOT_APPLICABLE, "attested by ops on 2026-12-20"))
 
-    def test_measured_not_applicable(self):
-        s = self.status("userstore", [ev({"prod-userstore-read-only": Severity.OK},
-                                         sections=["config"],
-                                         not_applicable=["prod-userstore-read-only"])])
-        self.assertEqual((s.status, s.reason), (NOT_APPLICABLE, "the scan shows it does not apply"))
+    def test_a_scan_never_decides_that_a_check_does_not_apply(self):
+        """The configuration shows only part of the setup (the primary user store, not
+        the secondary ones): a green measurement leaves the rest to do, and only the
+        user can say that the check does not apply. A measurement still beats it."""
+        green = [ev({"prod-userstore-read-only": Severity.OK}, sections=["config"])]
+        s = self.status("userstore", green)
+        self.assertEqual((s.status, s.reason),
+                         (TO_DO, "measured green; the manual part is not attested yet "
+                                 "(--attest-template)"))
+        na = done("userstore", status="not-applicable")
+        s = self.status("userstore", green, na)
+        self.assertEqual((s.status, s.reason), (NOT_APPLICABLE, "attested by ops on 2026-12-20"))
+        orange = [ev({"prod-userstore-read-only": Severity.COULD}, sections=["config"])]
+        self.assertEqual(self.status("userstore", orange, na).status, FAILED)
 
     def test_component_checks_need_that_component(self):
         mgmt = ev({"cbc": Severity.MUST}, component="management")
@@ -162,10 +171,10 @@ class SummaryTests(unittest.TestCase):
     def test_counts_per_section_without_not_applicable(self):
         evidence = [ev({"hsts": Severity.OK, "dh-params": Severity.COULD,
                         "prod-userstore-read-only": Severity.OK},
-                       sections=["versions", "ciphers", "http", "certs", "config"],
-                       not_applicable=["prod-userstore-read-only"])]
+                       sections=["versions", "ciphers", "http", "certs", "config"])]
         att = Attestations("a.toml", {"manual": done("manual"),
-                                      "optional": done("optional", status="not-applicable")},
+                                      "optional": done("optional", status="not-applicable"),
+                                      "userstore": done("userstore", status="not-applicable")},
                            ["a note"])
         c = completion(PRODUCT, CHECKS, [SRC], evidence, att)
         statuses = {x.check.id: x.status for x in c.checks}
@@ -179,6 +188,10 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual((s["os"]["attested"], s["os"]["total"]), (1, 1))
         self.assertEqual((s["network"]["not-applicable"], s["network"]["total"]), (1, 1))
         self.assertEqual((s["total"]["done"], s["total"]["total"]), (2, 6))
+        # Done, by evidence: one measured by a scan, one on someone's word only; the
+        # status counts stay as they are
+        self.assertEqual((s["total"]["measured"], s["total"]["attested"],
+                          s["total"]["verified"]), (1, 1, 1))
         self.assertEqual(c.notes, ["a note"])
         self.assertIn("8243", next(x for x in c.checks if x.check.id == "gateway").reason)
 
@@ -328,7 +341,7 @@ class EvidenceTests(unittest.TestCase):
         "sections": ["ciphers", "versions"],
         "findings": [{"id": "cbc", "severity": "orange"}, {"id": "tls13", "severity": "green"},
                      {"id": "x", "severity": "purple"}, "junk"],
-        "prod_setup": {"not_applicable_findings": ["prod-userstore-read-only"], "outside": True},
+        "prod_setup": {"outside": True},
     }
 
     def test_from_report(self):
@@ -337,7 +350,6 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(e.component, "gateway")
         self.assertEqual(e.findings, {"cbc": Severity.COULD, "tls13": Severity.OK})
         self.assertEqual(e.sections, {"ciphers", "versions"})
-        self.assertEqual(e.not_applicable, {"prod-userstore-read-only"})
         self.assertTrue(e.outside)
 
     def test_other_host_or_product_refused(self):
@@ -363,9 +375,9 @@ class EvidenceTests(unittest.TestCase):
 
     def test_from_scan(self):
         e = evidence_from_scan([Finding("hsts", Severity.OK, "t")], None, ["http"],
-                               not_applicable=["x"], outside=True)
-        self.assertEqual((e.findings, e.sections, e.not_applicable, e.outside),
-                         ({"hsts": Severity.OK}, {"http"}, {"x"}, True))
+                               outside=True)
+        self.assertEqual((e.findings, e.sections, e.outside),
+                         ({"hsts": Severity.OK}, {"http"}, True))
 
 
 

@@ -54,8 +54,9 @@ prodscan https://apim.example.com:9443 --product wso2-apim --config ./deployment
 # Offline: no target, nothing is sent
 prodscan --product wso2-is --config ./deployment.toml --attest answers.toml
 
-# Which products have a checklist
+# Which products have a checklist; every check, probe and fix as a searchable page
 prodscan --list-products
+prodscan --kb-html checklists.html
 ```
 
 `--product` is required: `wso2-apim` (API Manager 4.x, components `management` and `gateway`) or `wso2-is` (Identity Server 7.x). The target must be the product's `https://` URL. With a target, the probes and tlsscan's certificate checks always run; `--tests` picks which of tlsscan's other TLS tests run too (`versions`, `ciphers`, `pqc`, `http`, `certs`, default `all`), whose findings the completion report also uses (cipher suites, HSTS, the `Server` header). `--no-color`, `--compare`, `--sni`, `--cafile`, `--timeout` and `--workers` work as in tlsscan.
@@ -107,7 +108,7 @@ date = 2026-12-20               # a TOML date, required for done and not-applica
 note = "JAVA_OPTS in the helm values, PR #123"
 ```
 
-An unknown check id stops the run, with a suggestion. `not-applicable` is accepted only for checks the report marks "applies only if …". A check that prodscan measures entirely cannot be attested: the line is ignored, with a note. **A measurement beats an attestation:** a check attested done whose finding is red or orange is *failed*, and the report shows the conflict. Never write a password, key or token in the file: an answer is "done", not a secret.
+**Where to find the ids.** The HTML report shows every check's id and every finding's id, and each failed or to-do check gives the table that answers it: `[checks."id"]` for a check with a manual part, `[findings."id"]` to accept a red or orange finding behind it. Its summary table, at the top under the verdict, links each count to the checks it counts. `prodscan --kb-html` lists every check of every product, with the same tables. A check measured only by findings has no `[checks]` table: a scan answers it. An unknown id stops the run with a suggestion, and the error says when an id is of the other kind (a check id in a `[findings]` table, or the other way round). Keep `product = …` above the first table: in TOML, a key below a `[table]` line belongs to that table. `not-applicable` is accepted only for checks the report marks "applies only if …". A check that prodscan measures entirely cannot be attested: the line is ignored, with a note. **A measurement beats an attestation:** a check attested done whose finding is red or orange is *failed*, and the report shows the conflict. Never write a password, key or token in the file: an answer is "done", not a secret.
 
 ### Accepted risks
 
@@ -132,15 +133,19 @@ reason = "Central log shipping replaces rotation on this VM"
 
 An accepted finding keeps its severity in every report, but it no longer counts toward the verdict or the exit code. A check whose red and orange findings are all accepted, or whose open part is, is *risk accepted*: not done and not failed, shown in its own list with who accepted it, until when and why. An acceptance of a check covers only what is not measured. A red or orange finding behind it keeps the check failed, and the report says to accept the finding itself. An acceptance holds until the end of its `expires` day. After that, or if a finding gets worse than the severity accepted, it counts again and the check is failed or to do, with the reason. In a fleet run, a system's attestation file covers all its targets.
 
+### Reading an attestation file without TOML
+
+`prodscan --product wso2-is --attest answers.toml --attest-html answers.html` writes the file as a page for the people who review or approve it: the accepted risks with who accepted them, why and until when (with the days left, flagged in orange in the last 30 days and red once expired), the answers check by check, and the manual checks still open, with what each asks. It reads and checks the file as a run would, sends nothing and exits. `-` writes the page to stdout. The page shows what the file says: only a scan's report says whether a check is verified.
+
 ### The completion report
 
-It follows the findings, in the text, HTML and JSON reports. Each check is:
+The HTML report shows its summary table at the top, under the verdict, and its checks after the findings; the JSON report holds it as `prod_setup`, and the end-of-run summary prints the table. Each check is:
 
 - **failed**: a finding behind it is red or orange (with the fix number from the knowledge base);
 - **to do**: not measured yet, with what would measure it (a scan of the product, `--config`, a scan from outside with `--outside`, or a scan of the gateway passed with `--with`), or its manual part is not attested;
 - **risk accepted**: its red and orange findings, or what it still has to do, are accepted risks (see above). Counted in the total, not as done;
-- **attested**, **verified + attested** or **verified**: done;
-- **not applicable**: attested so, or shown by the configuration (for example the read-only check of an LDAP user store, when the user store is not LDAP). Not counted in the total.
+- **attested**, **verified + attested** or **verified**: done. The summary tables split done by evidence: *measured* (verified, or verified + attested: a scan saw it) and *attested* (someone's word only);
+- **not applicable**: attested so, for a check that says "applies only if …". prodscan never decides this itself, since it cannot see the whole setup: a `deployment.toml` without an LDAP user store says nothing of the secondary user stores, saved in their own files. A red or orange finding behind the check still makes it failed. Not counted in the total.
 
 `--deployment vm` or `--deployment k8s` keeps only the matching commands in the to-do list. `--compare` with an earlier `--json` report lists, besides the findings that changed, the checks whose status changed (progress, regress, new-evidence for a check that fails only through something the baseline could not see, such as a configuration copy it did not have: not a regression, and acceptance-ended for a check whose accepted risk expired or no longer covers a finding). The report format is described in [skills/choreo-prod-audit/references/report-format.md](../skills/choreo-prod-audit/references/report-format.md).
 
@@ -213,7 +218,7 @@ The TLS and HTTP findings are tlsscan's: see [What is checked](../readme.md#what
 | Plain-text secrets (`prod-plaintext-secrets`) | a value in clear, instead of a `$secret{…}`, `$env{…}` or `$sys{…}` reference, for a key whose name ends in password, passwd, pwd, passphrase, secret, token, key, credential(s), connectionstring or authorization (case, `_` and `-` aside; not `consumer_key` or `public_key`), or a `[secrets]` value still in `[brackets]` (the cipher tool has not encrypted it) | | all references |
 | Commented-out secrets (`prod-commented-secrets`) | a commented-out line (`# key = "value"`) gives such a key a value: the cipher tool encrypts only live values. Under a `[secrets]` header, live or commented out, only a `[bracketed]` value counts, whatever the key: any other is the cipher tool's output. Lines inside multi-line strings are text, not comments. Reported by line number and key name, never the value | the value (brackets aside) is one the shipped files carry as an example (`wso2carbon`, `admin`, `root`, `APIM+123`), which is public | none. Empty values, references and placeholders (`<…>`, `changeme`, `xxx`) are skipped |
 | Data stores (`prod-datastore`) | a production database on embedded H2 (API Manager `apim_db`, `shared_db`; Identity Server `identity_db`, `shared_db`) | a JDBC URL without TLS or with TLS off, a privileged account (`root`, `sa`, `postgres`…), `ldap://` | external, over TLS, with an application account |
-| Read-only user store (`prod-userstore-read-only`) | | an external LDAP or Active Directory user store connected read-write | read-only; not applicable when the user store is not LDAP |
+| Read-only user store (`prod-userstore-read-only`) | | an external LDAP or Active Directory user store connected read-write | no read-write LDAP or Active Directory user store in `deployment.toml`. That file holds only the primary user store, so the check also asks about the secondary ones; if no LDAP or Active Directory is used at all, attest it `not-applicable` |
 | Encryption key (`prod-encryption-key`) | Identity Server: no `[encryption] key` (it then uses the key it ships with) or the shipped key | API Manager: no key (from 4.7.0 each node generates its own, which breaks clusters) | a key of your own |
 | Try-It tool (`prod-tryit`) | | API Manager: not disabled | disabled |
 | Script access (`prod-script-access`) | | API Manager: scripts may use any Java class, or a block list instead of an allow list | an allow list |

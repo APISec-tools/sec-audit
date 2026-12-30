@@ -11,7 +11,7 @@ Built in: `wso2-apim` (API Manager 4.x), `wso2-is` (Identity Server 7.x), and th
 1. Make sure tlsscan's knowledge base has the product (with its components), or add it there first.
 2. Read the vendor's production security guidelines, and its pages on default ports, keystores and credentials.
 3. Create `<product-id>.toml` here (format below): one check per guideline, the profile the probes need, and a fix for every `prod-*` finding the checks name.
-4. Run `prodscan --kb <your-dir> --check-kb`. It reports format errors in both knowledge bases, and the `prod-*` findings that have no fix yet.
+4. Run `prodscan --kb <your-dir> --check-kb`. It reports format errors in both knowledge bases, and the `prod-*` findings that have no fix yet. `prodscan --kb <your-dir> --kb-html checklists.html` shows the result as a page: an index, then per product every check (shared ones say which file they come from), what the probes contact and every fix a report can show, with a search box and filters (product, checks or fixes or probes, section, measured or by hand).
 5. Audit a local, throwaway instance with `prodscan https://localhost:9443 --product <id>`, and check that the probes and the statuses say what you expect.
 
 ### Where files can live

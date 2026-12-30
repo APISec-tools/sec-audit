@@ -4,7 +4,7 @@ description: Audits a WSO2 API Manager or Identity Server deployment (WSO2 is no
 license: Apache-2.0
 compatibility: Requires Python 3.11+, the prodscan CLI (from the sec-audit repository, installed with tlsscan) and network access to the deployment being audited.
 metadata:
-  version: "1.2"
+  version: "1.3"
 ---
 
 # Production-setup audit with prodscan
@@ -80,7 +80,7 @@ Run it only once the user approves the dry run. The table it prints at the end n
 
 Read the report with [references/report-format.md](references/report-format.md). The parts you need:
 
-- `prod_setup.summary`: done, failed, to do, accepted risks and not applicable per section (runtime, os, network). Give the user these numbers first.
+- `prod_setup.summary`: done (split into `measured` by a scan and `attested` only), failed, to do, accepted risks and not applicable per section (runtime, os, network). Give the user these numbers first, measured and attested apart.
 - `prod_setup.checks` with `status` `failed`: each names the findings behind it in `verified_by`. Their entries in `findings` give the `evidence` and the `product_fixes`.
 - `checks` with `status` `to-do`: the `reason` says what is missing. "rerun …" or "needs a scan of …" means another scan, not an answer from the user. "the manual part is not attested" means a question for the user (Step 7).
 - `unknown`: checks that reached no verdict, such as `prod-admin-exposed` without `--outside`. Report them; do not "fix" them.
@@ -129,7 +129,9 @@ Go through the checks that are to do, section by section, the most important fir
 3. For each check the user answers, set `status` (`done`, `not-applicable` or `not-done`), `by` and `date` (a TOML date, without quotes) exactly as they give them, and a `note` if they want one. Leave every other check as the template has it (rule 14). If the user decides to accept a risk, write it as the template's comments show, with their values (rule 15): `accepted-risk` covers what a check still has to do, and a red or orange finding needs a `[findings.<id>]` table of its own.
 4. Never write a password, key or token in the file, not even in a note (rule 12). If an answer would need one, write what was checked instead ("admin password rotated, stored in the vault").
 
-Check ids are a contract: never rename one in the file. If prodscan rejects an id, fix the typo it points to.
+Check ids are a contract: never rename one in the file. Take every id from the report, never from memory: each failed or to-do check of the HTML report (or `prodscan --kb-html`, for every check) and each red or orange finding give the exact table to write (`[checks."id"]` or `[findings."id"]`). If prodscan rejects an id, fix what the error points to: a typo, or an id of the other kind. Keep `product = …` above the first table.
+
+To let the user or an approver review the file without reading TOML, write it as a page: `prodscan --product PRODUCT_ID --attest FILE --attest-html "$TMPDIR/attestations.html"`. It sends nothing.
 
 ## Step 9: Rescan with --compare
 
