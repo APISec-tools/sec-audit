@@ -18,7 +18,7 @@ from tests.test_findings import make
 from tlsscan.constants import LEGACY_CIPHERS, TLS12, TLS13
 from tlsscan.findings import Severity, evaluate, unknowns
 from tlsscan.probe import MAX_CERTIFICATES, Alert, ServerHello
-from tlsscan.report import render_text, to_json
+from tlsscan.report import render_summary, to_json
 from tlsscan.scanner import (
     CHUNK,
     OP_LEGACY_SERVER_CONNECT,
@@ -95,7 +95,7 @@ class ParseResponseHeadTests(unittest.TestCase):
         ids = {f.id for f in findings}
         self.assertIn("server-header", ids)
         # ensure_ascii=False: otherwise json.dumps escapes control characters itself and hides a leak
-        for out in (render_text(r, findings, colour=False),
+        for out in (render_summary(r, findings, colour=False),
                     json.dumps(to_json(r, findings), ensure_ascii=False)):
             bad = [c for c in out if not c.isprintable() and c not in "\n"]
             self.assertEqual(bad, [], repr(sorted(set(bad))))
@@ -384,7 +384,7 @@ class SecondReviewScannerTests(unittest.TestCase):
         self.assertIn(r"\x1b]0;owned\x07", info.error)
         self.assertLessEqual(len(info.error), len("HTTPS request failed: ") + 201)
         r = make({TLS12, TLS13}, http=info)
-        for out in (render_text(r, evaluate(r), colour=False),
+        for out in (render_summary(r, evaluate(r), colour=False),
                     json.dumps(to_json(r, evaluate(r)), ensure_ascii=False)):
             self.assertFalse([c for c in out if not c.isprintable() and c != "\n"])
 

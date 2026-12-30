@@ -4,19 +4,28 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import traceback
 from dataclasses import replace
-from datetime import date
-from pathlib import Path
+from datetime import UTC, date, datetime
 
 from tlsscan import __version__ as tlsscan_version
 from tlsscan.cli import TESTS, Parser, check_cafile, parse_tests, sections_for
 from tlsscan.compare import CompareError, compare, load_baseline
 from tlsscan.findings import evaluate
 from tlsscan.kb import KBError, annotate
-from tlsscan.report import render_html, render_text, to_json
+from tlsscan.output import (
+    DEFAULT,
+    OutputError,
+    console,
+    default_stem,
+    finish,
+    plan_reports,
+    use_colour,
+    write_reports,
+)
+from tlsscan.progress import Progress
+from tlsscan.report import render_html, render_summary, to_json
 from tlsscan.scanner import SECTIONS, ScanError, Scanner
 from tlsscan.target import TargetError, host_name_error, parse_target
 
@@ -47,7 +56,7 @@ PROG = "prodscan"
 
 EXAMPLES = (
     "https://apim.example.com:9443 --product wso2-apim --config deployment.toml",
-    "https://apim.example.com:8243 --product wso2-apim:gateway --json > gateway.json",
+    "https://apim.example.com:8243 --product wso2-apim:gateway --json gateway.json",
     "https://apim.example.com:9443 --product wso2-apim --with gateway.json --attest answers.toml",
     "https://is.example.com:9443 --product wso2-is --outside",
     "--product wso2-is --config deployment.toml --attest answers.toml",
@@ -63,11 +72,16 @@ def _epilog() -> str:
         "tlsscan's TLS tests (--tests, default all; the certificate checks always run).",
         "Without one, it reviews a copy of deployment.toml and sends nothing.",
         "",
+        "The reports go to files: prodscan-HOST-PORT-TIME.html and .json in the current",
+        "directory, or only the one --html or --json names. stdout shows the progress",
+        "(-q: none), then a summary.",
+        "",
         "examples:",
         *(f"  {PROG} {e}" for e in EXAMPLES),
         "",
         "exit codes: 0 all green, 1 some orange, 2 some red, 3 no verdict (usage error,",
-        "scan failure, or nothing measured). Checks to do or attested do not change it.",
+        "scan failure, or nothing measured). Checks to do or attested, and findings",
+        "accepted as risks in the --attest file, do not change it.",
         "",
         "Only scan servers you own or are authorised to test.",
     ])
@@ -97,7 +111,8 @@ def build_parser() -> argparse.ArgumentParser:
                            "server first); reports key paths, never values. Works without a "
                            "target")
     prod.add_argument("--attest", metavar="FILE",
-                      help="your answers for the checks prodscan cannot measure "
+                      help="your answers for the checks prodscan cannot measure, and the "
+                           "risks you accept, with a reason and an expiry date "
                            "(start from --attest-template)")
     prod.add_argument("--attest-template", action="store_true",
                       help="print a ready-to-fill attestation file for --product and exit")
@@ -136,15 +151,22 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--workers", type=int, default=4,
                       help="parallel connections (default 4; lower it for fragile servers)")
 
-    out = ap.add_argument_group("output")
-    out.add_argument("--json", action="store_true", help="print JSON instead of text")
-    out.add_argument("--html", metavar="FILE", help="also write a standalone HTML report")
+    out = ap.add_argument_group("output (the reports always go to files, both of them unless "
+                                "one is named; stdout shows the progress, then a summary)")
+    out.add_argument("--html", metavar="FILE", nargs="?", const=DEFAULT,
+                     help="write only the HTML report, to FILE (default name: "
+                          "prodscan-HOST-PORT-TIME.html). '-' writes it to stdout")
+    out.add_argument("--json", metavar="FILE", nargs="?", const=DEFAULT,
+                     help="write only the JSON report, to FILE (default name: "
+                          "prodscan-HOST-PORT-TIME.json), for --compare and --with. '-' "
+                          "writes it to stdout; the progress and the summary then go to stderr")
     out.add_argument("--compare", metavar="BASELINE",
                      help="compare with an earlier --json report of the same target: "
                           "findings fixed or worse, checks whose status changed")
-    out.add_argument("--brief", action="store_true", help="findings only, no detail tables")
     out.add_argument("--no-color", action="store_true", help="plain text output")
-    out.add_argument("-q", "--quiet", action="store_true", help="no progress on stderr")
+    out.add_argument("-q", "--quiet", action="store_true",
+                     help="no progress: only the summary and the report paths (in a fleet "
+                          "run, one line per target tested and the table)")
 
     kb = ap.add_argument_group("knowledge base")
     kb.add_argument("--list-products", action="store_true",
@@ -295,6 +317,7 @@ def _main(argv: list[str] | None) -> int:
             parser.error(f"{', '.join(scan_options)}: only with a target")
     if args.port_offset is not None and not 0 <= args.port_offset < 65535:
         parser.error("--port-offset: must be between 0 and 65534")
+    started = datetime.now(UTC)
     kb = _load_kb(args)
     if kb is None:
         return EXIT_ERROR
@@ -311,7 +334,7 @@ def _main(argv: list[str] | None) -> int:
         if not (args.config or args.with_reports or args.attest):
             parser.error("give a target to scan, or --config, --with or --attest for an "
                          "offline review (see --help)")
-        return _offline(args, kb, prod)
+        return _offline(args, kb, prod, started)
     if not any(c in args.target for c in ":/."):
         # A bare word: an option typed without its dashes ("list-products", "help")?
         hint = parser.option_hint(args.target)
@@ -345,62 +368,86 @@ def _main(argv: list[str] | None) -> int:
     try:
         selection = kb.select(args.product, port)
         prod.load_reports(host)
+        reports = plan_reports(args.html, args.json,
+                               default_stem(PROG, f"{host}-{port}", started))
     except (KBError, RunError) as e:
         return _fail(str(e))
-
-    show_progress = not args.quiet and sys.stderr.isatty()
-
-    def progress(msg: str) -> None:
-        if show_progress:
-            print(f"\r\033[K  scanning {host}: {msg}…", end="", file=sys.stderr, flush=True)
-
-    try:
-        scanner = Scanner(host, port, sni=args.sni, timeout=args.timeout,
-                          workers=args.workers, progress=progress, cafile=args.cafile,
-                          scheme=target.scheme.name)
-        opts = ProbeOptions(outside=args.outside, port_offset=args.port_offset,
-                            try_credentials=args.try_default_credentials)
-        result = run_scan(scanner, sections, prod, opts, timeout=args.timeout,
-                          workers=args.workers, progress=progress)
-    except ScanError as e:
-        if show_progress:
-            print("\r\033[K", end="", file=sys.stderr)
+    except OutputError as e:
         return _fail(str(e))
-    except KeyboardInterrupt:
-        print(f"\n{PROG}: interrupted", file=sys.stderr)
-        return 130
-    if show_progress:
-        print("\r\033[K", end="", file=sys.stderr, flush=True)
+
+    out = console(reports)
+    colour = _colour(args, out)
+    progress = Progress(out, live=out.isatty(), quiet=args.quiet, colour=colour)
+    progress.say(f"{PROG}: {_product(selection)} at {target}")
+    read = _read_line(args, prod)
+    if read:
+        progress.say(f"  {read}")
+    try:
+        with progress:
+            progress("connecting")
+            scanner = Scanner(host, port, sni=args.sni, timeout=args.timeout,
+                              workers=args.workers, progress=progress, cafile=args.cafile,
+                              scheme=target.scheme.name)
+            opts = ProbeOptions(outside=args.outside, port_offset=args.port_offset,
+                                try_credentials=args.try_default_credentials)
+            result = run_scan(scanner, sections, prod, opts, timeout=args.timeout,
+                              workers=args.workers, progress=progress)
+    except ScanError as e:
+        return _fail(str(e))
 
     findings = evaluate(result)
     annotate(findings, kb.tls, selection)
+    prod.accept(findings)
     prod.complete([prod.evidence_of(result, findings, selection)], [result])
-    code = _output(args, result, findings, selection, baseline)
+    code = _output(args, reports, out, colour, result, findings, selection, baseline, started)
     return code if code is not None else outcome(result, findings)
 
 
-def _output(args, result, findings, selection, baseline) -> int | None:
-    """Print the report (and write the HTML one). EXIT_ERROR if the HTML file cannot
-    be written, else None."""
+def _colour(args, stream) -> bool:
+    return use_colour(args.no_color, stream)
+
+
+def _product(selection) -> str:
+    """"WSO2 API Manager (gateway)": the product, and the component when one is named."""
+    comps = selection.components
+    return selection.product.name + (f" ({comps[0].id})" if len(comps) == 1 else "")
+
+
+def _read_line(args, prod: ProdSetup) -> str:
+    """What the run read, for the progress: file names, dates and counts, never content."""
+    parts = []
+    if prod.config is not None:
+        when = f", modified {prod.config.modified:%Y-%m-%d}" if prod.config.modified else ""
+        parts.append(f"{args.config} (configuration copy{when})")
+    a = prod.attestations
+    if a is not None:
+        n, m = len(a.entries), len(a.findings)
+        parts.append(f"{args.attest} ({n} check{'s' if n != 1 else ''} answered"
+                     + (f", {m} finding{'s' if m != 1 else ''} accepted as risks" if m else "")
+                     + ")")
+    parts += [f"{path} (earlier report)" for path, _ in prod.reports]
+    if args.compare:
+        parts.append(f"{args.compare} (baseline)")
+    return "read " + ", ".join(parts) if parts else ""
+
+
+def _output(args, reports, out, colour, result, findings, selection, baseline,
+            started) -> int | None:
+    """Write the reports, then show the summary and where the reports are. EXIT_ERROR
+    if a report cannot be written, else None."""
     cmp = compare(baseline, args.compare, result, findings) if baseline is not None else None
-    if args.json:
-        print(json.dumps(to_json(result, findings, selection, cmp), indent=2))
-    else:
-        colour = not args.no_color and sys.stdout.isatty() and "NO_COLOR" not in os.environ
-        print(render_text(result, findings, colour=colour, brief=args.brief, sel=selection,
-                          cmp=cmp))
-    if args.html:
-        path = Path(args.html)
-        try:
-            path.write_text(render_html(result, findings, selection, cmp), encoding="utf-8")
-        except OSError as e:
-            return _fail(f"cannot write HTML report: {e}")
-        if not args.json:
-            print(f"\nHTML report written to {path.resolve()}")
+    try:
+        written = write_reports(reports, {
+            "json": lambda: json.dumps(to_json(result, findings, selection, cmp), indent=2),
+            "html": lambda: render_html(result, findings, selection, cmp)})
+    except OutputError as e:
+        return _fail(str(e))
+    finish(out, render_summary(result, findings, colour, selection, cmp), written,
+           (datetime.now(UTC) - started).total_seconds(), quiet=args.quiet)
     return None
 
 
-def _offline(args, kb: ProdKB, prod: ProdSetup) -> int:
+def _offline(args, kb: ProdKB, prod: ProdSetup, started: datetime) -> int:
     """No target: the configuration review, attestations and earlier reports only."""
     baseline = None
     if args.compare is not None:
@@ -411,8 +458,17 @@ def _offline(args, kb: ProdKB, prod: ProdSetup) -> int:
     try:
         prod.load_reports(None)
         selection = replace(kb.select(args.product, 0), note="")
-    except (RunError, KBError) as e:
+        reports = plan_reports(args.html, args.json,
+                               default_stem(PROG, f"offline-{prod.product.id}", started))
+    except (RunError, KBError, OutputError) as e:
         return _fail(str(e))
+    out = console(reports)
+    colour = _colour(args, out)
+    progress = Progress(out, quiet=args.quiet, colour=colour)
+    progress.say(f"{PROG}: {_product(selection)}, offline review (nothing is sent)")
+    read = _read_line(args, prod)
+    if read:
+        progress.say(f"  {read}")
     result = offline_result(next(((d.get("target") or {}).get("host")
                                   for _, d in prod.reports), None) or "")
     ext = attach(result)
@@ -421,13 +477,14 @@ def _offline(args, kb: ProdKB, prod: ProdSetup) -> int:
         result.sections.add(CONFIG)
     findings = evaluate(result)
     annotate(findings, kb.tls, selection)
+    prod.accept(findings)
     prod.complete([prod.evidence_of(result, findings, selection)], [result])
-    code = _output(args, result, findings, selection, baseline)
+    code = _output(args, reports, out, colour, result, findings, selection, baseline, started)
     return code if code is not None else outcome(result, findings)
 
 
 # Options of a single run, which an inventory gives per system instead
-_SINGLE_RUN = ("target", "tests", "port", "sni", "cafile", "html", "compare", "brief",
+_SINGLE_RUN = ("target", "tests", "port", "sni", "cafile", "html", "json", "compare",
                "product", "list_products", "check_kb", "config", "attest", "attest_template",
                "with_reports", "outside", "port_offset", "deployment",
                "try_default_credentials")
@@ -459,18 +516,15 @@ def _fleet(parser: argparse.ArgumentParser, args) -> int:
     if args.dry_run:
         print(bulk.dry_run(inv, systems))
         return EXIT_OK
+    shown = bulk.FleetConsole(sys.stdout, quiet=args.quiet, colour=_colour(args, sys.stdout))
     try:
-        fleet = bulk.run_fleet(inv, systems, kb, parallel=args.parallel,
-                               log=bulk.log_to_stderr(args.quiet or not sys.stderr.isatty()))
+        fleet = bulk.run_fleet(inv, systems, kb, parallel=args.parallel, console=shown)
     except FileExistsError as e:
         return _fail(f"{e.filename} exists already: a run directory is never reused; "
                      "retry in a second")
     except OSError as e:
         return _fail(f"cannot create the run directory: {e}")
-    if args.json:
-        print(json.dumps(bulk.summary(fleet), indent=2))
-    else:
-        print(bulk.render_table(fleet))
+    print(("" if args.quiet else "\n") + bulk.render_table(fleet))
     return fleet.code
 
 

@@ -43,14 +43,13 @@ After that, `.venv/bin/tlsscan` (and `.venv/bin/prodscan`) are on the venv's pat
 ## Usage
 
 ```sh
-tlsscan https://example.com                      # full scan, coloured terminal report
+tlsscan https://example.com                      # full scan: progress and a summary; HTML and JSON reports in files
 tlsscan https://example.com:8443                 # other port (or -p 8443)
 tlsscan https://example.com/login                # a path is accepted and ignored
 tlsscan ldaps://ldap.example.com                 # not HTTP: port 636, no header check
 tlsscan tls://mq.example.com:5671                # any other protocol over TLS: give the port
-tlsscan https://example.com --html report.html   # also write a standalone HTML report
-tlsscan https://example.com --json               # machine-readable output
-tlsscan https://example.com --brief              # findings only, no detail tables
+tlsscan https://example.com --html report.html   # only the HTML report, under this name
+tlsscan https://example.com --json - | jq .verdict  # only the JSON report, on stdout
 tlsscan https://example.com --tests pqc          # just the key exchange groups / PQC (fast)
 tlsscan https://example.com --tests pqc,versions # combine tests: comma-separated
 tlsscan https://example.com --tests http         # just the response headers: Server / X-Powered-By and HSTS
@@ -60,6 +59,14 @@ tlsscan https://10.0.0.5 --sni internal.example  # scan an IP but present a host
 tlsscan https://[2001:db8::5]:8443               # IPv6 addresses go in brackets
 tlsscan                                          # no arguments: the help, with the tests and examples
 ```
+
+### Output
+
+The reports always go to files. Without `--html` or `--json`, a run writes both, a standalone HTML report to read and a JSON report for `--compare` and scripts, in the current directory, named after the target and the start time: `tlsscan-HOST-PORT-20261230T101502Z.html` and `.json`. Name one option to write only that report: `--json before.json`, or `--json` alone for its default name. A default name is never reused: if the file exists, the run stops before anything is sent (exit 3). A name you give is overwritten.
+
+While it runs, tlsscan prints each step as it finishes, with its time (protocol versions, cipher suites, key exchange groups, the HTTP headers, the certificate). In a terminal, the step under way is shown on one line, updated in place ("cipher suites: 6 accepted so far"); in a log, a step that takes longer than 15 seconds prints a "still …" line. Then it prints a summary, the verdict and every red, orange, accepted and unknown finding, and the paths of the reports. The detail tables are in the reports. `-q` leaves out the progress.
+
+`-` as a file name writes that report to stdout, for a pipe. The progress and the summary then go to stderr, so that stdout holds the report alone. Only one report can go to stdout.
 
 A misspelled option, test name or scheme is refused with a suggestion, e.g. `--jsno` (did you mean `--json`?), `--tests cert` (did you mean `certs`?), `--tests hsts` (a finding, checked by the `http` test) or `htps://` (did you mean `https://`?).
 
@@ -112,11 +119,12 @@ Testing uses *implicit* TLS: the TLS handshake starts as soon as the connection 
 | Options         | Description                                                  |
 | --------------- | ------------------------------------------------------------ |
 | `--cafile FILE` | Verify the certificate chain against this PEM bundle <br />instead of the system CA store, for internal CAs |
+| `--accept FILE` | accepted risks: findings someone decided to live with until a date (see below) |
 | `--timeout`     | seconds per connection, default 5                            |
 | `--workers`     | parallel connections, default 4; lower it for fragile servers |
 | `--no-ciphers`  | skip cipher-suite enumeration (the slowest part); same as <br />leaving `ciphers` out of `--tests` |
 | `--no-color`    | also honours `NO_COLOR`                                      |
-| `-q`            | no progress line                                             |
+| `-q`            | no progress: only the summary and the report paths           |
 | `-p PORT`       | port, overriding the URL's port and the scheme's default     |
 
 ### Product-specific fixes
@@ -154,7 +162,7 @@ The fixes come from a pluggable knowledge base of TOML files, one per product, w
 Save a JSON report before changing anything, then rescan with `--compare` after the change:
 
 ```sh
-tlsscan https://app.example.com --product python:uvicorn --json > before.json
+tlsscan https://app.example.com --product python:uvicorn --json before.json
 # ... change the configuration, restart the server ...
 tlsscan https://app.example.com --product python:uvicorn --compare before.json
 ```
@@ -163,16 +171,32 @@ Findings are matched by id and sorted into fixed, improved (red to orange), unch
 
 The other way round, a red or orange finding from a check the baseline did not run (fewer `--tests`, an older tlsscan without that check, or no result then) is a "new check", never "worse". So is a finding that got worse only through what the baseline could not see: an intermediate certificate or trust anchor it could not check (for example because the server's certificate had expired then), a test it depends on that did not run then, or scope an older tlsscan did not have, such as the secp521r1 and x448 groups. When a finding keeps its colour only through such a part, what the baseline flagged is listed as fixed and the rest as a new check. A baseline taken from a different host or port gives a warning.
 
+### Accepted risks
+
+When a red or orange finding cannot be fixed for now, record the decision in a TOML file and pass it with `--accept FILE`. Each entry names a finding id, the worst severity accepted, who accepted it, when, until when and why:
+
+```toml
+[findings.server-header]
+severity = "orange"          # the worst severity accepted: orange or red
+by = "security officer"
+date = 2026-12-29
+expires = 2027-06-30         # at most a year after date
+reason = "The load balancer strips the header for outside clients"
+ticket = "SEC-142"           # optional: the entry in your risk register
+```
+
+An accepted finding keeps its severity and stays in the report, in its own "Accepted risk" group with the decision next to it, but it no longer counts toward the verdict or the exit code. An acceptance holds until the end of its `expires` day. After that, or if the finding gets worse than the severity accepted (orange accepted, now red), the finding counts again and the report says why. A finding that turns green says its acceptance can be removed. Every acceptance must expire within a year of its date, so that the decision is made again. With `--compare`, findings whose acceptance began or ended since the baseline are listed as "accepted" and "acceptance ended". The file is read and checked before anything is sent: an unknown finding id, a missing field or a term over a year stops the run with exit code 3. Its text is cleaned like server text before any report shows it.
+
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | everything green |
-| 1 | at least one orange finding, no red |
-| 2 | at least one red finding |
+| 0 | everything green, apart from accepted risks |
+| 1 | at least one orange finding, no red (accepted risks left out) |
+| 2 | at least one red finding (accepted risks left out) |
 | 3 | no verdict: the scan failed (DNS, connection, or no TLS on the port), no selected test reached a result (e.g. `--tests http` on a server that answered 503), the command line was invalid (including a target without a scheme, `http://`, a STARTTLS scheme, or `--tests http` on a scheme that does not carry HTTP, and no arguments at all, which prints the help), or tlsscan hit an internal error. Codes 0 to 2 are only ever verdicts |
 
-This makes it usable as a CI or monitoring gate, e.g. `tlsscan https://host --brief -q || alert`.
+This makes it usable as a CI or monitoring gate, e.g. `tlsscan https://host -q --json report.json || alert`.
 
 ## What is checked
 

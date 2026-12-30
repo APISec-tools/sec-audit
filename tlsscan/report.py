@@ -1,4 +1,5 @@
-"""Render a scan and its findings: terminal text, JSON and standalone HTML."""
+"""Render a scan and its findings: the JSON and standalone HTML reports, and the
+summary a terminal shows at the end of a run."""
 
 from __future__ import annotations
 
@@ -10,7 +11,7 @@ import textwrap
 from . import __version__
 from .compare import Change, Comparison
 from .constants import GROUPS_BY_CODE, Strength, version_name
-from .extension import HtmlContext, TextContext
+from .extension import HtmlContext, SummaryContext
 from .findings import Finding, Severity, finding_ids, unknowns, verdict
 from .kb import Selection, unique_fixes
 from .scanner import ScanResult
@@ -52,7 +53,24 @@ def _duration(r: ScanResult) -> str:
 
 
 def _counts(findings: list[Finding]) -> dict[Severity, int]:
-    return {s: sum(f.severity == s for f in findings) for s in Severity}
+    """Per severity, the findings that count: an accepted risk is counted apart."""
+    return {s: sum(f.severity == s and f.accepted is None for f in findings) for s in Severity}
+
+
+def _accepted(findings: list[Finding]) -> list[Finding]:
+    return [f for f in findings if f.accepted is not None]
+
+
+# The groups the findings are shown in: red, orange, the accepted risks, green
+_GROUPS = ("red", "orange", "accepted", "green")
+_GROUP_LABEL = {"red": Severity.MUST.label, "orange": Severity.COULD.label,
+                "accepted": "Accepted risk", "green": Severity.OK.label}
+
+
+def _group(findings: list[Finding], name: str) -> list[Finding]:
+    if name == "accepted":
+        return _accepted(findings)
+    return [f for f in findings if f.severity.colour == name and f.accepted is None]
 
 
 def _order_note(r: ScanResult, v: int) -> str:
@@ -209,7 +227,8 @@ def to_json(r: ScanResult, findings: list[Finding], sel: Selection | None = None
         # check this version did not have from a new problem.
         "checks": sorted(finding_ids(r)),
         "verdict": verdict(findings).colour if _has_verdict(r, findings) else "unknown",
-        "counts": {**{s.colour: counts[s] for s in Severity}, "unknown": len(unknowns(r))},
+        "counts": {**{s.colour: counts[s] for s in Severity}, "accepted": len(_accepted(findings)),
+                   "unknown": len(unknowns(r))},
         "findings": findings_json,
         "unknown": [u.to_dict() for u in unknowns(r)],
         "product_fixes": [fx.to_dict() for _, fx, _ in entries],
@@ -252,7 +271,7 @@ def to_json(r: ScanResult, findings: list[Finding], sel: Selection | None = None
     } | {name: ext.to_json(r, findings) for name, ext in r.extensions.items()}
 
 
-# --- Terminal ------------------------------------------------------------------
+# --- Terminal summary ------------------------------------------------------------------
 
 
 class Style:
@@ -285,7 +304,9 @@ def _cmp_groups(st, cmp: Comparison):
     return [("fixed", cmp.fixed, st.green), ("improved", cmp.improved, st.green),
             ("worse", cmp.worse, st.red), ("unchanged", cmp.unchanged, st.orange),
             ("new check", cmp.new_checks, st.orange),
-            ("not re-checked", cmp.not_rechecked, st.dim)]
+            ("not re-checked", cmp.not_rechecked, st.dim),
+            ("acceptance ended", cmp.no_longer_accepted, st.red),
+            ("accepted", cmp.accepted, st.dim)]
 
 
 def _before(ch: Change, label: str) -> str:
@@ -293,9 +314,43 @@ def _before(ch: Change, label: str) -> str:
     return ch.before or ("not checked" if label == "new check" else "new")
 
 
-def render_text(r: ScanResult, findings: list[Finding], colour: bool, brief: bool = False,
-                max_evidence: int = 8, sel: Selection | None = None,
-                cmp: Comparison | None = None) -> str:
+def _comparison_summary(cmp: Comparison, ctx: SummaryContext) -> None:
+    st, w, wrap = ctx.style, ctx.write, ctx.wrap
+    w("")
+    w(st.bold("CHANGES SINCE BASELINE") + st.dim(f"  {cmp.baseline}"
+                                                 + (f", scanned {cmp.baseline_scanned}"
+                                                    if cmp.baseline_scanned else "")))
+    for warning in cmp.warnings:
+        w("  " + st.orange("warning: " + warning))
+    for label, items, paint in _cmp_groups(st, cmp):
+        for ch in items:
+            arrow = f"{_before(ch, label)} → {ch.after or 'not re-checked'}"
+            w(f"  {paint(f'{label:<16}')}{ch.title}  " + st.dim(f"({ch.id}: {arrow})"))
+            if ch.note:
+                wrap(ch.note, " " * 18)
+    if not any(items for _, items, _ in _cmp_groups(st, cmp)):
+        w(st.dim("  no red or orange findings, before or now"))
+    for changes in cmp.extensions.values():
+        changes.render_summary(ctx)
+
+
+def _overall(r: ScanResult, findings: list[Finding], st: Style) -> str:
+    """"Overall: MUST CHANGE   2 must change · 1 could change · 1 accepted · 9 OK"."""
+    v, c, unk = verdict(findings), _counts(findings), unknowns(r)
+    n_accepted = len(_accepted(findings))
+    summary = (f"{c[Severity.MUST]} must change · {c[Severity.COULD]} could change · "
+               + (f"{n_accepted} accepted · " if n_accepted else "")
+               + f"{c[Severity.OK]} OK" + (f" · {len(unk)} unknown" if unk else ""))
+    headline = (st.sev(v, st.bold(v.label.upper())) if _has_verdict(r, findings)
+                else st.bold("UNKNOWN"))
+    return st.bold("Overall: ") + headline + "   " + summary
+
+
+def render_summary(r: ScanResult, findings: list[Finding], colour: bool,
+                   sel: Selection | None = None, cmp: Comparison | None = None) -> str:
+    """What a terminal shows at the end of a run whose reports went to files: the
+    verdict, one line per red, orange and accepted finding and per unknown, the
+    changes since the baseline, and each extension's summary (render_summary)."""
     st = Style(colour)
     width = min(shutil.get_terminal_size((100, 20)).columns, 110)
     out: list[str] = []
@@ -305,175 +360,26 @@ def render_text(r: ScanResult, findings: list[Finding], colour: bool, brief: boo
         for line in textwrap.wrap(text, width=width - len(indent)):
             w(indent + line)
 
-    sni = f"  SNI {r.sni}" if r.sni and r.sni != r.host else ""
-    w(st.bold(f"{_tool_line(r)}  {_where(r)}") + (st.dim(f"  ({r.ip}){sni}") if r.ip else ""))
-    if r.scheme:
-        w(st.dim(f"Scanned {r.started:%Y-%m-%d %H:%M} UTC in {_duration(r)}"))
-    else:
-        w(st.dim(f"Reviewed {r.started:%Y-%m-%d %H:%M} UTC"))
+    w(st.bold(f"{_tool_line(r)}  {_where(r)}") + (st.dim(f"  ({r.ip})") if r.ip else ""))
     if sel is not None:
-        reviewed = f"  (knowledge base reviewed {sel.product.reviewed})" if sel.product.reviewed else ""
-        w(st.dim("Product: ") + sel.label + st.dim(reviewed))
-        if sel.note:
-            wrap(sel.note, "         ")
-    w("")
-    entries, number = _numbered_fixes(findings)
-
-    v = verdict(findings)
-    c = _counts(findings)
-    unk = unknowns(r)
-    summary = (f"{c[Severity.MUST]} must change · {c[Severity.COULD]} could change · "
-               f"{c[Severity.OK]} OK" + (f" · {len(unk)} unknown" if unk else ""))
-    headline = (st.sev(v, st.bold(v.label.upper())) if _has_verdict(r, findings)
-                else st.bold("UNKNOWN"))
+        w(st.dim("Product: ") + sel.label)
+    w(_overall(r, findings, st))
+    for name in ("red", "orange"):
+        for f in _group(findings, name):
+            note = st.dim(f"  {f.acceptance_note}") if f.acceptance_note else ""
+            w(f"  {st.badge(f.severity)} {f.title}  " + st.dim(f"({f.id})") + note)
+    for f in _accepted(findings):
+        w(f"  {'!' if st.on else '[accepted]'} {f.title}  "
+          + st.dim(f"({f.id}: {f.severity.colour}, accepted until "
+                   f"{f.accepted.expires.isoformat()})"))
+    for u in unknowns(r):
+        w(f"  {'?' if st.on else '[?]'} {u.title}")
     by_id = {f.id: f for f in findings}
-    w(st.bold("Overall: ") + headline + "   " + summary)
-
+    ctx = SummaryContext(st, w, wrap, by_id)
     if cmp is not None:
-        w("")
-        w(st.bold("CHANGES SINCE BASELINE") + st.dim(f"  {cmp.baseline}"
-                                                     + (f", scanned {cmp.baseline_scanned}"
-                                                        if cmp.baseline_scanned else "")))
-        for warning in cmp.warnings:
-            w("  " + st.orange("warning: " + warning))
-        for label, items, paint in _cmp_groups(st, cmp):
-            for ch in items:
-                arrow = f"{_before(ch, label)} → {ch.after or 'not re-checked'}"
-                w(f"  {paint(f'{label:<16}')}{ch.title}  " + st.dim(f"({ch.id}: {arrow})"))
-        if not any(items for _, items, _ in _cmp_groups(st, cmp)):
-            w(st.dim("  no red or orange findings, before or now"))
-        for changes in cmp.extensions.values():
-            changes.render_text(TextContext(st, w, wrap, {}, by_id, brief))
-
-    for sev in (Severity.MUST, Severity.COULD, Severity.OK):
-        group = [f for f in findings if f.severity == sev]
-        if not group:
-            continue
-        w("")
-        w(st.sev(sev, st.bold(sev.label.upper())))
-        for f in group:
-            w(f"  {st.badge(sev)} {st.bold(f.title) if sev != Severity.OK else f.title}")
-            if sev == Severity.OK and brief:
-                continue
-            if f.detail:
-                wrap(f.detail, "      ")
-            if f.evidence and sev != Severity.OK:
-                shown = f.evidence[:max_evidence]
-                for e in shown:
-                    w(st.dim("      - ") + e)
-                if len(f.evidence) > len(shown):
-                    w(st.dim(f"      … and {len(f.evidence) - len(shown)} more"))
-            if f.fix:
-                wrap("Fix: " + f.fix, "      ")
-            for fx in f.product_fixes:
-                tag = "also check" if fx.inherited else "how to fix"
-                w("      " + st.bold(f"→ {tag} #{number[fx.key()]}: ") + fx.title)
-
-    if unk:
-        w("")
-        w(st.bold("UNKNOWN"))
-        for u in unk:
-            w(f"  {'?' if st.on else '[?]'} {u.title}")
-            wrap(u.detail, "      ")
-
+        _comparison_summary(cmp, ctx)
     for ext in r.extensions.values():
-        ext.render_text(r, TextContext(st, w, wrap, number, by_id, brief))
-
-    if entries and sel is not None:
-        w("")
-        w(st.bold(f"HOW TO FIX ON {sel.label.upper()}"))
-        for n, fx, fs in entries:
-            w("")
-            origin = f"from {fx.product_name}" if fx.inherited else ""
-            head = f"  #{n} {fx.title}"
-            w(st.bold(head) + (st.dim(f"  [{fx.applies_to}]") if fx.applies_to else "")
-              + (st.dim(f"  ({origin})") if origin else ""))
-            worst = max(f.severity for f in fs)
-            w("     " + st.sev(worst, f"Resolves ({worst.label.lower()}):"))
-            for f in fs:
-                w("       - " + f.title)
-            if fx.file:
-                w("     " + st.dim("File: ") + fx.file)
-            if fx.steps:
-                wrap(fx.steps, "     ")
-            if fx.snippet:
-                w("")
-                for line in fx.snippet.splitlines():
-                    w("       " + st.green(line))
-                w("")
-            if fx.notes:
-                wrap("Note: " + fx.notes, "     ")
-            label = "Source: " if len(fx.sources) == 1 else "Sources: "
-            for i, src in enumerate(fx.sources):
-                w("     " + st.dim((label if i == 0 else " " * len(label)) + src))
-
-    if brief:
-        return "\n".join(out)
-
-    if r.protocols:
-        w("")
-        w(st.bold("PROTOCOLS"))
-        for ver, ok in sorted(r.protocols.items(), reverse=True):
-            deprecated = ver < 0x0303
-            if ok:
-                mark = st.red("yes") if deprecated else st.green("yes")
-            else:
-                mark = st.dim("no")
-            w(f"  {version_name(ver):<9} {mark}")
-
-    if r.ciphers:
-        w("")
-        w(st.bold("CIPHER SUITES"))
-        for ver, cs in sorted(r.ciphers.items(), reverse=True):
-            note = _order_note(r, ver)
-            w(f"  {st.bold(version_name(ver))}" + (st.dim(f"  ({note})") if note else ""))
-            for ciph in _display_order(r, ver):
-                w(f"    {st.strength(ciph.strength, f'{ciph.strength:<9}')}"
-                  f"{st.dim(f'0x{ciph.code:04X}')}  {ciph.name}")
-
-    if "groups" in r.sections:
-        w("")
-        w(st.bold("KEY EXCHANGE GROUPS (TLS 1.3)"))
-        if not r.tls13:
-            w(st.dim("  not tested: TLS 1.3 is not supported"))
-        for code, ok in r.groups.items():
-            g = GROUPS_BY_CODE[code]
-            tag = " PQC" if g.pqc else ""
-            if g.obsolete:
-                tag += " (obsolete draft)"
-            mark = st.green("yes") if ok else st.dim("no")
-            w(f"  {g.name:<24}{mark:<3}{st.dim(tag)}")
-        pqc = [GROUPS_BY_CODE[g].name for g, ok in r.groups.items()
-               if ok and GROUPS_BY_CODE[g].pqc and not GROUPS_BY_CODE[g].obsolete]
-        if r.tls13:
-            w("")
-            w(st.bold("  PQC key exchange: ")
-              + (st.green(f"YES ({', '.join(pqc)})") if pqc else st.orange("NO")))
-
-    if r.dh_bits:
-        w("")
-        w(st.bold("DHE PARAMETERS") + f"  {r.dh_bits} bits")
-
-    rows = _cert_rows(r)
-    if rows is not None:
-        w("")
-        w(st.bold("CERTIFICATE"))
-        width = max(len(label) for label, _ in rows)
-        for label, value in rows:
-            w(f"  {label:<{width}} {value}")
-
-    if r.http is not None and not r.http.error:
-        w("")
-        w(st.bold("HTTP RESPONSE TO GET /") + f"  {r.http.status}")
-        for k, v in r.http.headers:
-            w(f"  {k}: {v}")
-        if not r.http.headers:
-            w(st.dim("  no Server, X-Powered-By or X-AspNet* headers"))
-        w(f"  Strict-Transport-Security: {_hsts_line(r.http)}")
-
-    for note in r.notes:
-        w("")
-        wrap(note, "")
+        ext.render_summary(r, ctx)
     return "\n".join(out)
 
 
@@ -525,7 +431,7 @@ h2.howto{color:var(--ink)}
 .card pre{background:#1d1f23;color:#e8eaed;padding:12px 14px;border-radius:6px;overflow-x:auto;
 font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre}
 .card pre code{background:none;padding:0;color:inherit;font:inherit}
-.card .note{color:#3a3a3c;font-size:13.5px}.card .src{font-size:12.5px;color:var(--muted);word-break:break-all}
+.card .note{color:#3a3a3c;font-size:13.5px}.card .accepted{font-size:13.5px;color:#3a3a3c}.card .src{font-size:12.5px;color:var(--muted);word-break:break-all}
 .card .src a{color:var(--muted)}
 h4{margin:18px 0 6px;font-size:14px}h4 small{color:var(--muted);font-weight:400}
 footer{margin-top:40px;color:var(--muted);font-size:12px}
@@ -582,17 +488,27 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
       + "<div class='counts'>"
       f"<span><i class='dot red'></i>{c[Severity.MUST]} must change</span>"
       f"<span><i class='dot orange'></i>{c[Severity.COULD]} could change</span>"
-      f"<span><i class='dot green'></i>{c[Severity.OK]} OK</span>"
+      + (f"<span><i class='dot grey'></i>{len(_accepted(findings))} accepted</span>"
+         if _accepted(findings) else "")
+      + f"<span><i class='dot green'></i>{c[Severity.OK]} OK</span>"
       + (f"<span><i class='dot grey'></i>{len(unknowns(r))} unknown</span>" if unknowns(r) else "")
       + "</div></section>")
 
-    for sev in (Severity.MUST, Severity.COULD, Severity.OK):
-        group = [f for f in findings if f.severity == sev]
+    for name in _GROUPS:
+        group = _group(findings, name)
         if not group:
             continue
-        p(f"<h2 class='{sev.colour}'>{e(sev.label)}</h2>")
+        p(f"<h2 class='{'grey' if name == 'accepted' else name}'>{e(_GROUP_LABEL[name])}</h2>")
         for f in group:
-            p(f"<div class='card {sev.colour}'><h3>{e(f.title)}</h3>")
+            sev = f.severity
+            tag = f" {html_tag(sev.colour, sev.colour)}" if f.accepted is not None else ""
+            p(f"<div class='card {'grey' if f.accepted is not None else sev.colour}'>"
+              f"<h3>{e(f.title)}{tag}</h3>")
+            if f.accepted is not None:
+                p(f"<p class='accepted'><b>Accepted risk:</b> {e(f.accepted.describe())}</p>")
+            if f.acceptance_note:
+                p(f"<p class='accepted'>{html_tag('orange', 'acceptance')} "
+                  f"{e(f.acceptance_note)}</p>")
             if f.detail:
                 p(f"<p>{md(f.detail)}</p>")
             if f.evidence and sev != Severity.OK:
@@ -612,13 +528,17 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
         rows = [(label, ch) for label, items in (
             ("fixed", cmp.fixed), ("improved", cmp.improved), ("worse", cmp.worse),
             ("unchanged", cmp.unchanged), ("new check", cmp.new_checks),
-            ("not re-checked", cmp.not_rechecked)) for ch in items]
+            ("not re-checked", cmp.not_rechecked),
+            ("acceptance ended", cmp.no_longer_accepted), ("accepted", cmp.accepted))
+            for ch in items]
         colour = {"fixed": "green", "improved": "green", "worse": "red",
-                  "unchanged": "orange", "new check": "orange", "not re-checked": "none"}
+                  "unchanged": "orange", "new check": "orange", "not re-checked": "none",
+                  "acceptance ended": "red", "accepted": "none"}
         if rows:
             p("<table><tr><th>Change</th><th>Finding</th><th>Before</th><th>Now</th></tr>")
             for label, ch in rows:
-                p(f"<tr><td>{html_tag(colour[label], label)}</td><td>{e(ch.title)}</td>"
+                note = f"<br><small>{e(ch.note)}</small>" if ch.note else ""
+                p(f"<tr><td>{html_tag(colour[label], label)}</td><td>{e(ch.title)}{note}</td>"
                   f"<td>{e(_before(ch, label))}</td><td>{e(ch.after or 'not re-checked')}</td></tr>")
             p("</table>")
         else:

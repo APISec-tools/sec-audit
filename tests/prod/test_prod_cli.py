@@ -1,15 +1,17 @@
 """The command line of prodscan: the production-setup options (--config,
 --attest, --attest-template, --with, --outside, --port-offset,
---try-default-credentials), the completion report in text, JSON and HTML, and the
-per-check --compare."""
+--try-default-credentials), what the run prints (its progress, then a summary), the
+completion report in JSON and HTML files, and the per-check --compare."""
 
 import contextlib
 import io
 import json
+import os
+import re
 import tempfile
 import tomllib
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -34,12 +36,19 @@ password = "{SECRET}"
 
 
 class Run:
-    """main() with its output captured; the scanner fails the test if it is used,
-    unless a scan result is given."""
+    """main() with its output captured, in a temporary working directory (where the
+    reports go by default); the scanner fails the test if it is used, unless a scan
+    result is given. A bare --json becomes --json -: the JSON report on stdout, the
+    progress and the summary on stderr."""
 
-    def __init__(self, *argv, result=None, prod=None):
-        self.argv = list(argv)
+    def __init__(self, *argv, result=None, prod=None, existing=()):
+        self.existing = existing  # files already in the working directory
+        self.argv = []
+        for i, x in enumerate(argv):
+            bare = x == "--json" and (i + 1 == len(argv) or argv[i + 1].startswith("-"))
+            self.argv += ["--json", "-"] if bare else [x]
         self.result, self.prod = result, prod
+        self.cwd = None
 
     def __call__(self):
         out, err = io.StringIO(), io.StringIO()
@@ -49,12 +58,30 @@ class Run:
         prober = mock.Mock()
         prober.return_value.run.side_effect = (lambda *a, **kw: self.prod) if self.prod \
             else AssertionError("probed")
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
-                mock.patch("prodscan.cli.Scanner", return_value=scanner), \
-                mock.patch("prodscan.run.ProdProber", prober):
-            code = main(self.argv)
+        tmp = tempfile.TemporaryDirectory()
+        self.cwd = Path(tmp.name)
+        here = os.getcwd()
+        try:
+            os.chdir(tmp.name)
+            for name in self.existing:
+                Path(name).write_text("earlier run")
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                    mock.patch("prodscan.cli.Scanner", return_value=scanner), \
+                    mock.patch("prodscan.run.ProdProber", prober):
+                code = main(self.argv)
+            self.reports = {f.suffix[1:]: f.read_text(encoding="utf-8")
+                            for f in self.cwd.glob("prodscan-*")}
+            self.written = [f.relative_to(self.cwd) for f in self.cwd.iterdir()]
+        finally:
+            os.chdir(here)
+            tmp.cleanup()
         self.scanner, self.prober = scanner, prober
         return code, out.getvalue(), err.getvalue()
+
+    @property
+    def json(self) -> dict:
+        """The JSON report written under its default name."""
+        return json.loads(self.reports["json"])
 
 
 def scan_result(host="h.test") -> ScanResult:
@@ -168,13 +195,12 @@ class UsageTests(unittest.TestCase):
                                                   "components": ["gateway"]}},
              "started": "\x1b[2J\x1b[H", "sections": ["ciphers"],
              "findings": [{"id": "cbc", "severity": "orange"}]}))
-        for fmt in ([], ["--json"]):
-            with self.subTest(fmt=fmt):
-                _, out, err = Run("https://h.test", "--product", "wso2-apim", "--with", crafted,
-                                  "--no-color", *fmt, result=scan_result(), prod=probes())()
-                self.assertIn("gw2.json (\\x1b[2J\\x1b[H)", out.replace("\\\\", "\\"))
-                for text in (out, err):
-                    self.assertTrue(all(ch.isprintable() or ch in "\n" for ch in text))
+        run = Run("https://h.test", "--product", "wso2-apim", "--with", crafted,
+                  "--no-color", result=scan_result(), prod=probes())
+        _, out, err = run()
+        self.assertIn("gw2.json (\\x1b[2J\\x1b[H)", run.reports["json"].replace("\\\\", "\\"))
+        for text in (out, err, *run.reports.values()):
+            self.assertTrue(all(ch.isprintable() or ch in "\n" for ch in text))
 
     def test_prod_setup_needs_an_http_scheme(self):
         code, _, err = Run("imaps://h.test", "--product", "wso2-apim")()
@@ -218,38 +244,121 @@ class OfflineTests(unittest.TestCase):
 
     def test_no_secret_value_in_any_output(self):
         config = self.files.write("secrets.toml", WITH_SECRETS)
-        html_file = str(self.files.dir / "r.html")
-        for fmt in (["--json"], ["--no-color"], ["--no-color", "--html", html_file]):
+        for fmt in ([], ["--json"]):  # both reports in files; the JSON one on stdout
             with self.subTest(fmt):
-                _, out, err = Run("--product", "wso2-apim", "--config", config, *fmt)()
-                self.assertIn("custom.integration.client_secret", out)  # the key path is
-                for text in (out, err):
+                run = Run("--product", "wso2-apim", "--config", config, "--no-color", *fmt)
+                _, out, err = run()
+                reports = [out] if fmt else [*run.reports.values()]
+                self.assertTrue(reports)
+                for report in reports:
+                    self.assertIn("custom.integration.client_secret", report)  # the key path is
+                for text in (out, err, *reports):
                     self.assertNotIn(SECRET, text)
-        html = Path(html_file).read_text(encoding="utf-8")
-        self.assertNotIn(SECRET, html)
-        self.assertIn("Production setup", html)
 
     def test_attestations_alone_are_no_verdict(self):
         path = self.files.write("a.toml", '[checks."os-user"]\nstatus = "done"\n'
                                           'by = "ops"\ndate = 2026-12-20\n')
-        code, out, _ = Run("--product", "wso2-apim", "--attest", path, "--no-color")()
+        run = Run("--product", "wso2-apim", "--attest", path, "--no-color")
+        code, out, _ = run()
         self.assertEqual(code, EXIT_ERROR)  # nothing measured
         self.assertIn("UNKNOWN", out)
         self.assertIn("offline review", out)
-        self.assertIn("Attested (1)", out)
-        self.assertIn("To do (", out)
+        self.assertIn("checks to do", out)
+        self.assertEqual(run.json["prod_setup"]["summary"]["total"]["attested"], 1)
 
-    def test_text_report_sections(self):
-        code, out, _ = Run("--product", "wso2-apim", "--config", self.config,
-                           "--no-color")()
+    def test_summary_on_stdout_and_both_reports_by_default(self):
+        run = Run("--product", "wso2-apim", "--config", self.config, "--no-color")
+        code, out, err = run()
         self.assertEqual(code, EXIT_MUST)
+        self.assertEqual(set(run.reports), {"html", "json"})  # under their default names
         self.assertIn("PRODUCTION SETUP: WSO2 API MANAGER", out)
-        self.assertIn("Failed (", out)
-        self.assertRegex(out, r"prod-default-credentials: red; how to fix: #\d+")
-        _, brief, _ = Run("--product", "wso2-apim", "--config", self.config,
-                          "--no-color", "--brief")()
-        self.assertNotIn("Kubernetes: ", brief)
-        self.assertIn("Kubernetes: ", out)
+        self.assertIn("[failed] Change the default admin credentials  (admin-credentials)", out)
+        self.assertIn("[MUST] Default administrator credentials  (prod-default-credentials)", out)
+        for ext in ("html", "json"):
+            self.assertRegex(out, rf"Report: .*prodscan-offline-wso2-apim-\d{{8}}T\d{{6}}Z\.{ext}")
+        self.assertNotIn("Kubernetes: ", out)  # the to-do details are in the reports
+        checks = {c["id"]: c for c in run.json["prod_setup"]["checks"]}
+        self.assertEqual(checks["admin-credentials"]["status"], "failed")
+        self.assertTrue(checks["security-updates"]["k8s"])
+        self.assertEqual(err, "")
+
+    def test_naming_one_report_writes_only_that_one(self):
+        for fmt, written in (("--html", {"html"}), ("--json", {"json"})):
+            with self.subTest(fmt):
+                run = Run("--product", "wso2-apim", "--config", self.config, fmt, "x." + fmt[2:])
+                run()
+                self.assertEqual(set(run.reports), set())  # no default name used
+                self.assertEqual({f.suffix[1:] for f in run.written}, written)
+
+
+def acceptances(findings, *, given=None, expires=None) -> str:
+    """[findings.<id>] tables accepting these finding ids at red."""
+    given = given or date.today()
+    expires = expires or given + timedelta(days=30)
+    return "".join(f'[findings."{fid}"]\nseverity = "red"\nby = "ciso"\n'
+                   f'date = {given.isoformat()}\nexpires = {expires.isoformat()}\n'
+                   f'reason = "accepted \\u001b[2J for the test"\nticket = "SEC-1"\n\n'
+                   for fid in findings)
+
+
+class AcceptedRiskTests(unittest.TestCase):
+    """Findings accepted in the attestation file no longer count toward the exit code."""
+
+    def setUp(self):
+        self.files = Files()
+        self.addCleanup(self.files.close)
+        self.config = self.files.write("deployment.toml", APIM_SHIPPED)
+        _, out, _ = Run("--product", "wso2-apim", "--config", self.config, "--json")()
+        self.bad = [f["id"] for f in json.loads(out)["findings"] if f["severity"] != "green"]
+
+    def run_with(self, text, *fmt):
+        path = self.files.write("a.toml", text)
+        self.run = Run("--product", "wso2-apim", "--config", self.config, "--attest", path, *fmt)
+        return self.run()
+
+    def test_accepted_findings_do_not_count(self):
+        code, _, _ = self.run_with(acceptances(self.bad[1:]))
+        self.assertNotEqual(code, EXIT_OK)  # one is left
+        code, out, _ = self.run_with(acceptances(self.bad), "--json")
+        self.assertEqual(code, EXIT_OK)
+        data = json.loads(out)
+        self.assertEqual(data["verdict"], "green")
+        self.assertEqual(data["counts"]["accepted"], len(self.bad))
+        statuses = {c["id"]: c for c in data["prod_setup"]["checks"]}
+        self.assertEqual(statuses["admin-credentials"]["status"], "accepted-risk")
+        self.assertIn("prod-default-credentials",
+                      statuses["admin-credentials"]["accepted_findings"])
+        self.assertGreater(data["prod_setup"]["summary"]["total"]["accepted-risk"], 0)
+
+    def test_expired_acceptances_count_again(self):
+        today = date.today()
+        code, out, _ = self.run_with(acceptances(self.bad, given=today - timedelta(days=60),
+                                                 expires=today - timedelta(days=1)),
+                                     "--no-color")
+        self.assertEqual(code, EXIT_MUST)
+        self.assertIn("not accepted any more: the acceptance by ciso expired", out)
+        ended = [c for c in self.run.json["prod_setup"]["checks"] if c["acceptance_ended"]]
+        self.assertTrue(ended)
+
+    def test_the_reason_is_cleaned(self):
+        _, out, err = self.run_with(acceptances(self.bad), "--no-color")
+        self.assertIn("accepted \\x1b[2J for the test",
+                      self.run.reports["json"].replace("\\\\", "\\"))
+        for text in (out, err, *self.run.reports.values()):
+            self.assertTrue(all(ch.isprintable() or ch in "\n" for ch in text))
+
+    def test_a_bad_acceptance_stops_before_the_scan(self):
+        path = self.files.write("a.toml", '[findings.hsts]\nseverity = "red"\n')
+        code, _, err = Run("https://h.test", "--product", "wso2-apim", "--attest", path)()
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("[findings.hsts]: needs by, date, expires, reason", err)
+
+    def test_the_template_shows_how_and_still_loads(self):
+        _, out, _ = Run("--product", "wso2-apim", "--attest-template")()
+        self.assertIn('status = \"accepted-risk\"', out)
+        self.assertIn('# [findings."prod-plain-http"]', out)
+        code, _, _ = self.run_with(out)
+        self.assertEqual(code, EXIT_MUST)
 
 
 class ScanTests(unittest.TestCase):
@@ -282,6 +391,64 @@ class ScanTests(unittest.TestCase):
         self.assertTrue(data["prod_setup"]["outside"])
         self.assertEqual(data["prod_setup"]["probes"]["credentials"]["accepted"], False)
         self.assertEqual(data["target"]["product"]["components"], ["management"])
+
+    def target_run(self, *extra, config=None):
+        run = Run("https://h.test", "--product", "wso2-apim", "--config", config or self.config,
+                  "--no-color", *extra, result=scan_result(), prod=probes())
+        return run, *run()
+
+    def test_progress_then_the_summary_then_the_reports(self):
+        run, code, out, err = self.target_run()
+        self.assertEqual(code, EXIT_MUST)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "prodscan: WSO2 API Manager at https://h.test:443")
+        self.assertRegex(lines[1], r"^  read .*deployment\.toml \(configuration copy, "
+                                   r"modified \d{4}-\d\d-\d\d\)$")
+        self.assertRegex(lines[2], r"^  done connecting +\d\.\d s$")
+        self.assertIn("Overall: MUST CHANGE", out)
+        self.assertIn("PRODUCTION SETUP: WSO2 API MANAGER", out)
+        self.assertRegex(out, r"\nDone in \d\.\d s\.\nReport: .*\.html\nReport: .*\.json\n$")
+        self.assertEqual(set(run.reports), {"html", "json"})
+        self.assertEqual(err, "")
+
+    def test_quiet_prints_the_summary_and_the_report_paths(self):
+        _, code, out, err = self.target_run("-q")
+        self.assertEqual(code, EXIT_MUST)
+        self.assertRegex(out.split("\n", 1)[0], r"^prodscan \S+ \(tlsscan \S+\)  https://")
+        self.assertNotIn("done connecting", out)
+        self.assertNotIn("(configuration copy", out)
+        self.assertIn("Overall: MUST CHANGE", out)
+        self.assertEqual(len(re.findall(r"^Report: ", out, re.M)), 2)
+        self.assertEqual(err, "")
+
+    def test_a_report_on_stdout_moves_the_rest_to_stderr(self):
+        run, code, out, err = self.target_run("--json")  # --json -
+        self.assertEqual(code, EXIT_MUST)
+        self.assertEqual(json.loads(out)["verdict"], "red")  # stdout is the JSON alone
+        self.assertEqual(run.reports, {})                     # and no file is written
+        self.assertIn("done connecting", err)
+        self.assertIn("Overall: MUST CHANGE", err)
+        self.assertNotIn("Report: ", err)
+
+    def test_a_default_name_in_use_stops_before_the_scan(self):
+        stem = "prodscan-h.test-443-20261230T101502Z"
+        run = Run("https://h.test", "--product", "wso2-apim", result=scan_result(),
+                  prod=probes(), existing=[f"{stem}.json"])
+        with mock.patch("prodscan.cli.default_stem", return_value=stem):
+            code, _, err = run()
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn(f"--json: {stem}.json exists already", err)
+        self.assertEqual(run.reports, {"json": "earlier run"})  # left as it was
+        run.scanner.scan.assert_not_called()
+        run.prober.return_value.run.assert_not_called()
+
+    def test_no_secret_value_in_the_progress_or_the_summary(self):
+        config = self.files.write("secrets.toml", WITH_SECRETS)
+        for extra in ([], ["-q"], ["--json"]):
+            with self.subTest(extra):
+                run, _, out, err = self.target_run(*extra, config=config)
+                for text in (out, err, *run.reports.values()):
+                    self.assertNotIn(SECRET, text)
 
     def test_port_offset_option_wins(self):
         run = Run("https://h.test:9447", "--product", "wso2-apim",

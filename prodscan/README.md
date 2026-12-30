@@ -41,7 +41,7 @@ prodscan is installed with tlsscan (see the [readme](../readme.md#setup)): after
 prodscan https://apim.example.com:9443 --product wso2-apim:management --config ./deployment.toml
 
 # The API gateway is another component: scan it, and pass its report to the main scan
-prodscan https://apim.example.com:8243 --product wso2-apim:gateway --json > gateway.json
+prodscan https://apim.example.com:8243 --product wso2-apim:gateway --json gateway.json
 prodscan https://apim.example.com:9443 --product wso2-apim:management --config ./deployment.toml --with gateway.json
 
 # From a host outside the DMZ: are the admin consoles and the internal ports blocked?
@@ -58,9 +58,17 @@ prodscan --product wso2-is --config ./deployment.toml --attest answers.toml
 prodscan --list-products
 ```
 
-`--product` is required: `wso2-apim` (API Manager 4.x, components `management` and `gateway`) or `wso2-is` (Identity Server 7.x). The target must be the product's `https://` URL. With a target, the probes and tlsscan's certificate checks always run; `--tests` picks which of tlsscan's other TLS tests run too (`versions`, `ciphers`, `pqc`, `http`, `certs`, default `all`), whose findings the completion report also uses (cipher suites, HSTS, the `Server` header). `--json`, `--html FILE`, `--brief`, `--no-color`, `--compare`, `--sni`, `--cafile`, `--timeout` and `--workers` work as in tlsscan.
+`--product` is required: `wso2-apim` (API Manager 4.x, components `management` and `gateway`) or `wso2-is` (Identity Server 7.x). The target must be the product's `https://` URL. With a target, the probes and tlsscan's certificate checks always run; `--tests` picks which of tlsscan's other TLS tests run too (`versions`, `ciphers`, `pqc`, `http`, `certs`, default `all`), whose findings the completion report also uses (cipher suites, HSTS, the `Server` header). `--no-color`, `--compare`, `--sni`, `--cafile`, `--timeout` and `--workers` work as in tlsscan.
 
 Run `prodscan --help` for every option.
+
+### Output
+
+The reports always go to files. Without `--html` or `--json`, a run writes both, an HTML report to read and a JSON report for `--compare`, `--with` and scripts, in the current directory, named after the target and the start time: `prodscan-HOST-PORT-20261230T101502Z.html` and `.json` (`prodscan-offline-PRODUCT-….html` for an offline review). Name one option to write only that report: `--json gateway.json`, or `--json` alone for its default name. A default name is never reused: if the file exists, the run stops before anything is sent (exit 3). A name you give is overwritten.
+
+While it runs, prodscan prints what it read (the configuration copy and its date, the attestation file and how many checks it answers) and each step as it finishes, with its time: the TLS tests, the port and path probes, the configuration review. In a terminal, the step under way is shown on one line, updated in place ("cipher suites: 6 accepted so far"); in a log, a step that takes longer than 15 seconds prints a "still …" line. Then it prints a summary: the verdict, the red and orange findings, the accepted ones, the completion table and the failed checks, and the paths of the reports. `-q` leaves out the progress and prints only the summary and the paths.
+
+`-` as a file name writes that report to stdout, for a pipe: `prodscan URL --product wso2-is --json - | jq .verdict`. The progress and the summary then go to stderr, so that stdout holds the report alone. Only one report can go to stdout.
 
 ### What the probes send
 
@@ -101,16 +109,40 @@ note = "JAVA_OPTS in the helm values, PR #123"
 
 An unknown check id stops the run, with a suggestion. `not-applicable` is accepted only for checks the report marks "applies only if …". A check that prodscan measures entirely cannot be attested: the line is ignored, with a note. **A measurement beats an attestation:** a check attested done whose finding is red or orange is *failed*, and the report shows the conflict. Never write a password, key or token in the file: an answer is "done", not a secret.
 
+### Accepted risks
+
+The same file records the risks you decide to live with for a while. A red or orange finding is accepted in a `[findings.<id>]` table, in the format of tlsscan's `--accept` file (see [tlsscan's readme](../readme.md#accepted-risks)), and the part of a check that is still to do with `status = "accepted-risk"`:
+
+```toml
+[findings."prod-plain-http"]
+severity = "red"                # the worst severity accepted: orange or red
+by = "security officer"
+date = 2026-12-29
+expires = 2027-06-30            # at most a year after date
+reason = "Port 9763 is blocked by the perimeter firewall; HTTP stays on for the internal health checker"
+ticket = "SEC-142"              # optional: the entry in your risk register
+
+[checks."log-rotation"]
+status = "accepted-risk"
+by = "ops lead"
+date = 2026-12-29
+expires = 2027-06-30
+reason = "Central log shipping replaces rotation on this VM"
+```
+
+An accepted finding keeps its severity in every report, but it no longer counts toward the verdict or the exit code. A check whose red and orange findings are all accepted, or whose open part is, is *risk accepted*: not done and not failed, shown in its own list with who accepted it, until when and why. An acceptance of a check covers only what is not measured. A red or orange finding behind it keeps the check failed, and the report says to accept the finding itself. An acceptance holds until the end of its `expires` day. After that, or if a finding gets worse than the severity accepted, it counts again and the check is failed or to do, with the reason. In a fleet run, a system's attestation file covers all its targets.
+
 ### The completion report
 
 It follows the findings, in the text, HTML and JSON reports. Each check is:
 
 - **failed**: a finding behind it is red or orange (with the fix number from the knowledge base);
 - **to do**: not measured yet, with what would measure it (a scan of the product, `--config`, a scan from outside with `--outside`, or a scan of the gateway passed with `--with`), or its manual part is not attested;
+- **risk accepted**: its red and orange findings, or what it still has to do, are accepted risks (see above). Counted in the total, not as done;
 - **attested**, **verified + attested** or **verified**: done;
 - **not applicable**: attested so, or shown by the configuration (for example the read-only check of an LDAP user store, when the user store is not LDAP). Not counted in the total.
 
-`--deployment vm` or `--deployment k8s` keeps only the matching commands in the to-do list. `--compare` with an earlier `--json` report lists, besides the findings that changed, the checks whose status changed (progress, regress, and new-evidence for a check that fails only through something the baseline could not see, such as a configuration copy it did not have: not a regression). The report format is described in [skills/choreo-prod-audit/references/report-format.md](../skills/choreo-prod-audit/references/report-format.md).
+`--deployment vm` or `--deployment k8s` keeps only the matching commands in the to-do list. `--compare` with an earlier `--json` report lists, besides the findings that changed, the checks whose status changed (progress, regress, new-evidence for a check that fails only through something the baseline could not see, such as a configuration copy it did not have: not a regression, and acceptance-ended for a check whose accepted risk expired or no longer covers a finding). The report format is described in [skills/choreo-prod-audit/references/report-format.md](../skills/choreo-prod-audit/references/report-format.md).
 
 ## Auditing a fleet
 
@@ -146,10 +178,12 @@ targets = ["https://is-staging.example.com:9443"]
 ```sh
 prodscan --inventory-template > fleet.toml       # a commented file to start from
 prodscan --inventory fleet.toml --dry-run        # check it, and list what a run would contact
-prodscan --inventory fleet.toml                  # run it: a table on stdout, reports in reports/<run>/
+prodscan --inventory fleet.toml                  # run it: progress, then a table; reports in reports/<run>/
 prodscan --inventory fleet.toml --tag prod       # only the systems tagged prod (all tags given must match)
-prodscan --inventory fleet.toml --select apim-prod-eu --parallel 2 --json
+prodscan --inventory fleet.toml --select apim-prod-eu --parallel 2 -q
 ```
+
+A fleet run prints the run directory, then each target as it starts (`apim-prod-eu [1/2] https://…`) with its steps, and each system's verdict and time, then a table of the systems. With `--parallel` above 1, every line starts with its system's name. `-q` prints one line per target tested and one per verdict, then the table. The reports always go to the run directory: `--html`, `--json` and `--compare` are for a single run, and `summary.json` in the run directory is the fleet's machine-readable summary.
 
 - **Every system names its `product`.** `tests` lists only tlsscan's TLS tests; the probes and the certificate checks always run. Per system, `outside`, `port_offset` and `try_default_credentials` set what the options of a single run set.
 - **Checked before anything is sent.** Unknown keys (with a suggestion), unknown products, components or tests, unreadable files, bad URLs, targets whose scheme does not carry HTTP, duplicate names and reports that would overwrite each other are all listed at once, and the run exits 3. Paths are relative to the inventory file.
@@ -160,7 +194,7 @@ prodscan --inventory fleet.toml --select apim-prod-eu --parallel 2 --json
 
 ## Exit codes
 
-As tlsscan's: 0 all green, 1 some orange, 2 some red, 3 no verdict (usage error, an unreadable input, a scan failure, or nothing measured). They come from the measured findings only: a check that is to do or only attested never changes the code, and an offline run that measured nothing exits 3. A fleet run exits with the worst verdict of its systems, or 3 if any of them could not be concluded, so a partial fleet never passes a CI job.
+As tlsscan's: 0 all green, 1 some orange, 2 some red, 3 no verdict (usage error, an unreadable input, a scan failure, or nothing measured). They come from the measured findings only: a check that is to do or only attested never changes the code, a finding accepted as a risk does not count, and an offline run that measured nothing exits 3. A fleet run exits with the worst verdict of its systems, or 3 if any of them could not be concluded, so a partial fleet never passes a CI job.
 
 ## What is checked
 
@@ -191,7 +225,7 @@ Checks with no measurable part (OS hardening, log rotation, JVM flags, failover�
 
 ## How it works
 
-- **On top of tlsscan.** prodscan runs tlsscan's scanner, then attaches its own data to the scan result through tlsscan's extension interface (`tlsscan/extension.py`): its rules run with tlsscan's, and its completion report becomes a section of tlsscan's text, JSON and HTML reports. tlsscan imports nothing from prodscan. prodscan's knowledge base names tlsscan's products, and its fixes are added to them, so one report numbers both kinds of fixes.
+- **On top of tlsscan.** prodscan runs tlsscan's scanner, then attaches its own data to the scan result through tlsscan's extension interface (`tlsscan/extension.py`): its rules run with tlsscan's, and its completion report becomes a section of tlsscan's JSON and HTML reports and of the summary printed at the end of a run. tlsscan imports nothing from prodscan. prodscan's knowledge base names tlsscan's products, and its fixes are added to them, so one report numbers both kinds of fixes.
 - **The probes** (`prodscan/prodsetup.py`) reuse tlsscan's HTTP helpers (no redirects followed, only the response head read, server text cleaned the same way) and plain TCP connects. A TCP connect cannot tell which program listens on a port, and the findings say so.
 - **The configuration review** (`prodscan/configreview.py`) is code, not TOML: one rule per finding, comparing the copy with the product's published defaults, following `$ref{…}` references, and recording key paths only.
 - **The completion report** (`prodscan/completion.py`) merges this scan, the `--with` reports and the attestations. A fleet run (`prodscan/inventory.py`, `prodscan/bulk.py`) does the same for every system of an inventory, through the same code as a single run (`prodscan/run.py`).

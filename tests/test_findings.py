@@ -5,7 +5,7 @@ from typing import ClassVar
 from tlsscan.constants import SSL3, TLS10, TLS11, TLS12, TLS13, cipher_by_code
 from tlsscan.findings import Severity, evaluate, unknowns, verdict
 from tlsscan.hsts import parse_hsts
-from tlsscan.report import render_html, render_text, to_json
+from tlsscan.report import render_html, render_summary, to_json
 from tlsscan.scanner import SECTIONS, HttpInfo, ScanResult
 
 STRONG12 = [0xC02F, 0xC030, 0xCCA8]
@@ -339,8 +339,9 @@ class ServerHeaderTests(unittest.TestCase):
         without_http = self.scan(status="HTTP/1.1 503 Service Unavailable")
         without_http.http = None
         self.assertEqual(verdict(f), verdict(evaluate(without_http)))
-        self.assertIn("UNKNOWN", render_text(r, f, colour=False, brief=True))
-        self.assertIn("1 unknown", render_text(r, f, colour=False))
+        summary = render_summary(r, f, colour=False)
+        self.assertIn("1 unknown", summary)
+        self.assertIn("[?] ", summary)
         self.assertIn("card grey", render_html(r, f))
         j = to_json(r, f)
         self.assertEqual(j["counts"]["unknown"], 1)
@@ -352,7 +353,7 @@ class ServerHeaderTests(unittest.TestCase):
         f = evaluate(r)
         self.assertEqual(f, [])
         self.assertEqual([u.id for u in unknowns(r)], ["server-header", "hsts"])
-        self.assertIn("Overall: UNKNOWN", render_text(r, f, colour=False))
+        self.assertIn("Overall: UNKNOWN", render_summary(r, f, colour=False))
         self.assertEqual(to_json(r, f)["verdict"], "unknown")
         self.assertIn("pill grey", render_html(r, f))
 
@@ -410,10 +411,10 @@ class RenderTests(unittest.TestCase):
             self.assertIn(colour, out)
 
     def test_plain_text_labels(self):
-        out = render_text(self.r, self.f, colour=False)
+        out = render_summary(self.r, self.f, colour=False)
         self.assertIn("[MUST]", out)
-        self.assertIn("[OK]", out)
         self.assertNotIn("\033[", out)
+        self.assertIn("\033[", render_summary(self.r, self.f, colour=True))
 
     def test_json_shape(self):
         j = to_json(self.r, self.f)

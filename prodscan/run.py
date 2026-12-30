@@ -102,6 +102,12 @@ class ProdSetup:
             result.sections.add(PRODSETUP)
             result.finished = datetime.now(UTC)
 
+    def accept(self, findings: list[Finding]) -> None:
+        """Mark the findings that the attestation file accepts as risks: they no longer
+        count toward the exit code. Call it before evidence_of and the reports."""
+        if self.attestations is not None:
+            self.attestations.accept(findings)
+
     def evidence_of(self, result: ScanResult, findings: list[Finding],
                     selection: Selection | None) -> Evidence:
         component = (selection.components[0].id

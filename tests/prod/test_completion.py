@@ -12,6 +12,7 @@ from prodscan.completion import (
     ATTESTED,
     FAILED,
     NOT_APPLICABLE,
+    RISK_ACCEPTED,
     SECTION_HOW,
     THIS_SCAN,
     TO_DO,
@@ -19,6 +20,7 @@ from prodscan.completion import (
     VERIFIED_ATTESTED,
     Attestation,
     AttestationError,
+    Attestations,
     Evidence,
     EvidenceError,
     attestation_template,
@@ -31,6 +33,7 @@ from prodscan.completion import (
 )
 from prodscan.compare import compare_checks, finding_changes
 from prodscan.kb import BUILTIN_DIR, ProdCheck, ProdKB, Product
+from tlsscan.accept import Acceptance
 from tlsscan.compare import Change, Comparison
 from tlsscan.findings import Finding, Severity
 from tlsscan.kb import Component
@@ -161,9 +164,9 @@ class SummaryTests(unittest.TestCase):
                         "prod-userstore-read-only": Severity.OK},
                        sections=["versions", "ciphers", "http", "certs", "config"],
                        not_applicable=["prod-userstore-read-only"])]
-        att = type("A", (), {"entries": {"manual": done("manual"),
-                                         "optional": done("optional", status="not-applicable")},
-                             "notes": ["a note"]})()
+        att = Attestations("a.toml", {"manual": done("manual"),
+                                      "optional": done("optional", status="not-applicable")},
+                           ["a note"])
         c = completion(PRODUCT, CHECKS, [SRC], evidence, att)
         statuses = {x.check.id: x.status for x in c.checks}
         self.assertEqual(statuses, {"auto": VERIFIED, "mixed": FAILED, "manual": ATTESTED,
@@ -433,3 +436,165 @@ class CheckChangeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AcceptedRiskTests(unittest.TestCase):
+    """Accepted risks in the attestation file: [findings.<id>] for a red or orange
+    finding, status = "accepted-risk" for what a check still has to do."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def load(self, text):
+        path = Path(self.tmp.name) / "attest.toml"
+        path.write_text(textwrap.dedent(text), encoding="utf-8")
+        return load_attestations(path, CHECKS, "p", today=TODAY)
+
+    @staticmethod
+    def accepted(fid="hsts", severity=Severity.COULD, expires=date(2027, 6, 30)):
+        return {fid: Acceptance(fid, severity, "ciso", date(2026, 12, 20), expires, "why")}
+
+    @staticmethod
+    def risk(cid, expires=date(2027, 6, 30)):
+        return Attestation(cid, "accepted-risk", "ops lead", date(2026, 12, 20), "",
+                           expires, "log shipping instead", "SEC-9")
+
+    def status(self, cid, evidence, att=None, accepted=None):
+        c = next(c for c in CHECKS if c.id == cid)
+        return check_status(c, evidence, att, accepted=accepted, today=TODAY)
+
+    def test_the_file(self):
+        a = self.load("""
+            [findings.hsts]
+            severity = "orange"
+            by = "ciso"
+            date = 2026-12-20
+            expires = 2027-06-30
+            reason = "HSTS is set by the load balancer"
+            [findings.prod-plain-http]
+            severity = "red"
+            by = "ciso"
+            date = 2026-12-20
+            expires = 2027-01-31
+            reason = "firewalled"
+            [checks.manual]
+            status = "accepted-risk"
+            by = "ops lead"
+            date = 2026-12-20
+            expires = 2027-06-30
+            reason = "log shipping instead"
+            ticket = "SEC-9"
+            [checks.auto]
+            status = "accepted-risk"
+            by = "ops lead"
+            date = 2026-12-20
+            expires = 2027-06-30
+            reason = "measured elsewhere"
+            """)
+        self.assertEqual(set(a.findings), {"hsts", "prod-plain-http"})
+        m = a.entries["manual"]
+        self.assertEqual((m.status, m.expires, m.reason, m.ticket),
+                         ("accepted-risk", date(2027, 6, 30), "log shipping instead", "SEC-9"))
+        self.assertIn("auto", a.entries)  # an accepted risk of a measured check is kept
+        self.assertEqual(a.notes, [])
+        self.assertEqual(a.today, TODAY)
+
+    def test_problems(self):
+        with self.assertRaises(AttestationError) as cm:
+            self.load("""
+                [findings.no-such]
+                severity = "red"
+                [checks.manual]
+                status = "accepted-risk"
+                by = "ops"
+                date = 2026-12-20
+                [checks.optional]
+                status = "done"
+                by = "ops"
+                date = 2026-12-20
+                expires = 2027-01-01
+                [checks.mixed]
+                status = "accepted-risk"
+                by = "ops"
+                date = 2026-12-20
+                expires = 2028-12-20
+                reason = "two years"
+                """)
+        msg = str(cm.exception)
+        self.assertIn("[findings.no-such]: no such finding", msg)
+        self.assertIn("[checks.manual]: a check attested accepted-risk needs expires, reason", msg)
+        self.assertIn("[checks.optional]: expires: only with status = \"accepted-risk\"", msg)
+        self.assertIn("[checks.mixed]: 'expires' is more than a year after 'date'", msg)
+
+    def test_a_finding_accepted_makes_its_check_accepted(self):
+        s = self.status("auto", [ev({"hsts": Severity.COULD})], accepted=self.accepted())
+        self.assertEqual(s.status, RISK_ACCEPTED)
+        self.assertEqual(set(s.acceptances), {"hsts"})
+        self.assertIn("hsts is orange (this scan), accepted (orange) by ciso", s.reason)
+
+    def test_a_finding_worse_than_accepted_or_expired_fails(self):
+        s = self.status("auto", [ev({"hsts": Severity.MUST})], accepted=self.accepted())
+        self.assertEqual(s.status, FAILED)
+        self.assertEqual(s.acceptance_ended,
+                         "hsts is red, worse than the orange accepted by ciso on 2026-12-20")
+        s = self.status("auto", [ev({"hsts": Severity.COULD})],
+                        accepted=self.accepted(expires=date(2026, 12, 25)))
+        self.assertEqual(s.status, FAILED)
+        self.assertIn("the acceptance of hsts by ciso expired on 2026-12-25", s.reason)
+        # The last day still holds
+        s = self.status("auto", [ev({"hsts": Severity.COULD})],
+                        accepted=self.accepted(expires=TODAY))
+        self.assertEqual(s.status, RISK_ACCEPTED)
+
+    def test_an_accepted_check_covers_what_is_not_done(self):
+        s = self.status("manual", [ev()], self.risk("manual"))
+        self.assertEqual(s.status, RISK_ACCEPTED)
+        self.assertEqual(s.reason, "risk accepted by ops lead on 2026-12-20, until 2027-06-30: "
+                                   "log shipping instead (SEC-9)")
+        s = self.status("auto", [ev(sections=["versions"])], self.risk("auto"))
+        self.assertEqual(s.status, RISK_ACCEPTED)
+        self.assertIn("(SEC-9); not measured: rerun with --tests http", s.reason)
+        # Measured green: done, the acceptance is not needed
+        self.assertEqual(self.status("auto", [ev({"hsts": Severity.OK})],
+                                     self.risk("auto")).status, VERIFIED)
+
+    def test_an_accepted_check_never_covers_a_measured_finding(self):
+        s = self.status("auto", [ev({"hsts": Severity.MUST})], self.risk("auto"))
+        self.assertEqual(s.status, FAILED)
+        self.assertIn("accept the finding itself ([findings.hsts] of the attestation file)",
+                      s.conflict)
+
+    def test_an_expired_check_acceptance(self):
+        s = self.status("manual", [ev()], self.risk("manual", expires=date(2026, 12, 25)))
+        self.assertEqual(s.status, TO_DO)
+        self.assertEqual(s.acceptance_ended,
+                         "the risk acceptance of the check by ops lead expired on 2026-12-25")
+
+    def test_counted_apart_and_not_done(self):
+        comp = completion(PRODUCT, CHECKS[:3], [SRC],
+                          [ev({"hsts": Severity.COULD, "dh-params": Severity.OK})],
+                          Attestations("a.toml", findings=self.accepted(), today=TODAY))
+        total = comp.summary()["total"]
+        self.assertEqual((total[RISK_ACCEPTED], total["done"], total["total"]), (1, 0, 3))
+
+    def test_check_changes(self):
+        def changes(then, evidence, att=None, accepted=None):
+            baseline = {"prod_setup": {"product": "p", "checks": [{"id": "auto",
+                                                                   "status": then}]}}
+            atts = Attestations("a.toml", {"auto": att} if att else {},
+                                findings=accepted or {}, today=TODAY)
+            comp = completion(PRODUCT, [CHECKS[0]], [SRC], evidence, atts)
+            return compare_checks(baseline, comp, [], set(), set())
+
+        red = [ev({"hsts": Severity.MUST})]
+        [ch] = changes("accepted-risk", red, accepted=self.accepted())
+        self.assertEqual((ch.kind, ch.after), ("acceptance-ended", "failed"))
+        self.assertIn("worse than the orange", ch.note)
+        self.assertIn("note", ch.to_dict())
+        [ch] = changes("accepted-risk", red)  # the acceptance was removed
+        self.assertEqual(ch.kind, "regress")
+        [ch] = changes("failed", [ev({"hsts": Severity.COULD})], accepted=self.accepted())
+        self.assertEqual((ch.kind, ch.after), ("progress", "accepted-risk"))
+        [ch] = changes("verified", [ev({"hsts": Severity.COULD})], accepted=self.accepted())
+        self.assertEqual(ch.kind, "regress")

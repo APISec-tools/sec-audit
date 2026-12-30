@@ -153,8 +153,8 @@ class SchemeReportTests(unittest.TestCase):
         self.f = evaluate(self.r)
 
     def test_reports_show_the_scheme(self):
-        from tlsscan.report import render_html, render_text, to_json
-        self.assertIn("ldaps://example.test:636", render_text(self.r, self.f, colour=False))
+        from tlsscan.report import render_html, render_summary, to_json
+        self.assertIn("ldaps://example.test:636", render_summary(self.r, self.f, colour=False))
         self.assertIn("TLS report: ldaps://example.test:636", render_html(self.r, self.f))
         target = to_json(self.r, self.f)["target"]
         self.assertEqual((target["scheme"], target["port"]), ("ldaps", 636))

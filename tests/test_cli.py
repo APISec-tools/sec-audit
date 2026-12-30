@@ -5,6 +5,7 @@ import unittest
 
 from tlsscan.cli import TESTS, build_parser, parse_tests, sections_for
 from tlsscan.scanner import SECTIONS
+from tests.workdir import in_temp_dir, reports
 
 
 class TestsOptionTests(unittest.TestCase):
@@ -156,7 +157,7 @@ class HelpAndSuggestionTests(unittest.TestCase):
         self.assertEqual(err, "")
         self.assertTrue(out.startswith("usage: tlsscan"), out)
         for part in ("examples:", "tests (--tests, default all):", "exit codes:", "scan:",
-                     "output:", "Only scan servers you own"):
+                     "output (the reports always go to files", "Only scan servers you own"):
             self.assertIn(part, out)
 
         # "tlsscan $TARGET" with the variable unset in CI must not pass as green.
@@ -323,9 +324,82 @@ class ReferenceReportTests(unittest.TestCase):
         self.assertEqual(moz.evidence, ["TLS 1.3 group: secp521r1"])
         scanner = unittest.mock.Mock()
         scanner.scan.return_value = r
-        with contextlib.redirect_stdout(io.StringIO()), \
+        with contextlib.redirect_stdout(io.StringIO()), in_temp_dir(), \
                 unittest.mock.patch("tlsscan.cli.Scanner", return_value=scanner):
             self.assertEqual(main(["https://example.test", "--no-color"]), EXIT_COULD)
+
+
+class OutputTests(unittest.TestCase):
+    """The reports go to files; stdout shows the progress, then a summary."""
+
+    def run_cli(self, *argv, existing=()):
+        import unittest.mock
+
+        from tlsscan.cli import main
+        scanner = unittest.mock.Mock()
+        scanner.scan.return_value = ReferenceReportTests().result()
+        out, err = io.StringIO(), io.StringIO()
+        with in_temp_dir() as d, contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err), \
+                unittest.mock.patch("tlsscan.cli.Scanner", return_value=scanner) as cls:
+            for name in existing:
+                (d / name).write_text("earlier run")
+            try:
+                code = main(["https://example.test", "--no-color", *argv])
+            except SystemExit as e:
+                code = e.code
+            self.reports, self.files = reports(d), sorted(f.name for f in d.iterdir())
+        self.scanner = cls
+        return code, out.getvalue(), err.getvalue()
+
+    def test_both_reports_and_a_summary_by_default(self):
+        from tlsscan.cli import EXIT_COULD
+        code, out, err = self.run_cli()
+        self.assertEqual(code, EXIT_COULD)
+        self.assertEqual(set(self.reports), {"html", "json"})
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "tlsscan: https://example.test:443")
+        self.assertRegex(lines[1], r"^  done connecting +\d\.\d s$")
+        self.assertIn("Overall: COULD CHANGE", out)
+        self.assertIn("(mozilla-intermediate)", out)
+        self.assertNotIn("Cipher suites", out)  # the detail tables are in the reports
+        self.assertRegex(out, r"\nDone in \d\.\d s\.\nReport: .*tlsscan-example\.test-443-"
+                              r"\d{8}T\d{6}Z\.html\nReport: .*\.json\n$")
+        self.assertEqual(err, "")
+        import json
+        self.assertEqual(json.loads(self.reports["json"])["verdict"], "orange")
+
+    def test_quiet_and_named_reports(self):
+        code, out, _ = self.run_cli("-q", "--html", "r.html")
+        self.assertEqual(self.files, ["r.html"])
+        self.assertTrue(out.startswith("tlsscan "), out[:60])  # the summary's first line
+        self.assertNotIn("done ", out)
+        self.assertRegex(out, r"Report: .*r\.html\n$")
+
+    def test_a_report_on_stdout_moves_the_rest_to_stderr(self):
+        import json
+        _, out, err = self.run_cli("--json", "-")
+        self.assertEqual(json.loads(out)["verdict"], "orange")
+        self.assertEqual(self.files, [])
+        self.assertIn("done connecting", err)
+        self.assertIn("Overall: COULD CHANGE", err)
+
+    def test_a_default_name_in_use_stops_before_the_scan(self):
+        import unittest.mock
+
+        from tlsscan.cli import EXIT_ERROR
+        stem = "tlsscan-example.test-443-20261230T101502Z"
+        with unittest.mock.patch("tlsscan.cli.default_stem", return_value=stem):
+            code, _, err = self.run_cli(existing=[f"{stem}.html"])
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn(f"--html: {stem}.html exists already", err)
+        self.scanner.assert_not_called()
+
+    def test_brief_is_gone(self):
+        from tlsscan.cli import EXIT_ERROR
+        code, _, err = self.run_cli("--brief")
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("unrecognized arguments: --brief", err)
 
 
 if __name__ == "__main__":

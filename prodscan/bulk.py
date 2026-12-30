@@ -5,9 +5,10 @@ stdout), each run in its own directory. Also the dry run, which sends nothing.""
 from __future__ import annotations
 
 import html
+import io
 import json
-import os
-import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -18,12 +19,14 @@ from tlsscan.cli import TESTS
 from tlsscan.compare import CompareError, Comparison, compare, load_baseline
 from tlsscan.findings import Finding, evaluate
 from tlsscan.kb import Selection, annotate
+from tlsscan.output import write_atomic
+from tlsscan.progress import Progress, elapsed
 from tlsscan.report import CSS, html_tag, render_html, to_json
 from tlsscan.scanner import ScanError, Scanner, ScanResult
 
 from . import __version__
 from .compare import compare_checks, finding_changes
-from .completion import FAILED, TO_DO, Completion
+from .completion import FAILED, RISK_ACCEPTED, TO_DO, Completion
 from .findings import CONFIG, NAME, PROD_FINDING_SECTIONS, PRODSETUP
 from .inventory import RUN_NAME, Inventory, InvTarget, System, prober_of, sections_of
 from .kb import ProdKB
@@ -79,7 +82,7 @@ class SystemRun:
 
     def changes(self) -> dict | None:
         """Since the previous run: findings fixed and worse over the targets, and the
-        production-setup checks that progressed or regressed."""
+        production-setup checks that progressed, regressed or whose acceptance ended."""
         cmps = [t.cmp for t in self.targets if t.cmp is not None]
         if not cmps:
             return None
@@ -88,22 +91,11 @@ class SystemRun:
         return {"fixed": sum(len(c.fixed) for c in cmps),
                 "worse": sum(len(c.worse) for c in cmps),
                 "progress": sum(c.kind == "progress" for c in checks),
-                "regress": sum(c.kind == "regress" for c in checks)}
+                "regress": sum(c.kind == "regress" for c in checks),
+                "acceptance_ended": sum(c.kind == "acceptance-ended" for c in checks)}
 
 
 # --- writing ---------------------------------------------------------------------
-
-
-def write_atomic(path: Path, text: str) -> None:
-    """Write through a temporary file in the same directory, then rename: a reader
-    never sees a half-written report."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
 
 
 def previous_runs(inv: Inventory, current: str) -> list[Path]:
@@ -143,30 +135,106 @@ def find_baseline(rel: str, runs: list[Path]) -> Path | None:
     return None
 
 
+# --- what the run shows ---------------------------------------------------------------
+
+
+class FleetConsole:
+    """What a fleet run shows while it runs, on one stream (stdout): per target, the
+    steps of its scan, and a verdict per system. With quiet, one line per target
+    tested and the verdicts only. Systems that run in parallel prefix their lines
+    with their name and show no live line, so that lines never mix."""
+
+    def __init__(self, stream, *, quiet: bool = False, colour: bool = False):
+        self.stream, self.quiet, self.colour = stream, quiet, colour
+        self.lock = threading.Lock()
+        self.parallel = False
+
+    def say(self, text: str) -> None:
+        if not self.quiet:
+            with self.lock:
+                self.stream.write(text + "\n")
+                self.stream.flush()
+
+    def system(self, s: System) -> SystemConsole:
+        return SystemConsole(self, s)
+
+
+class SystemConsole:
+    """One system's part of the fleet console (FleetConsole.system)."""
+
+    def __init__(self, fleet: FleetConsole | None, s: System):
+        self.name = s.name
+        if fleet is None:  # nothing shown
+            self.progress = Progress(io.StringIO(), quiet=True)
+            self.named = True
+            return
+        # The name goes before every line when systems run in parallel, or with quiet
+        self.named = fleet.parallel or fleet.quiet
+        live = fleet.stream.isatty() and not fleet.parallel
+        self.progress = Progress(fleet.stream, live=live, quiet=fleet.quiet, colour=fleet.colour,
+                                 prefix=f"{s.name}: " if self.named else "", lock=fleet.lock)
+
+    def _say(self, text: str, *, quiet_too: bool = True) -> None:
+        self.progress.say(text if self.named else f"{self.name}: {text}", quiet_too=quiet_too)
+
+    def target(self, i: int, n: int, label: str) -> None:
+        if self.progress.quiet:
+            self.progress.say(f"testing {label}", quiet_too=True)
+        elif self.named:
+            self.progress.say(f"[{i}/{n}] {label}")
+        else:
+            self.progress.say(f"{self.name} [{i}/{n}] {label}")
+
+    def failed(self, label: str, error: str) -> None:
+        self._say(f"{label}: {error}")
+
+    def verdict(self, verdict: str, seconds: float) -> None:
+        self._say(f"{verdict} in {elapsed(seconds)}")
+
+
 # --- one system --------------------------------------------------------------------
 
 
 def run_system(s: System, kb: ProdKB, inv: Inventory, run_dir: Path,
-               runs: list[Path], log=None) -> SystemRun:
-    log = log or (lambda _msg: None)
+               runs: list[Path], console: FleetConsole | None = None) -> SystemRun:
+    shown = SystemConsole(console, s)
+    began = time.monotonic()
+    with shown.progress:
+        out = _run_system(s, kb, inv, run_dir, runs, shown)
+    shown.verdict(out.verdict, time.monotonic() - began)
+    return out
+
+
+def _target_label(t: InvTarget) -> str:
+    return str(t.target) + (f" ({t.component})" if t.component else "")
+
+
+def _run_system(s: System, kb: ProdKB, inv: Inventory, run_dir: Path, runs: list[Path],
+                shown: SystemConsole) -> SystemRun:
+    progress = shown.progress
     out = SystemRun(s)
     opts = ProbeOptions(outside=s.outside, port_offset=s.port_offset,
                         offset_from="the inventory", try_credentials=s.try_credentials)
     evidence = []
     config_attached = False
-    for t in s.targets:
+    for i, t in enumerate(s.targets, 1):
         tr = TargetRun(t)
         out.targets.append(tr)
-        log(f"{s.name}: scanning {t.target}")
+        shown.target(i, len(s.targets), _target_label(t))
         try:
+            progress("connecting")
             scanner = Scanner(t.target.host, t.target.port, sni=t.sni, timeout=s.timeout,
-                              workers=s.workers, cafile=s.cafile, scheme=t.target.scheme.name)
+                              workers=s.workers, cafile=s.cafile, scheme=t.target.scheme.name,
+                              progress=progress)
             # The configuration review goes with the first target that is reached
             tr.result = run_scan(scanner, sections_of(s, t), s.prod, opts, timeout=s.timeout,
-                                 workers=s.workers, with_config=not config_attached)
+                                 workers=s.workers, progress=progress,
+                                 with_config=not config_attached)
+            progress.done()
         except ScanError as e:
+            progress.abandon()
             tr.error = str(e)
-            log(f"{s.name}: {t.target}: {e}")
+            shown.failed(_target_label(t), str(e))
             continue
         ext = tr.result.extensions.get(NAME)
         config_attached = config_attached or (ext is not None and ext.config is not None)
@@ -175,6 +243,7 @@ def run_system(s: System, kb: ProdKB, inv: Inventory, run_dir: Path,
             tr.selection = kb.select(s.product_arg(t), t.target.port)
             annotate(tr.findings, kb.tls, tr.selection)
         if s.prod is not None:
+            s.prod.accept(tr.findings)
             evidence.append(s.prod.evidence_of(tr.result, tr.findings, tr.selection))
         tr.code = outcome(tr.result, tr.findings)
     if s.prod is not None and evidence:
@@ -229,7 +298,6 @@ def run_system(s: System, kb: ProdKB, inv: Inventory, run_dir: Path,
                 out.errors.append(f"cannot write {rel}: {e.strerror}")
                 continue
             tr.reports[fmt] = rel
-    log(f"{s.name}: {out.verdict}")
     return out
 
 
@@ -253,22 +321,30 @@ class FleetRun:
 
 
 def run_fleet(inv: Inventory, systems: list[System], kb: ProdKB, *,
-              parallel: int | None = None, log=None, now: datetime | None = None) -> FleetRun:
+              parallel: int | None = None, console: FleetConsole | None = None,
+              now: datetime | None = None) -> FleetRun:
     started = now or datetime.now(UTC)
     run_dir = inv.run_dir(started)
     run_dir.mkdir(parents=True, exist_ok=False)  # never write into an earlier run
     runs = previous_runs(inv, run_dir.name)
     fleet = FleetRun(inv, run_dir, started)
+    workers = max(1, parallel or inv.parallel)
+    if console is not None:
+        console.parallel = workers > 1 and len(systems) > 1
+        n = sum(len(s.targets) for s in systems)
+        console.say(f"prodscan fleet run {run_dir.name}: {len(systems)} system"
+                    f"{'s' if len(systems) != 1 else ''}, {n} target{'s' if n != 1 else ''}, "
+                    f"reports in {run_dir}")
 
     def one(s: System) -> SystemRun:
         try:
-            return run_system(s, kb, inv, run_dir, runs, log)
+            return run_system(s, kb, inv, run_dir, runs, console)
         except Exception as e:  # noqa: BLE001 - one system's bug must not stop the others
             failed = SystemRun(s)
             failed.errors.append(f"internal error: {type(e).__name__}: {e}")
             return failed
 
-    with ThreadPoolExecutor(max(1, parallel or inv.parallel)) as pool:
+    with ThreadPoolExecutor(workers) as pool:
         fleet.systems = list(pool.map(one, systems))
     fleet.finished = datetime.now(UTC)
     write_atomic(run_dir / "summary.json", json.dumps(summary(fleet), indent=2))
@@ -281,7 +357,8 @@ def _completion_json(comp: Completion | None) -> dict | None:
         return None
     return {"summary": comp.summary(),
             "failed": [c.check.id for c in comp.with_status(FAILED)],
-            "to_do": [c.check.id for c in comp.with_status(TO_DO)]}
+            "to_do": [c.check.id for c in comp.with_status(TO_DO)],
+            "accepted_risk": [c.check.id for c in comp.with_status(RISK_ACCEPTED)]}
 
 
 def summary(fleet: FleetRun) -> dict:
@@ -320,6 +397,8 @@ def _changes_text(ch: dict | None) -> str:
     parts = [f"{ch['fixed']} fixed", f"{ch['worse']} worse"]
     if ch["progress"] or ch["regress"]:
         parts.append(f"checks +{ch['progress']} -{ch['regress']}")
+    if ch.get("acceptance_ended"):
+        parts.append(f"{ch['acceptance_ended']} acceptance(s) ended")
     return ", ".join(parts)
 
 
@@ -327,8 +406,9 @@ def render_table(fleet: FleetRun) -> str:
     rows = [(sr.system.name, sr.verdict, _done(sr.comp),
              str(len(sr.comp.with_status(FAILED))) if sr.comp else "-",
              str(len(sr.comp.with_status(TO_DO))) if sr.comp else "-",
+             str(len(sr.comp.with_status(RISK_ACCEPTED))) if sr.comp else "-",
              _changes_text(sr.changes())) for sr in fleet.systems]
-    head = ("system", "verdict", "done", "failed", "to do", "since the previous run")
+    head = ("system", "verdict", "done", "failed", "to do", "accepted", "since the previous run")
     widths = [max(len(r[i]) for r in [head, *rows]) for i in range(len(head))]
     out = [f"prodscan fleet run {fleet.run_dir.name}: {len(fleet.systems)} system"
            f"{'s' if len(fleet.systems) != 1 else ''}, reports in {fleet.run_dir}", ""]
@@ -359,7 +439,7 @@ def render_index(fleet: FleetRun) -> str:
          f"{e(Path(fleet.inventory.path).name)} · {len(fleet.systems)} systems · "
          f"prodscan {__version__} (tlsscan {tlsscan_version})</div></header>",
          "<table><tr><th>System</th><th>Verdict</th><th>Done</th><th>Failed</th>"
-         "<th>To do</th><th>Since the previous run</th><th>Reports</th></tr>"]
+         "<th>To do</th><th>Accepted</th><th>Since the previous run</th><th>Reports</th></tr>"]
     for sr in fleet.systems:
         links = " ".join(
             f"<a href='{e(rel, quote=True)}'>{e(t.target.component or str(t.target.target))}"
@@ -371,6 +451,7 @@ def render_index(fleet: FleetRun) -> str:
                  f"<td>{e(_done(sr.comp))}</td>"
                  f"<td>{len(sr.comp.with_status(FAILED)) if sr.comp else '-'}</td>"
                  f"<td>{len(sr.comp.with_status(TO_DO)) if sr.comp else '-'}</td>"
+                 f"<td>{len(sr.comp.with_status(RISK_ACCEPTED)) if sr.comp else '-'}</td>"
                  f"<td>{e(_changes_text(sr.changes()))}</td><td>{links}"
                  + "".join(f"<br><small>{e(n)}</small>" for n in notes) + "</td></tr>")
     p.append("</table><footer>Generated by prodscan. Each system's reports hold its "
@@ -437,10 +518,3 @@ def dry_run(inv: Inventory, systems: list[System], today: date | None = None) ->
                     out.append(f"      {what}: {', '.join(items)}")
             out.append(f"    writes {', '.join(f'{t.report}.{f}' for f in inv.formats)}")
     return "\n".join(out)
-
-
-def log_to_stderr(quiet: bool):
-    if quiet:
-        return None
-    return lambda msg: print(f"  {msg}", file=sys.stderr, flush=True)
-

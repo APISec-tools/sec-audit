@@ -10,6 +10,7 @@ import os
 import re
 import socket
 import ssl
+import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -27,7 +28,6 @@ from .constants import (
     Cipher,
     Strength,
     cipher_by_code,
-    version_name,
 )
 from .hello import COMPRESSION_NULL, COMPRESSION_OFFERED, build_client_hello
 from .hsts import HstsPolicy, parse_hsts
@@ -461,7 +461,10 @@ class ScanResult:
         return self.protocols.get(TLS13, False)
 
 
-ProgressFn = Callable[[str], None]
+# progress(step, detail=""): the scan is at `step` ("cipher suites"); `detail` says how
+# far into it ("6 accepted so far"). Steps come one after the other; details of a step
+# may come from several threads, each call with the whole detail.
+ProgressFn = Callable[..., None]
 
 
 class Scanner:
@@ -483,8 +486,28 @@ class Scanner:
         self.cafile = cafile
         self.timeout = timeout
         self.workers = max(1, workers)
-        self.progress = progress or (lambda _msg: None)
+        self.progress = progress or (lambda _step, _detail="": None)
+        self._lock = threading.Lock()
+        self._step: str | None = None    # the step whose checks _tick counts
+        self._total: int | None = None
+        self._count = 0
         self.ip = self._resolve()
+
+    def _begin(self, step: str | None, total: int | None = None) -> None:
+        """Start a step whose checks run in parallel and call _tick as they finish:
+        "n of total", or "n accepted so far" without a total. None: no counted step."""
+        with self._lock:
+            self._step, self._total, self._count = step, total, 0
+        if step is not None:
+            self.progress(step, f"0 of {total}" if total else "")
+
+    def _tick(self) -> None:
+        with self._lock:
+            if self._step is None:
+                return
+            self._count += 1
+            step, total, n = self._step, self._total, self._count
+        self.progress(step, f"{n} of {total}" if total else f"{n} accepted so far")
 
     def _resolve(self) -> str:
         try:
@@ -533,12 +556,13 @@ class Scanner:
     # --- checks ---------------------------------------------------------
 
     def check_version(self, version: int) -> bool:
-        self.progress(f"protocol {version_name(version)}")
         pool = TLS13_CIPHERS if version == TLS13 else LEGACY_CIPHERS
-        return self._try(version, pool) is not None
+        try:
+            return self._try(version, pool) is not None
+        finally:
+            self._tick()
 
     def enumerate_ciphers(self, version: int) -> tuple[list[Cipher], bool | None, Cipher | None]:
-        self.progress(f"ciphers {version_name(version)}")
         remaining = list(TLS13_CIPHERS if version == TLS13 else LEGACY_CIPHERS)
         found: list[Cipher] = []
         while remaining:
@@ -547,6 +571,7 @@ class Scanner:
                 break
             chosen = cipher_by_code(hello.cipher)
             found.append(chosen)
+            self._tick()
             remaining = [c for c in remaining if c.code != hello.cipher]
         return found, *self.server_preference(version, found)
 
@@ -575,6 +600,7 @@ class Scanner:
         """TLS 1.3: offer only `code`, no key share; a supporting server sends HRR."""
         reply = self._send(TLS13, [c.code for c in TLS13_CIPHERS],
                            groups=[code], key_share_groups=[])
+        self._tick()
         return (isinstance(reply, ServerHello) and reply.version == TLS13
                 and reply.group == code)
 
@@ -761,11 +787,13 @@ class Scanner:
         versions = (TLS13, *reversed(LEGACY_VERSIONS))
 
         with ThreadPoolExecutor(self.workers) as pool:
+            self._begin("protocol versions", len(versions))
             supported = dict(zip(versions, pool.map(self.check_version, versions)))
             result.protocols = supported
 
             if "ciphers" in sections:
                 enabled = [v for v in versions if supported[v]]
+                self._begin("cipher suites")
                 for v, (found, order, pick) in zip(enabled, pool.map(self.enumerate_ciphers, enabled)):
                     result.ciphers[v] = found
                     result.server_order[v] = order
@@ -773,9 +801,10 @@ class Scanner:
                         result.weak_first_pick[v] = pick
 
             if "groups" in sections and supported.get(TLS13):
-                self.progress("key exchange groups")
                 codes = [g.code for g in GROUPS]
+                self._begin("key exchange groups", len(codes))
                 result.groups = dict(zip(codes, pool.map(self.check_group, codes)))
+            self._begin(None)
 
         if "ciphers" in sections:
             for v in sorted(result.ciphers, reverse=True):

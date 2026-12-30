@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from tlsscan.compare import Comparison
-from tlsscan.extension import HtmlContext, TextContext
+from tlsscan.extension import HtmlContext, SummaryContext
 from tlsscan.findings import Finding, Unknown
 from tlsscan.scanner import ScanResult
 
@@ -25,7 +25,7 @@ from .findings import (
     prod_unknowns,
 )
 from .prodsetup import ProdSetupResult
-from .report import CSS, STATUS_LABEL, prod_html, prod_json, prod_text
+from .report import CSS, STATUS_LABEL, prod_html, prod_json, prod_summary
 
 
 @dataclass
@@ -53,13 +53,13 @@ class ProdSetupExtension:
     def to_json(self, r: ScanResult, findings: Sequence[Finding]) -> dict | None:
         return prod_json(self, self.completion) if self.completion is not None else None
 
-    def render_text(self, r: ScanResult, ctx: TextContext) -> None:
-        if self.completion is not None:
-            prod_text(self, self.completion, ctx)
-
     def render_html(self, r: ScanResult, ctx: HtmlContext) -> None:
         if self.completion is not None:
             prod_html(self, self.completion, ctx)
+
+    def render_summary(self, r: ScanResult, ctx: SummaryContext) -> None:
+        if self.completion is not None:
+            prod_summary(self, self.completion, ctx)
 
     def compare(self, baseline: dict, cmp: Comparison) -> CheckChanges | None:
         if self.completion is None:

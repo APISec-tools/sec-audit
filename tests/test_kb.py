@@ -7,7 +7,7 @@ from pathlib import Path
 from tlsscan.constants import TLS10, TLS12, TLS13, cipher_by_code
 from tlsscan.findings import Severity, evaluate
 from tlsscan.kb import ACTIONABLE, BUILTIN_DIR, KBError, KnowledgeBase, annotate
-from tlsscan.report import render_html, render_text, to_json
+from tlsscan.report import render_html, to_json
 from tlsscan.scanner import SECTIONS, ScanResult
 
 WSO2_PRODUCTS = ("wso2-apim", "wso2-is", "wso2-integrator-ballerina")
@@ -146,10 +146,9 @@ class BuiltinKnowledgeBaseTests(unittest.TestCase):
         findings = evaluate(weak_scan())
         sel = self.kb.select("wso2-is", 9443)
         annotate(findings, self.kb, sel)
-        text = render_text(weak_scan(), findings, colour=False, sel=sel)
-        self.assertEqual(text.count("ciphers = \"TLS_AES_128_GCM_SHA256"), 1)
-        self.assertIn("HOW TO FIX ON WSO2 IDENTITY SERVER", text)
         j = to_json(weak_scan(), findings, sel)
+        self.assertEqual(sum("TLS_AES_128_GCM_SHA256" in (fx["snippet"] or "")
+                             for fx in j["product_fixes"]), 1)
         keys = [f"{fx['product']}:{fx['id']}" for fx in j["product_fixes"]]
         self.assertEqual(len(keys), len(set(keys)))
         self.assertEqual(j["target"]["product"]["id"], "wso2-is")
@@ -254,9 +253,6 @@ class LoaderTests(unittest.TestCase):
         findings = evaluate(weak_scan())
         sel = kb.select("multi", 443)
         annotate(findings, kb, sel)
-        text = render_text(weak_scan(), findings, colour=False, sel=sel)
-        self.assertIn("Sources: https://example.test/v1\n", text)
-        self.assertIn("         https://example.test/v2?a=1&b=<2>\n", text)
         html = render_html(weak_scan(), findings, sel)
         self.assertIn("Sources: <a href='https://example.test/v1'", html)
         self.assertIn("https://example.test/v2?a=1&amp;b=&lt;2&gt;</a>", html)

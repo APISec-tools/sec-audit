@@ -10,9 +10,10 @@ its `name`, before calling `findings.evaluate`. tlsscan then:
   in its `finding_inputs` is built from several sections: `--compare` judges it again
   by running its `rules` on the result with only the sections the baseline ran, so
   the rules must read only the sections in `ScanResult.sections`;
-- adds its `to_json` block to the JSON report under `name`, and its text and HTML
-  sections after the unknowns, before "How to fix". `css` is added to the HTML
-  report's style sheet. The reports' headers name the extension's `tool` (with
+- adds its `to_json` block to the JSON report under `name`, and its HTML section
+  after the unknowns, before "How to fix". Its `render_summary` adds a few lines to
+  the end-of-run summary (report.render_summary), after the findings'. `css` is
+  added to the HTML report's style sheet. The reports' headers name the extension's `tool` (with
   tlsscan's version beside it) and its `title`.
 
 tlsscan knows nothing about such tools: it imports none of them, and a scan result
@@ -35,14 +36,12 @@ Rule = Callable[["ScanResult"], "Finding | None"]
 
 
 @dataclass
-class TextContext:
-    """What a text section needs from the report it is part of."""
+class SummaryContext:
+    """What an extension's part of the end-of-run summary needs."""
     style: object                       # report.Style: bold, dim, red, orange, green, sev, on
     write: Callable[[str], None]        # add one line
     wrap: Callable[[str, str], None]    # add a paragraph, wrapped, each line indented
-    fix_numbers: Mapping[tuple[str, str], int]   # ProductFix.key() -> its "#n" in the report
-    findings: Mapping[str, Finding]     # the report's findings, by id
-    brief: bool = False
+    findings: Mapping[str, Finding]     # the run's findings, by id
 
 
 @dataclass
@@ -60,7 +59,8 @@ class ExtensionChanges(Protocol):
     def to_dict(self) -> dict:
         """Keys merged into the JSON report's `comparison` object."""
 
-    def render_text(self, ctx: TextContext) -> None: ...
+    def render_summary(self, ctx: SummaryContext) -> None:
+        """Its lines of the summary's comparison block."""
 
     def render_html(self, ctx: HtmlContext) -> None: ...
 
@@ -81,9 +81,10 @@ class Extension(Protocol):
 
     def to_json(self, r: ScanResult, findings: Sequence[Finding]) -> dict: ...
 
-    def render_text(self, r: ScanResult, ctx: TextContext) -> None: ...
-
     def render_html(self, r: ScanResult, ctx: HtmlContext) -> None: ...
+
+    def render_summary(self, r: ScanResult, ctx: SummaryContext) -> None:
+        """Its lines of the end-of-run summary: short, the full story is in the reports."""
 
     def compare(self, baseline: dict, cmp: Comparison) -> ExtensionChanges | None:
         """Its part of the comparison with an earlier JSON report (None: nothing to

@@ -65,7 +65,7 @@ class SkillSafetyTests(unittest.TestCase):
         self.assertLess(text.index("**Write `.prodscan-backup/.gitignore`"), text.index("**Copy each existing file"))
         self.assertLess(text.index("**If any file in this round is sensitive"), text.index("**Copy each existing file"))
         # a fleet is dry-run before it runs
-        self.assertLess(text.index("--inventory FLEET.toml --dry-run"), text.index("--inventory FLEET.toml --json"))
+        self.assertLess(text.index("--inventory FLEET.toml --dry-run"), text.index("--inventory FLEET.toml -q"))
 
 
 class SkillMatchesToolTests(unittest.TestCase):
@@ -84,18 +84,10 @@ class SkillMatchesToolTests(unittest.TestCase):
                     self.assertIsNotNone(kb.products[pid].component(comp))
 
     def test_statuses_match_the_tool(self):
-        from prodscan.completion import (
-            ATTESTED,
-            FAILED,
-            NOT_APPLICABLE,
-            TO_DO,
-            VERIFIED,
-            VERIFIED_ATTESTED,
-        )
+        from prodscan.completion import STATUSES
         text = (SKILL_DIR / "references" / "report-format.md").read_text(encoding="utf-8")
         row = next(line for line in text.splitlines() if line.startswith("| `status` |"))
-        self.assertEqual(set(re.findall(r"`([a-z-]+)`", row)) - {"status"},
-                         {FAILED, TO_DO, ATTESTED, VERIFIED_ATTESTED, VERIFIED, NOT_APPLICABLE})
+        self.assertEqual(set(re.findall(r"`([a-z-]+)`", row)) - {"status"}, set(STATUSES))
 
 
 if __name__ == "__main__":

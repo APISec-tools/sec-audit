@@ -11,6 +11,7 @@ import re
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import IntEnum
+from typing import TYPE_CHECKING
 
 from .constants import (
     BROKEN_SIGNATURES,
@@ -41,6 +42,9 @@ from .hello import COMPRESSION_OFFERED
 from .scanner import SECTIONS, ScanResult
 from .x509 import CertInfo, matches_hostname
 
+if TYPE_CHECKING:
+    from .accept import Acceptance
+
 
 class Severity(IntEnum):
     OK = 0       # green
@@ -66,13 +70,25 @@ class Finding:
     fix: str = ""
     # ProductFix objects from the knowledge base (see kb.annotate)
     product_fixes: list = field(default_factory=list)
+    # The accepted risk that covers this finding: it keeps its severity but no longer
+    # counts toward the verdict (see accept.apply_acceptances)
+    accepted: Acceptance | None = None
+    # Why an acceptance of this finding does not cover it (expired, worse, green now)
+    acceptance_note: str = ""
 
     def to_dict(self) -> dict:
         d = asdict(self)
         d.pop("product_fixes")  # rendered by report.to_json
         d["severity"] = self.severity.colour
         d["severity_label"] = self.severity.label
+        d["accepted"] = self.accepted.to_dict() if self.accepted is not None else None
+        d["acceptance_note"] = self.acceptance_note or None
         return d
+
+    @property
+    def counts(self) -> bool:
+        """Whether it counts toward the verdict: red or orange, and not accepted."""
+        return self.severity > Severity.OK and self.accepted is None
 
 
 def _ciphers_where(result: ScanResult, pred, versions=None) -> list[tuple[int, Cipher]]:
@@ -1227,4 +1243,5 @@ def evaluate(result: ScanResult) -> list[Finding]:
 
 
 def verdict(findings: list[Finding]) -> Severity:
-    return max((f.severity for f in findings), default=Severity.OK)
+    """The worst severity of the findings, leaving out the accepted risks."""
+    return max((f.severity for f in findings if f.accepted is None), default=Severity.OK)

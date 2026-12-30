@@ -8,7 +8,7 @@ from tests.test_findings import STRONG12, TLS13_SUITES, make
 from tlsscan.compare import compare
 from tlsscan.constants import TLS12, TLS13
 from tlsscan.findings import CERT_FINDING_IDS, Severity, evaluate, unknowns, verdict
-from tlsscan.report import render_html, render_text, to_json
+from tlsscan.report import render_html, render_summary, to_json
 from tlsscan.scanner import CertCheck, trust_from_verify_error
 from tlsscan.x509 import parse_certificate
 
@@ -277,7 +277,7 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertNotIn("--cafile", u[0].detail)
         self.assertEqual(len(cert_findings(r)), 5)
         self.assertTrue(to_json(r, evaluate(r))["certificate"]["client_cert_required"])
-        self.assertIn("Client cert", render_text(r, evaluate(r), colour=False))
+        self.assertIn("Client cert", render_html(r, evaluate(r)))
 
 
 class SecondReviewRegressionTests(unittest.TestCase):
@@ -352,7 +352,7 @@ class SecondReviewRegressionTests(unittest.TestCase):
                          [("cert-trust", None, "red")])
         self.assertEqual(cmp.to_dict()["new_checks"][0]["id"], "cert-trust")
         r = scan(trusted=False, verify_code=18, verify_message="self-signed certificate")
-        text = render_text(r, evaluate(r), colour=False, brief=True, cmp=cmp)
+        text = render_summary(r, evaluate(r), colour=False, cmp=cmp)
         self.assertIn("new check", text)
         self.assertIn("not checked → red", text)
         self.assertIn("not checked", render_html(r, evaluate(r), cmp=cmp))
@@ -411,18 +411,6 @@ class ThirdReviewRegressionTests(unittest.TestCase):
                 self.assertNotIn("--cafile", u[0].detail)
                 self.assertNotIn("SSL_CERT_FILE", u[0].detail)
 
-    def test_certificate_rows_line_up_in_text(self):
-        r = scan(trusted=None, client_cert_required=True,
-                 trust_error="the server asks for a client certificate")
-        text = render_text(r, evaluate(r), colour=False)
-        block = text.split("CERTIFICATE\n", 1)[1].split("\n\n", 1)[0].splitlines()
-        columns = {}
-        for label in ("Subject", "Alt names", "Key", "Trust", "Client cert"):
-            line = next(x for x in block if x.startswith("  " + label + " "))
-            after = line[2 + len(label):]
-            columns[label] = 2 + len(label) + len(after) - len(after.lstrip())
-        self.assertEqual(len(set(columns.values())), 1, columns)
-
 
 class RsaExponentRuleTests(unittest.TestCase):
     def key(self, exponent, bits=2048):
@@ -464,7 +452,7 @@ class RsaExponentRuleTests(unittest.TestCase):
         r, _ = self.key(65537)
         findings = evaluate(r)
         self.assertEqual(to_json(r, findings)["certificate"]["key_exponent"], 65537)
-        self.assertIn("RSA 2048 bits, exponent 65537", render_text(r, findings, colour=False))
+        self.assertIn("RSA 2048 bits, exponent 65537", render_html(r, findings))
         r, _ = self.key(1 << 20000)
         self.assertIsNone(to_json(r, evaluate(r))["certificate"]["key_exponent"])
         json.dumps(to_json(r, evaluate(r)))
@@ -530,12 +518,11 @@ class IntermediateCertificateTests(unittest.TestCase):
                  chain_notes=[("an intermediate certificate could not be read (truncated), "
                               "so it was not checked")])
         findings = evaluate(r)
-        text = render_text(r, findings, colour=False)
-        self.assertIn("CN=Test Intermediate CA  (RSA 2048 bits, sha1WithRSAEncryption)", text)
-        self.assertIn("could not be read", text)
         j = to_json(r, findings)["certificate"]
+        self.assertEqual(j["intermediates"][0]["subject"], "CN=Test Intermediate CA")
         self.assertEqual(j["intermediates"][0]["signature_algorithm"], "sha1WithRSAEncryption")
         self.assertEqual(len(j["chain_notes"]), 1)
+        self.assertIn("could not be read", j["chain_notes"][0])
         self.assertIn("Test Intermediate CA", render_html(r, findings))
 
 
@@ -543,24 +530,22 @@ class CertificateRenderTests(unittest.TestCase):
     def test_details_in_every_renderer(self):
         r = scan()
         findings = evaluate(r)
-        text = render_text(r, findings, colour=False)
-        self.assertIn("CERTIFICATE", text)
-        self.assertIn("EC prime256v1 (256 bits)", text)
-        self.assertIn("trusted (system CA store)", text)
         page = render_html(r, findings)
+        self.assertIn("EC prime256v1 (256 bits)", page)
         self.assertIn("<h4>Certificate</h4>", page)
         j = to_json(r, findings)["certificate"]
         self.assertEqual(j["hostname_match"], "san")
         self.assertEqual(j["days_left"], 60)
         self.assertEqual((j["key_type"], j["curve"]), ("EC", "prime256v1"))
         self.assertEqual(j["trust"]["trusted"], True)
+        self.assertEqual(j["trust"]["store"], "system CA store")
         self.assertIsNone(to_json(make({TLS12}), [])["certificate"])
 
-    def test_many_alt_names_are_capped_in_text(self):
+    def test_many_alt_names_are_capped_in_html(self):
         r = scan(info=replace(good(scan().started),
                               san_dns=[f"h{i}.example.test" for i in range(25)]))
-        text = render_text(r, evaluate(r), colour=False)
-        self.assertIn("… and 15 more", text)
+        self.assertIn("… and 15 more", render_html(r, evaluate(r)))
+        self.assertEqual(len(to_json(r, evaluate(r))["certificate"]["san_dns"]), 25)  # all
 
     def test_hostile_certificate_names_stay_harmless(self):
         der = b.certificate(cn="<script>alert(1)</script>\x1b]0;owned\x07",
@@ -568,7 +553,7 @@ class CertificateRenderTests(unittest.TestCase):
         r = scan(info=parse_certificate(der), trusted=False, verify_code=18,
                  verify_message="self-signed certificate")
         findings = evaluate(r)
-        for out in (render_text(r, findings, colour=False),
+        for out in (render_summary(r, findings, colour=False),
                     json.dumps(to_json(r, findings), ensure_ascii=False)):
             bad = [c for c in out if not c.isprintable() and c not in "\n"]
             self.assertEqual(bad, [], repr(sorted(set(bad))))
@@ -750,7 +735,6 @@ class SixthReviewRegressionTests(unittest.TestCase):
         self.assertEqual(cert_findings(r)["cert-key"].severity, Severity.OK)
         anchor = to_json(r, evaluate(r))["certificate"]["trust_anchor"]
         self.assertEqual((anchor["subject"], anchor["key_bits"]), ("CN=Good Root", 2048))
-        self.assertIn("Trust anchor", render_text(r, evaluate(r), colour=False))
         self.assertIsNone(to_json(scan(), evaluate(scan()))["certificate"]["trust_anchor"])
 
     # 3. A real fix of the server's own certificate on an unverified chain.

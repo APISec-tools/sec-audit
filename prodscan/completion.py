@@ -5,43 +5,64 @@ Three things decide it: the findings of this scan and of earlier reports of the
 same host's other components (--with), and what the user attests for the parts no
 tool can see (--attest). A measurement always beats an attestation: a check attested
 done whose findings are red or orange is failed, and the report says so.
+
+The same file records accepted risks, which expire (tlsscan.accept): a red or
+orange finding accepted in its [findings.<id>] table, and the part of a check that
+is still to do, with status "accepted-risk" in its [checks.<id>] table. A check whose
+red and orange findings are all accepted, or whose open part is, has the status
+"accepted-risk": not done, not failed. An acceptance of a check never covers a red or
+orange finding: accept the finding itself, which is also what the exit code counts.
 """
 
 from __future__ import annotations
 
 import difflib
-import tomllib
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, timedelta
 from pathlib import Path
 
-from tlsscan.findings import FINDING_SECTIONS, Finding, Severity
+from tlsscan.accept import (
+    MAX_REASON,
+    MAX_TICKET,
+    Acceptance,
+    apply_acceptances,
+    is_date,
+    parse_acceptances,
+    read_toml,
+    term_error,
+)
+from tlsscan.findings import FINDING_IDS, FINDING_SECTIONS, Finding, Severity
 from tlsscan.text import clean_server_text
 
-from .findings import PROD_FINDING_SECTIONS
+from .findings import PROD_FINDING_IDS, PROD_FINDING_SECTIONS
 from .kb import PROD_SECTIONS, ProdCheck, Product
 
 # Check statuses, worst first
 FAILED = "failed"
 TO_DO = "to-do"
+RISK_ACCEPTED = "accepted-risk"
 ATTESTED = "attested"
 VERIFIED_ATTESTED = "verified-attested"
 VERIFIED = "verified"
 NOT_APPLICABLE = "not-applicable"
-STATUSES = (FAILED, TO_DO, ATTESTED, VERIFIED_ATTESTED, VERIFIED, NOT_APPLICABLE)
+STATUSES = (FAILED, TO_DO, RISK_ACCEPTED, ATTESTED, VERIFIED_ATTESTED, VERIFIED,
+            NOT_APPLICABLE)
 DONE = (VERIFIED, VERIFIED_ATTESTED, ATTESTED)
 
 # What a user may attest
 ATTEST_DONE = "done"
 ATTEST_NOT_APPLICABLE = "not-applicable"
 ATTEST_NOT_DONE = "not-done"
-ATTEST_STATUSES = (ATTEST_DONE, ATTEST_NOT_APPLICABLE, ATTEST_NOT_DONE)
+ATTEST_ACCEPTED_RISK = "accepted-risk"
+ATTEST_STATUSES = (ATTEST_DONE, ATTEST_NOT_APPLICABLE, ATTEST_NOT_DONE, ATTEST_ACCEPTED_RISK)
 
-_ENTRY_KEYS = {"status", "by", "date", "note"}
-_TOP_KEYS = {"product", "checks"}
+_ACCEPT_ONLY_KEYS = {"expires", "reason", "ticket"}
+_ENTRY_KEYS = {"status", "by", "date", "note"} | _ACCEPT_ONLY_KEYS
+_TOP_KEYS = {"product", "checks", "findings"}
 MAX_NOTE = 500
-MAX_FILE_SIZE = 1024 * 1024
+# Every finding id an attestation file may accept: tlsscan's and prodscan's
+ACCEPTABLE_FINDINGS = frozenset(FINDING_IDS | set(PROD_FINDING_IDS))
 
 _COLOUR = {"green": Severity.OK, "orange": Severity.COULD, "red": Severity.MUST}
 
@@ -70,10 +91,20 @@ class EvidenceError(Exception):
 @dataclass(frozen=True)
 class Attestation:
     check: str
-    status: str             # done | not-applicable | not-done
+    status: str             # done | not-applicable | not-done | accepted-risk
     by: str = ""            # cleaned
     date: date | None = None
     note: str = ""          # cleaned, at most MAX_NOTE characters
+    # accepted-risk only: the last day it holds, why, and the risk register's entry
+    expires: date | None = None
+    reason: str = ""        # cleaned, at most MAX_REASON characters
+    ticket: str = ""        # cleaned
+
+    def describe(self) -> str:
+        """For an accepted risk: "risk accepted by X on D, until E: reason (ticket)"."""
+        ticket = f" ({self.ticket})" if self.ticket else ""
+        return (f"risk accepted by {self.by} on {_iso(self.date)}, until {_iso(self.expires)}: "
+                f"{self.reason}{ticket}")
 
 
 @dataclass
@@ -81,6 +112,16 @@ class Attestations:
     path: str
     entries: dict[str, Attestation] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)   # lines ignored, stale dates
+    findings: dict[str, Acceptance] = field(default_factory=dict)  # accepted risks
+    today: date = field(default_factory=date.today)  # the day expiries are judged on
+
+    def accept(self, findings: Iterable[Finding]) -> None:
+        """Mark this scan's findings that the file's [findings.<id>] tables accept."""
+        apply_acceptances(findings, self.findings, self.today)
+
+
+def _iso(d: date | None) -> str:
+    return d.isoformat() if d is not None else "?"
 
 
 # Evidence.label of the scan being reported
@@ -114,6 +155,11 @@ class CheckStatus:
     measured: list[Measurement] = field(default_factory=list)
     attestation: Attestation | None = None
     conflict: str = ""              # attested done, measured otherwise
+    # The accepted risks that cover its red and orange findings, by finding id
+    acceptances: dict[str, Acceptance] = field(default_factory=dict)
+    # Why an acceptance of the check or of its findings no longer covers it (expired,
+    # or a finding worse than the severity accepted); only when failed or to do
+    acceptance_ended: str = ""
 
 
 @dataclass
@@ -153,22 +199,14 @@ def load_attestations(path: str | Path, checks: Iterable[ProdCheck], product_id:
     problem is listed in one AttestationError."""
     p = Path(path)
     by_id = {c.id: c for c in checks}
-    try:
-        if p.stat().st_size > MAX_FILE_SIZE:
-            raise AttestationError(f"{p}: larger than 1 MiB, not an attestation file")
-        with p.open("rb") as f:
-            doc = tomllib.load(f)
-    except OSError as e:
-        raise AttestationError(f"cannot read {p}: {e.strerror}") from e
-    except tomllib.TOMLDecodeError as e:
-        raise AttestationError(f"{p} is not valid TOML: {e}") from e
-    except UnicodeDecodeError as e:
-        raise AttestationError(f"{p} is not UTF-8 text (byte {e.start})") from e
+    doc = read_toml(p, "an attestation file", AttestationError)
 
     errors: list[str] = []
-    out = Attestations(str(p))
+    today = today or date.today()
+    out = Attestations(str(p), today=today)
     for key in sorted(set(doc) - _TOP_KEYS):
-        errors.append(f"unknown key '{clean_server_text(key)}' (expected product and [checks.<id>])")
+        errors.append(f"unknown key '{clean_server_text(key)}' (expected product, "
+                      "[checks.<id>] and [findings.<id>])")
     if "product" in doc and doc["product"] != product_id:
         errors.append(f"the file is for product '{clean_server_text(str(doc['product']))}', "
                       f"this report is for '{product_id}'")
@@ -176,7 +214,9 @@ def load_attestations(path: str | Path, checks: Iterable[ProdCheck], product_id:
     if not isinstance(entries, dict):
         errors.append("'checks' must be a table of [checks.<id>] entries")
         entries = {}
-    today = today or date.today()
+    if "findings" in doc:
+        out.findings = parse_acceptances(doc["findings"], ACCEPTABLE_FINDINGS, errors, out.notes,
+                                         today=today)
     for cid, entry in entries.items():
         where = f"[checks.{clean_server_text(cid)}]"
         check = by_id.get(cid)
@@ -198,9 +238,18 @@ def load_attestations(path: str | Path, checks: Iterable[ProdCheck], product_id:
         if not isinstance(by, str) or not isinstance(note, str):
             errors.append(f"{where}: 'by' and 'note' must be text")
             continue
-        if when is not None and (not isinstance(when, date) or isinstance(when, datetime)):
+        if when is not None and not is_date(when):
             errors.append(f"{where}: 'date' must be a date, written without quotes "
                           "(date = 2026-12-20)")
+            continue
+        accept = {}
+        if status == ATTEST_ACCEPTED_RISK:
+            accept = _accepted_check(entry, where, errors)
+            if accept is None:
+                continue
+        elif set(entry) & _ACCEPT_ONLY_KEYS:
+            errors.append(f"{where}: {', '.join(sorted(set(entry) & _ACCEPT_ONLY_KEYS))}: only "
+                          "with status = \"accepted-risk\"")
             continue
         if status != ATTEST_NOT_DONE and (not by.strip() or when is None):
             errors.append(f"{where}: a check attested {status} needs 'by' (who checked) and "
@@ -210,7 +259,7 @@ def load_attestations(path: str | Path, checks: Iterable[ProdCheck], product_id:
             errors.append(f"{where}: this check applies to every deployment; it cannot be "
                           "attested not-applicable")
             continue
-        if not check.manual and status != ATTEST_NOT_APPLICABLE:
+        if not check.manual and status not in (ATTEST_NOT_APPLICABLE, ATTEST_ACCEPTED_RISK):
             out.notes.append(f"{where} ignored: this check is measured, not attested")
             continue
         if when is not None and when > today:
@@ -219,10 +268,39 @@ def load_attestations(path: str | Path, checks: Iterable[ProdCheck], product_id:
             out.notes.append(f"{where}: attested {(today - when).days} days ago, more than "
                              f"{max_age_days}: check it again")
         out.entries[cid] = Attestation(cid, status, clean_server_text(by.strip()), when,
-                                       clean_server_text(note.strip(), MAX_NOTE))
+                                       clean_server_text(note.strip(), MAX_NOTE), **accept)
     if errors:
         raise AttestationError(f"{p}:\n  " + "\n  ".join(errors))
     return out
+
+
+def _accepted_check(entry: dict, where: str, errors: list[str]) -> dict | None:
+    """The accepted-risk part of a [checks.<id>] table (expires, reason, ticket), or
+    None after adding its problems to `errors`."""
+    problems = []
+    missing = [k for k in ("by", "date", "expires", "reason") if k not in entry]
+    if missing:
+        problems.append("a check attested accepted-risk needs " + ", ".join(missing)
+                        + " (who accepted the risk, when, until when and why)")
+    reason, ticket = entry.get("reason", ""), entry.get("ticket", "")
+    if not isinstance(reason, str) or not isinstance(ticket, str):
+        problems.append("'reason' and 'ticket' must be text")
+    elif "reason" in entry and not reason.strip():
+        problems.append("'reason' must not be empty")
+    if "by" in entry and isinstance(entry["by"], str) and not entry["by"].strip():
+        problems.append("'by' must not be empty")
+    expires = entry.get("expires")
+    if "expires" in entry and not is_date(expires):
+        problems.append("'expires' must be a date, written without quotes (expires = 2027-06-30)")
+    elif "expires" in entry and is_date(entry.get("date")):
+        problem = term_error(entry["date"], expires)
+        if problem:
+            problems.append(problem)
+    if problems:
+        errors += [f"{where}: {x}" for x in problems]
+        return None
+    return {"expires": expires, "reason": clean_server_text(reason.strip(), MAX_REASON),
+            "ticket": clean_server_text(ticket.strip(), MAX_TICKET)}
 
 
 def _comment(text: str) -> list[str]:
@@ -240,6 +318,19 @@ def attestation_template(product: Product, checks: Iterable[ProdCheck], today: d
         "# when (date, without quotes). Never write a password, key or token here.",
         "# Pass the file with --attest. A check that prodscan measures cannot be attested:",
         "# its status comes from the scan.",
+        "#",
+        "# To accept a risk rather than fix it, set status = \"accepted-risk\" and add",
+        "# expires (at most a year after date) and reason; ticket (your risk register's",
+        "# entry) is optional. That covers what the check still has to do. A red or orange",
+        "# finding, which is what the exit code counts, is accepted in a table of its own:",
+        "#",
+        '# [findings."prod-plain-http"]',
+        '# severity = "red"      # the worst severity accepted: orange or red',
+        '# by = ""',
+        f"# date = {today.isoformat()}",
+        f"# expires = {(today + timedelta(days=180)).isoformat()}",
+        '# reason = ""',
+        '# ticket = ""',
         "",
         f'product = "{product.id}"',
     ]
@@ -342,23 +433,56 @@ def _measure(check: ProdCheck, evidence: list[Evidence]) -> list[Measurement]:
     return out
 
 
+def _acceptance_ended(m: Measurement, acc: Acceptance, today: date) -> str:
+    if acc.expired(today):
+        return f"the acceptance of {m.finding} by {acc.by} expired on {acc.expires.isoformat()}"
+    return (f"{m.finding} is {m.severity.colour}, worse than the {acc.severity.colour} "
+            f"accepted by {acc.by} on {acc.date.isoformat()}")
+
+
 def check_status(check: ProdCheck, evidence: list[Evidence], att: Attestation | None,
-                 component_hint: Callable[[str], str] | None = None) -> CheckStatus:
+                 component_hint: Callable[[str], str] | None = None,
+                 accepted: Mapping[str, Acceptance] | None = None,
+                 today: date | None = None) -> CheckStatus:
+    """Where `check` stands, given the scans, its attestation and the accepted risks
+    of the findings (`accepted`, judged on `today`)."""
+    accepted = accepted or {}
+    today = today or date.today()
     measured = _measure(check, evidence)
     out = CheckStatus(check, TO_DO, measured=measured, attestation=att)
     bad = [m for m in measured if m.severity is not None and m.severity > Severity.OK]
+    out.acceptances = {m.finding: accepted[m.finding] for m in bad if m.finding in accepted
+                       and accepted[m.finding].covers(m.severity, today)}
+    open_bad = [m for m in bad if m.finding not in out.acceptances]
+    ended = [_acceptance_ended(m, accepted[m.finding], today) for m in open_bad
+             if m.finding in accepted]
+    risk = att is not None and att.status == ATTEST_ACCEPTED_RISK
+    if risk and att.expires < today:
+        ended.append(f"the risk acceptance of the check by {att.by} expired on "
+                     f"{att.expires.isoformat()}")
+        risk = False
     missing = [m for m in measured if m.severity is None]
     done = att is not None and att.status == ATTEST_DONE
     relevant = [e for e in evidence if check.component is None or e.component == check.component]
     measured_na = bool(measured) and not missing and all(
         any(m.finding in e.not_applicable for e in relevant) for m in measured)
 
-    if bad:
+    if open_bad:
         out.status = FAILED
-        out.reason = ", ".join(f"{m.finding} is {m.severity.colour} ({m.source})" for m in bad)
+        out.reason = ", ".join(f"{m.finding} is {m.severity.colour} ({m.source})"
+                               for m in open_bad)
         if done:
             out.conflict = (f"attested done by {att.by} on {att.date}, but {out.reason}: the "
                             "measurement wins")
+        elif risk:
+            fids = ", ".join(f"[findings.{m.finding}]" for m in open_bad)
+            out.conflict = (f"{att.describe()}; but {out.reason}: the acceptance of a check "
+                            "covers only what is not measured. To accept a measured risk, "
+                            f"accept the finding itself ({fids} of the attestation file)")
+    elif bad:  # every red or orange finding is an accepted risk
+        out.status = RISK_ACCEPTED
+        out.reason = "; ".join(f"{m.finding} is {m.severity.colour} ({m.source}), "
+                               + out.acceptances[m.finding].describe() for m in bad)
     elif measured_na:
         out.status, out.reason = NOT_APPLICABLE, "the scan shows it does not apply"
     elif att is not None and att.status == ATTEST_NOT_APPLICABLE:
@@ -397,10 +521,21 @@ def check_status(check: ProdCheck, evidence: list[Evidence], att: Attestation | 
             if check.manual and not done:
                 parts.append("the manual part is " + _not_attested(att))
             out.reason = "; ".join(parts)
+    if out.status == TO_DO and risk:
+        # The acceptance covers the manual part: what is left is what was not measured
+        covered = {"the manual part is " + _not_attested(att), "measured green"}
+        left = "; ".join(x for x in out.reason.split("; ") if x not in covered)
+        out.status = RISK_ACCEPTED
+        out.reason = att.describe() + (f"; {left}" if left else "")
+    if out.status in (FAILED, TO_DO) and ended:
+        out.acceptance_ended = "; ".join(ended)
+        out.reason = "; ".join(x for x in (out.reason, out.acceptance_ended) if x)
     return out
 
 
 def _not_attested(att: Attestation | None) -> str:
+    if att is not None and att.status == ATTEST_ACCEPTED_RISK:
+        return "not attested done"
     if att is not None and att.status == ATTEST_NOT_DONE:
         who = f" by {att.by}" if att.by else ""
         return f"attested not done{who}" + (f" on {att.date}" if att.date else "")
@@ -410,6 +545,8 @@ def _not_attested(att: Attestation | None) -> str:
 def completion(product: Product, checks: list[ProdCheck], guidelines: list[str],
                evidence: list[Evidence], attestations: Attestations | None = None) -> Completion:
     att = attestations.entries if attestations else {}
+    accepted = attestations.findings if attestations else {}
+    today = attestations.today if attestations else date.today()
 
     def component_hint(cid: str) -> str:
         comp = product.component(cid)
@@ -418,6 +555,7 @@ def completion(product: Product, checks: list[ProdCheck], guidelines: list[str],
         return (f"scan the {name} ({ports}, plus any offset) with --product {product.id}:{cid} "
                 "--json, and pass that report with --with")
 
-    rows = [check_status(c, evidence, att.get(c.id), component_hint) for c in checks]
+    rows = [check_status(c, evidence, att.get(c.id), component_hint, accepted, today)
+            for c in checks]
     notes = list(attestations.notes) if attestations else []
     return Completion(product.id, product.name, product.reviewed, list(guidelines), rows, notes)

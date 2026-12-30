@@ -5,13 +5,15 @@ and a dry run that sends nothing."""
 import contextlib
 import io
 import json
+import re
+import shutil
 import unittest
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from unittest import mock
 
 from tests.prod.test_configreview import APIM_HARDENED, APIM_SHIPPED
 from tests.prod.test_inventory import Dir, load, no_network
-from tests.prod.test_prod_cli import probes
+from tests.prod.test_prod_cli import acceptances, probes
 from prodscan import bulk
 from prodscan.cli import EXIT_ERROR, EXIT_MUST, EXIT_OK, main
 from tlsscan.constants import TLS12
@@ -136,6 +138,38 @@ class FleetTests(unittest.TestCase):
         change = {c["id"]: c for c in report["comparison"]["prod_checks"]}["os-user"]
         self.assertEqual((change["before"], change["after"]), ("to-do", "attested"))
 
+    def test_accepted_risks_of_a_system(self):
+        """The system's attestation file accepts every red and orange finding of its
+        targets: the system passes; once the acceptances expire, it fails again and the
+        comparison says why."""
+        first, _ = self.run_fleet(T0, self.inv.systems[:1])
+        bad = {f["id"] for n in ("apim-management", "apim-gateway")
+               for f in json.loads((first.run_dir / f"{n}.json").read_text())["findings"]
+               if f["severity"] != "green"}
+        today = date.today()
+        self.d.write("attest.toml", acceptances(sorted(bad)))
+        self.inv = load_inventory(self.d.path / "fleet.toml", KB)
+        second, _ = self.run_fleet(T0 + timedelta(hours=1), self.inv.systems[:1])
+        self.assertEqual(second.code, EXIT_OK)
+        summary = json.loads((second.run_dir / "summary.json").read_text())
+        accepted = summary["systems"][0]["completion"]["accepted_risk"]
+        self.assertIn("admin-credentials", accepted)
+        self.assertIn("accepted", bulk.render_table(second))
+
+        self.d.write("attest.toml", acceptances(sorted(bad), given=today - timedelta(days=60),
+                                                expires=today - timedelta(days=1)))
+        self.inv = load_inventory(self.d.path / "fleet.toml", KB)
+        third, _ = self.run_fleet(T0 + timedelta(hours=2), self.inv.systems[:1])
+        self.assertEqual(third.code, EXIT_MUST)
+        apim = third.systems[0]
+        self.assertGreaterEqual(apim.changes()["acceptance_ended"], 1)
+        report = json.loads((third.run_dir / "apim-management.json").read_text())
+        change = {c["id"]: c for c in report["comparison"]["prod_checks"]}["admin-credentials"]
+        self.assertEqual(change["kind"], "acceptance-ended")
+        self.assertIn("expired", change["note"])
+        ended = {c["id"] for c in report["comparison"]["no_longer_accepted"]}
+        self.assertIn("prod-default-credentials", ended)
+
     def test_a_system_judges_its_check_changes_with_every_target(self):
         """The completion is the system's: new evidence on the first target (the
         review, which the first run did not have) does not hide that the plain-HTTP
@@ -221,6 +255,45 @@ targets = ["https://a.test:9443", "https://b.test:9443"]
         self.assertEqual(kinds["secure-vault"], "regress")
         self.assertGreaterEqual(second.systems[0].changes()["regress"], 1)
 
+    def shown(self, *, quiet=False, parallel=1):
+        out = io.StringIO()
+        with fake_network():
+            bulk.run_fleet(self.inv, self.inv.systems, KB, parallel=parallel, now=T0,
+                           console=bulk.FleetConsole(out, quiet=quiet))
+        return out.getvalue().splitlines()
+
+    def test_the_console_shows_each_target_its_steps_and_each_verdict(self):
+        lines = self.shown()
+        self.assertRegex(lines[0], r"^prodscan fleet run 2026-12-26T150000Z: 2 systems, "
+                                   r"3 targets, reports in .*2026-12-26T150000Z$")
+        self.assertEqual(lines[1], "apim [1/2] https://apim.test:9443 (management)")
+        self.assertRegex(lines[2], r"^  done connecting +\d\.\d s$")
+        self.assertEqual(lines[3], "apim [2/2] https://apim.test:8243 (gateway)")
+        self.assertRegex(lines[5], r"^apim: red in \d\.\d s$")
+        self.assertEqual(lines[6], "down [1/1] https://down.test:443")
+        self.assertIn("down: https://down.test:443: ", lines[7])
+        self.assertRegex(lines[8], r"^down: error in \d\.\d s$")
+
+    def test_quiet_shows_one_line_per_target_and_the_verdicts(self):
+        lines = self.shown(quiet=True)
+        self.assertEqual([re.sub(r"\d\.\d s", "T", line) for line in lines],
+                         ["apim: testing https://apim.test:9443 (management)",
+                          "apim: testing https://apim.test:8243 (gateway)",
+                          "apim: red in T",
+                          "down: testing https://down.test:443",
+                          lines[4],
+                          "down: error in T"])
+        self.assertIn("refused", lines[4])
+
+    def test_systems_in_parallel_prefix_every_line(self):
+        lines = self.shown(parallel=2)
+        for line in lines[1:]:
+            self.assertRegex(line, r"^(apim|down): ")
+        apim = [line for line in lines if line.startswith("apim: ")]
+        self.assertEqual(apim[0], "apim: [1/2] https://apim.test:9443 (management)")
+        self.assertRegex(apim[1], r"^apim:   done connecting")
+        self.assertRegex(apim[-1], r"^apim: red in ")
+
     def test_a_run_directory_is_never_reused(self):
         self.run_fleet(T0, self.inv.systems[:1])
         with self.assertRaises(FileExistsError):
@@ -254,7 +327,8 @@ class CliTests(unittest.TestCase):
 
     def test_single_run_options_are_refused(self):
         for extra in (["https://a.test"], ["--tests", "pqc"], ["--product", "wso2-is"],
-                      ["--timeout", "2"]):
+                      ["--timeout", "2"], ["--json"], ["--json", "-"], ["--html", "r.html"],
+                      ["--compare", "r.json"]):
             with self.subTest(extra):
                 code, _, err = self.cli("--inventory", self.path, *extra)
                 self.assertEqual(code, EXIT_ERROR)
@@ -273,6 +347,27 @@ class CliTests(unittest.TestCase):
             code, out, _ = self.cli("--inventory", self.path, "--dry-run")
         self.assertEqual(code, EXIT_OK)
         self.assertIn("https://a.test:443", out)
+
+    def test_fleet_run_prints_its_progress_then_the_table(self):
+        for quiet in (False, True):
+            with self.subTest(quiet=quiet):
+                with fake_network():
+                    code, out, err = self.cli("--inventory", self.path, "--no-color",
+                                              *(["-q"] if quiet else []))
+                self.assertEqual(code, EXIT_MUST, err)  # the shipped defaults
+                lines = out.splitlines()
+                if quiet:
+                    self.assertEqual(lines[0], "a: testing https://a.test:443")
+                    self.assertRegex(lines[1], r"^a: \w+ in ")
+                else:
+                    self.assertTrue(lines[0].startswith("prodscan fleet run "))
+                    self.assertIn("a [1/1] https://a.test:443", lines)
+                self.assertIn("exit ", out.rsplit("\n\n", 1)[-1])  # the table comes last
+                self.assertEqual(err, "")
+                runs = list((self.d.path / "reports").iterdir())
+                self.assertEqual(len(runs), 1)
+                self.assertTrue((runs[0] / "summary.json").exists())
+                shutil.rmtree(self.d.path / "reports")  # the next run, in the same second
 
     def test_bad_inventory_exits_3(self):
         bad = str(self.d.write("bad.toml", '[[systems]]\nname = "a"\n'))

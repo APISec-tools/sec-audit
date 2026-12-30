@@ -17,6 +17,12 @@ baseline had flagged is gone: it is listed as fixed (or improved), and the rest 
 new check. An extension's finding built from several sections (its finding_inputs,
 such as a network probe merged with a configuration review) is judged the same way.
 
+Accepted risks (accept.py) are compared apart from the colours, which they do not
+change: a red or orange finding that is accepted now and was not in the baseline is
+"accepted", and one that the baseline had accepted and that counts again (its
+acceptance expired, was removed, or no longer covers its severity) is "acceptance
+ended".
+
 The extensions' parts of the comparison are made last, with the findings' part.
 """
 
@@ -55,9 +61,11 @@ class Change:
     title: str
     before: str | None  # colour in the baseline, None if absent there
     after: str | None   # colour now, None if not evaluated now
+    note: str = ""      # why an acceptance ended
 
     def to_dict(self) -> dict:
-        return {"id": self.id, "title": self.title, "before": self.before, "after": self.after}
+        return {"id": self.id, "title": self.title, "before": self.before, "after": self.after} \
+            | ({"note": self.note} if self.note else {})
 
 
 @dataclass
@@ -73,13 +81,18 @@ class Comparison:
     # red/orange now, from a check the baseline did not run (its test was not
     # selected, the tlsscan that wrote it did not have it, or it had no result)
     new_checks: list[Change] = field(default_factory=list)
+    # red/orange findings accepted now but not in the baseline, and those that the
+    # baseline had accepted and that count again
+    accepted: list[Change] = field(default_factory=list)
+    no_longer_accepted: list[Change] = field(default_factory=list)
     # The extensions' parts of the comparison (see extension.py), by extension name
     extensions: dict[str, ExtensionChanges] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         out = {"baseline": self.baseline, "baseline_scanned": self.baseline_scanned,
                "warnings": self.warnings}
-        for name in ("fixed", "improved", "unchanged", "worse", "not_rechecked", "new_checks"):
+        for name in ("fixed", "improved", "unchanged", "worse", "not_rechecked", "new_checks",
+                     "accepted", "no_longer_accepted"):
             out[name] = [c.to_dict() for c in getattr(self, name)]
         for changes in self.extensions.values():
             out.update(changes.to_dict())
@@ -176,6 +189,7 @@ def compare(baseline: dict, path: str | Path, r: ScanResult,
                 was_checked = checked(fid, whole=False) \
                     and not _seen_only_now(fid, baseline, r, "green")
             (cmp.worse if was_checked else cmp.new_checks).append(change)
+    _compare_acceptances(cmp, before, findings)
     # The extensions' parts come last: they may need to know which findings got
     # worse and which are new checks.
     for name, ext in r.extensions.items():
@@ -183,6 +197,23 @@ def compare(baseline: dict, path: str | Path, r: ScanResult,
         if changes is not None:
             cmp.extensions[name] = changes
     return cmp
+
+
+def _compare_acceptances(cmp: Comparison, before: dict[str, dict],
+                         findings: list[Finding]) -> None:
+    """The red and orange findings whose acceptance began or ended since the baseline."""
+    for f in findings:
+        if f.severity == Severity.OK:
+            continue
+        old = before.get(f.id)
+        was = isinstance(old, dict) and isinstance(old.get("accepted"), dict)
+        if f.accepted is not None and not was:
+            cmp.accepted.append(Change(f.id, f.title, old["severity"] if old else None,
+                                       f.severity.colour, f.accepted.describe()))
+        elif f.accepted is None and was:
+            cmp.no_longer_accepted.append(Change(
+                f.id, f.title, old["severity"], f.severity.colour,
+                f.acceptance_note or "no acceptance of it in this run: it counts again"))
 
 
 def _shown(value: object) -> str:

@@ -1,11 +1,11 @@
 # tlsscan JSON report: the fields this skill uses
 
-`tlsscan ... --json` prints one JSON object. Colours are severities: `red` means must change, `orange` could change, `green` OK.
+A tlsscan JSON report (written by every run, under the name `--json FILE` gives or a default one; `--json -` prints it on stdout) is one JSON object. Colours are severities: `red` means must change, `orange` could change, `green` OK.
 
 ## Verdict
 
-- `verdict`: `red`, `orange`, `green`, or `unknown` when no selected test reached a result.
-- `counts`: `{"green": n, "orange": n, "red": n, "unknown": n}`.
+- `verdict`: `red`, `orange`, `green`, or `unknown` when no selected test reached a result. Accepted risks (`--accept`) are left out of it.
+- `counts`: `{"green": n, "orange": n, "red": n, "accepted": n, "unknown": n}`. `red` and `orange` count the findings that are not accepted; `accepted` counts the accepted risks, whatever their severity.
 - `target`: `scheme` (from the target URL, e.g. `https`, `ldaps`, `tls`), `host`, `port`, `ip`, `sni`, and `product`. `product` is null without `--product`; otherwise it has `id`, `name`, `versions`, `components`, `reviewed` and `note`. `note` is set when the port did not identify one component, so the fixes for all components are listed.
 - `sections`: the tests that ran (`versions`, `ciphers`, `groups`, `http`, `certs`). `http` is never there for a scheme other than `https` or `wss`, so `server-header` and `hsts` are absent too: that is expected, not a fix.
 - `checks`: every finding id this tlsscan version can evaluate. `--compare` uses it to tell a check the baseline's tlsscan did not have from a new problem.
@@ -25,6 +25,8 @@ A list, sorted red, then orange, then green. Each entry:
 | `evidence` | What was measured, e.g. `"TLS 1.2: TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256"` or `"Server: nginx/1.25.3"` |
 | `fix` | Generic, product-neutral fix text |
 | `product_fixes` | Knowledge-base fixes that resolve this finding, as `"PRODUCT:FIX_ID"` strings. Empty without `--product` |
+| `accepted` | Null, or the accepted risk that covers this red or orange finding (`--accept`): `severity` (the worst severity accepted), `by`, `date`, `expires`, `reason`, `ticket`. The finding keeps its `severity` but does not count toward `verdict` or the exit code. Someone decided this: do not fix it unless the user asks |
+| `acceptance_note` | Null, or why an acceptance of this finding does not cover it: it expired, the finding is now worse than the severity accepted, or the finding is green and the acceptance can be removed |
 
 ## product_fixes (top level)
 
@@ -60,9 +62,11 @@ Findings are matched by `id` against the baseline report.
 | `worse` | Severity went up, or a new red or orange finding appeared |
 | `unchanged` | Same red or orange severity as before |
 | `new_checks` | Red or orange now, from something the baseline could not see: its test was not selected, the tlsscan that wrote it did not have the check, the baseline listed it under `unknown`, or (for a finding the baseline had) the test it also depends on did not run then, or the part that made it worse was outside what the baseline could check (see below). Not a regression |
+| `accepted` | Red or orange, and accepted now but not in the baseline. The colour lists above still say how it changed |
+| `no_longer_accepted` | Accepted in the baseline, and counting again now: `note` says why (expired, worse than accepted, or no acceptance in this run) |
 | `not_rechecked` | Was red or orange, but this scan did not evaluate it (its test did not run), or `cert-key` / `cert-signature` was red in a baseline that had read some CA certificates of the chain, and looks better while this scan could not check them (`certificate.intermediates_checked` false), or `mozilla-intermediate` looks better while this scan did not run both of the tests (`ciphers`, `groups`) the baseline built it from. This is not a fix |
 
-Each item has `id`, `title`, `before` and `after` (colours; `before` is null for a finding the baseline did not have, and `after` null when not re-checked). A new check can still have a `before`: when an intermediate certificate the baseline could not check turns `cert-key` or `cert-signature` red, `before` is the colour the baseline gave. `warnings` lists problems such as a baseline taken from a different host or port. `baseline` and `baseline_scanned` identify the earlier report.
+Each item has `id`, `title`, `before` and `after` (colours; `before` is null for a finding the baseline did not have, and `after` null when not re-checked). A new check can still have a `before`: when an intermediate certificate the baseline could not check turns `cert-key` or `cert-signature` red, `before` is the colour the baseline gave. Items of `accepted` and `no_longer_accepted` also have a `note`. `warnings` lists problems such as a baseline taken from a different host or port. `baseline` and `baseline_scanned` identify the earlier report.
 
 A finding id that is in the baseline's `checks` list, or that predates the list when the baseline has none, counts as checked. Some ids gained scope without a new id: `cert-key` now also judges the keys of the intermediate certificates and of the trust anchor, and the RSA public exponent; `cert-signature` the signatures of the intermediate certificates; and `mozilla-intermediate` every elliptic curve group (secp521r1, x448). When one of these got worse, tlsscan judges it again with only what the baseline could see: without the intermediates unless the baseline says `intermediates_checked: true`, without the trust anchor unless it also has a `trust_anchor` field, and without the newer scope if it has no `checks` list. If that judgment is no worse than the baseline's colour, the change is listed under `new_checks`, otherwise under `worse`. The same goes for `mozilla-intermediate` when the baseline ran only one of the `ciphers` and `groups` tests: only that part can make it worse. When one of these findings keeps its colour only through what the baseline could not see, the same id is listed twice: what the baseline flagged under `fixed` (or `improved`, or `not_rechecked` if this scan did not run that test or measured nothing of that part), and what remains under `new_checks` with `before` null. A tool built on tlsscan judges its own findings built from several sections the same way.
 
@@ -81,4 +85,4 @@ For context; you rarely need them:
 
 ## Exit codes
 
-0 all green, 1 some orange, 2 some red, 3 the scan failed or nothing could be concluded.
+0 all green, 1 some orange, 2 some red, 3 the scan failed or nothing could be concluded. Accepted risks do not count.

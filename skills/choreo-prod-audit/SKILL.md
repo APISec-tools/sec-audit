@@ -4,7 +4,7 @@ description: Audits a WSO2 API Manager or Identity Server deployment (WSO2 is no
 license: Apache-2.0
 compatibility: Requires Python 3.11+, the prodscan CLI (from the sec-audit repository, installed with tlsscan) and network access to the deployment being audited.
 metadata:
-  version: "1.0"
+  version: "1.2"
 ---
 
 # Production-setup audit with prodscan
@@ -32,6 +32,7 @@ You tell the user how far a WSO2 API Manager or Identity Server deployment is fr
 12. **Secrets never pass through you.** Never ask for a password, key or token, never print a value from `deployment.toml` or any sensitive file, and never write one into a file. The configuration review reports key paths only: do not look the values up. Encrypting a secret with Secure Vault (the cipher tool) runs on the server: the user does it.
 13. **Certificates and keystores come from the user.** For `prod-default-keystore` and `cert-*` findings, never generate, request, download or replace a key, certificate or keystore yourself. The user, their CA or their PKI team provides them. Your change only points the configuration at files and aliases the user names, after the usual approval and backup.
 14. **Attestations are the user's word.** Set a check to `done` or `not-applicable` only when the user says so, with the `by` and `date` they give. Never decide for them that a manual check is done, from the code or otherwise.
+15. **Accepted risks are the user's decision too.** An accepted risk takes a finding out of the exit code. Record one (`status = "accepted-risk"` on a check, or a `[findings.<id>]` table) only when the user decides it, with the `by`, `date`, `expires`, `reason` and severity they give. Never propose accepting a risk to make a check or a run pass, and never extend or widen an acceptance on your own (rule 6). The `reason` and `ticket` are the user's text, like the `note`s (rule 11).
 
 ## Step 1: Find prodscan
 
@@ -52,15 +53,15 @@ Ask for what you do not know:
 
 ## Step 3a: Baseline audit
 
-Write reports to a temporary directory, not into the project. For API Manager, scan the gateway first and pass its report in:
+Write reports to a temporary directory, not into the project: name the file with `--json FILE` (without it, prodscan writes an HTML and a JSON report into the current directory). Read the JSON report; stdout shows only the progress and a summary. For API Manager, scan the gateway first and pass its report in:
 
 ```sh
-prodscan https://HOST:8243 --product wso2-apim:gateway --deployment vm --json > "$TMPDIR/gateway.json"
+prodscan https://HOST:8243 --product wso2-apim:gateway --deployment vm --json "$TMPDIR/gateway.json"
 prodscan https://HOST:9443 --product wso2-apim:management --deployment vm --config COPY \
-  --with "$TMPDIR/gateway.json" --json > "$TMPDIR/prod-baseline.json"
+  --with "$TMPDIR/gateway.json" --json "$TMPDIR/prod-baseline.json"
 ```
 
-For Identity Server, one scan: `prodscan https://HOST:9443 --product wso2-is --config COPY --json`. Add `--attest FILE` if the user has an attestation file. Without a target (`prodscan --product ID --config COPY`), nothing is sent: an offline review.
+For Identity Server, one scan: `prodscan https://HOST:9443 --product wso2-is --config COPY --json "$TMPDIR/prod-baseline.json"`. Add `--attest FILE` if the user has an attestation file. Without a target (`prodscan --product ID --config COPY`), nothing is sent: an offline review.
 
 The exit code is the verdict of the measured findings: 0 green, 1 orange, 2 red, 3 failed or nothing could be concluded. On exit 3, read `notes` and `unknown` in the report, tell the user, and stop. A usage error or an unreadable input (a bad attestation file, a `--with` report of another host) also exits 3, with the reason on stderr: fix the command, not the input's content.
 
@@ -70,16 +71,16 @@ With an inventory the user gives you (or one you write with their approval, from
 
 ```sh
 prodscan --inventory FLEET.toml --dry-run
-prodscan --inventory FLEET.toml --json > "$TMPDIR/fleet-summary.json"
+prodscan --inventory FLEET.toml -q
 ```
 
-Run it only once the user approves the dry run. Each system's reports are in the run directory; `summary.json` gives the verdict, completion and changes per system (see [references/report-format.md](references/report-format.md)). Then go through Steps 4 to 9 per system, starting with the worst.
+Run it only once the user approves the dry run. The table it prints at the end names the run directory. Each system's reports are in the run directory, and `summary.json` gives the verdict, completion and changes per system (see [references/report-format.md](references/report-format.md)). Then go through Steps 4 to 9 per system, starting with the worst.
 
 ## Step 4: Read the completion report
 
 Read the report with [references/report-format.md](references/report-format.md). The parts you need:
 
-- `prod_setup.summary`: done, failed, to do and not applicable per section (runtime, os, network). Give the user these numbers first.
+- `prod_setup.summary`: done, failed, to do, accepted risks and not applicable per section (runtime, os, network). Give the user these numbers first.
 - `prod_setup.checks` with `status` `failed`: each names the findings behind it in `verified_by`. Their entries in `findings` give the `evidence` and the `product_fixes`.
 - `checks` with `status` `to-do`: the `reason` says what is missing. "rerun …" or "needs a scan of …" means another scan, not an answer from the user. "the manual part is not attested" means a question for the user (Step 7).
 - `unknown`: checks that reached no verdict, such as `prod-admin-exposed` without `--outside`. Report them; do not "fix" them.
@@ -125,7 +126,7 @@ Go through the checks that are to do, section by section, the most important fir
 
 1. Generate a template: `prodscan --product PRODUCT_ID --attest-template > "$TMPDIR/attest-template.toml"`. It lists every check with a manual part, with what to check and the commands.
 2. Agree with the user where the file lives: it is a record they keep with the deployment, so usually in their own repository. Writing it there is a write (rule 8).
-3. For each check the user answers, set `status` (`done`, `not-applicable` or `not-done`), `by` and `date` (a TOML date, without quotes) exactly as they give them, and a `note` if they want one. Leave every other check as the template has it (rule 14).
+3. For each check the user answers, set `status` (`done`, `not-applicable` or `not-done`), `by` and `date` (a TOML date, without quotes) exactly as they give them, and a `note` if they want one. Leave every other check as the template has it (rule 14). If the user decides to accept a risk, write it as the template's comments show, with their values (rule 15): `accepted-risk` covers what a check still has to do, and a red or orange finding needs a `[findings.<id>]` table of its own.
 4. Never write a password, key or token in the file, not even in a note (rule 12). If an answer would need one, write what was checked instead ("admin password rotated, stored in the vault").
 
 Check ids are a contract: never rename one in the file. If prodscan rejects an id, fix the typo it points to.
@@ -136,14 +137,15 @@ Once the user has applied or deployed the changes, refreshed the copy of `deploy
 
 ```sh
 prodscan https://HOST:9443 --product wso2-apim:management --config COPY --with "$TMPDIR/gateway.json" \
-  --attest ATTEST.toml --compare "$TMPDIR/prod-baseline.json" --json > "$TMPDIR/prod-after.json"
+  --attest ATTEST.toml --compare "$TMPDIR/prod-baseline.json" --json "$TMPDIR/prod-after.json"
 ```
 
-Rescan the gateway first if anything changed there. Read `comparison`: `prod_checks` lists the checks whose status changed (`progress`, `regress`, `new-evidence`, `changed`), and the other lists the findings (`fixed`, `worse`, `unchanged`, `new_checks`, `not_rechecked`), as in tlsscan.
+Rescan the gateway first if anything changed there. Read `comparison`: `prod_checks` lists the checks whose status changed (`progress`, `regress`, `acceptance-ended`, `new-evidence`, `changed`), and the other lists the findings (`fixed`, `worse`, `unchanged`, `new_checks`, `not_rechecked`), as in tlsscan.
 
 - **A check regressed, or a finding is worse:** say so first. Propose restoring the backups of the change that caused it, and do it only if the user approves.
 - **A check is `new-evidence`, or a finding is in `new_checks`:** it failed only through something the baseline could not see, typically a configuration copy the baseline did not have. Your change did not cause it: report it as an existing problem, and do not restore backups because of it.
 - **A check attested done is failed** (`conflict` is set): the measurement wins. Tell the user what the finding shows.
+- **A check is `acceptance-ended`, or a finding is in `no_longer_accepted`:** an accepted risk expired, or a finding is now worse than the severity accepted (`note` says which). It counts again. Tell the user: renewing the acceptance or fixing the finding is their decision (rule 15).
 - **A fix did not take:** check with the user that the product was restarted with the new configuration and that the copy is fresh. Then propose one more round, through Steps 5 and 6 again: new approval and a new backup folder.
 - **Stop after three rounds,** and report what is left.
 
@@ -154,8 +156,9 @@ End with:
 1. **Completion before → after,** per section (runtime, os, network) and in total, with both exit codes.
 2. **Fixed:** each check now verified, with the file changed and the source URL.
 3. **Attested:** each check the user attested, by whom and when, marked as the user's statement, not a measurement.
-4. **Still to do:** each check, why, and the next action: a question for the user, a scan to run (from outside the DMZ, of the gateway, with a config copy), or a change on the user's side.
-5. **Changes the user must make outside the project,** such as keystores, Secure Vault, firewall rules or JVM flags.
-6. **Backups:** each backup folder, the files in it (marking sensitive ones), the ignore entries in place, and how to restore them. Do not delete backups when the work ends; the user decides when to remove them. If a backup holds secrets, say so and suggest deleting it once the change is confirmed.
+4. **Accepted risks:** each check and finding accepted, by whom, until when and why. Name those that expire within a month.
+5. **Still to do:** each check, why, and the next action: a question for the user, a scan to run (from outside the DMZ, of the gateway, with a config copy), or a change on the user's side.
+6. **Changes the user must make outside the project,** such as keystores, Secure Vault, firewall rules or JVM flags.
+7. **Backups:** each backup folder, the files in it (marking sensitive ones), the ignore entries in place, and how to restore them. Do not delete backups when the work ends; the user decides when to remove them. If a backup holds secrets, say so and suggest deleting it once the change is confirmed.
 
 For TLS findings alone (protocol versions, cipher suites, certificates, HSTS) on any product, the `tls-hardening` skill and `tlsscan` cover the same ground with a narrower scan. The knowledge-base format is described in `prodscan/kb/README.md` in the repository.

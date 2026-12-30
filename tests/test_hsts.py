@@ -7,7 +7,7 @@ from tlsscan import scanner
 from tlsscan.constants import HSTS_MIN_AGE, MOZILLA_HSTS_MIN_AGE, TLS12, TLS13
 from tlsscan.findings import Severity, evaluate, unknowns
 from tlsscan.hsts import MAX_AGE_LIMIT, parse_hsts
-from tlsscan.report import render_html, render_text, to_json
+from tlsscan.report import render_html, render_summary, to_json
 from tlsscan.scanner import parse_response_head, read_response_head
 
 
@@ -207,8 +207,6 @@ class HstsRuleTests(unittest.TestCase):
         self.assertEqual(j, {"value": "max-age=31536000; includeSubDomains", "valid": True,
                              "problem": None, "max_age": 31536000,
                              "include_subdomains": True, "preload": False})
-        self.assertIn("Strict-Transport-Security: max-age=31536000",
-                      render_text(r, findings, colour=False))
         self.assertIn("max-age=31536000", render_html(r, findings))
         self.assertIsNone(to_json(scan(None), evaluate(scan(None)))["http"]["hsts"])
 
@@ -219,7 +217,7 @@ class HstsRuleTests(unittest.TestCase):
         r.http = parse_response_head(raw)
         findings = evaluate(r)
         self.assertEqual(hsts(r).severity, Severity.COULD)
-        for out in (render_text(r, findings, colour=False),
+        for out in (render_summary(r, findings, colour=False),
                     json.dumps(to_json(r, findings), ensure_ascii=False)):
             bad = [c for c in out if not c.isprintable() and c != "\n"]
             self.assertEqual(bad, [], repr(sorted(set(bad))))

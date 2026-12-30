@@ -6,7 +6,12 @@ new checks (red or orange from something the baseline could not see, such as a
 deployment.toml review it did not have), did not regress: its kind is
 "new-evidence". The problem may well predate the baseline. The targets of a fleet
 system share one completion: their check changes are judged with all their
-comparisons together (finding_changes)."""
+comparisons together (finding_changes).
+
+A check whose risk was accepted in the baseline and that is failed or to do again
+because that acceptance ended (it expired, or a finding got worse than the severity
+accepted) is "acceptance-ended", with the reason; failed or to do again otherwise
+(the acceptance was removed, or something else failed), it regressed."""
 
 from __future__ import annotations
 
@@ -15,12 +20,12 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from tlsscan.extension import HtmlContext, TextContext
+from tlsscan.extension import HtmlContext, SummaryContext
 from tlsscan.findings import Severity
 from tlsscan.report import html_tag
 from tlsscan.text import clean_server_text
 
-from .completion import FAILED, THIS_SCAN, CheckStatus, Completion
+from .completion import FAILED, RISK_ACCEPTED, THIS_SCAN, CheckStatus, Completion
 
 if TYPE_CHECKING:
     from tlsscan.compare import Comparison
@@ -33,11 +38,12 @@ class CheckChange:
     title: str
     before: str | None  # status in the baseline, None if it had no such check
     after: str
-    kind: str           # "progress", "regress", "new-evidence" or "changed"
+    kind: str           # "progress", "regress", "acceptance-ended", "new-evidence", "changed"
+    note: str = ""      # why the acceptance ended
 
     def to_dict(self) -> dict:
         return {"id": self.id, "title": self.title, "before": self.before,
-                "after": self.after, "kind": self.kind}
+                "after": self.after, "kind": self.kind} | ({"note": self.note} if self.note else {})
 
 
 @dataclass
@@ -52,38 +58,41 @@ class CheckChanges:
     def _label(self, status: str | None) -> str:
         return self.labels.get(status, status) if status else "not listed"
 
-    def render_text(self, ctx: TextContext) -> None:
+    def render_summary(self, ctx: SummaryContext) -> None:
         st = ctx.style
         if not self.changes:
             ctx.write(st.dim("  production setup: no check changed status"))
             return
-        paint = {"progress": st.green, "regress": st.red, "new-evidence": st.orange,
-                 "changed": st.orange}
+        paint = {"progress": st.green, "regress": st.red, "acceptance-ended": st.red,
+                 "new-evidence": st.orange, "changed": st.orange}
         for ch in self.changes:
             arrow = f"{self._label(ch.before)} → {self._label(ch.after)}"
-            ctx.write(f"  {paint[ch.kind](f'check {ch.kind:<13}')}{ch.title}  "
+            ctx.write(f"  {paint[ch.kind](f'check {ch.kind:<17}')}{ch.title}  "
                       + st.dim(f"({ch.id}: {arrow})"))
+            if ch.note:
+                ctx.wrap(ch.note, " " * 25)
 
     def render_html(self, ctx: HtmlContext) -> None:
         e = html.escape
         if not self.changes:
             ctx.write("<p>Production setup: no check changed status.</p>")
             return
-        colour = {"progress": "green", "regress": "red", "new-evidence": "orange",
-                  "changed": "orange"}
+        colour = {"progress": "green", "regress": "red", "acceptance-ended": "red",
+                  "new-evidence": "orange", "changed": "orange"}
         ctx.write("<h4>Production setup</h4><table><tr><th>Change</th><th>Check</th>"
                   "<th>Before</th><th>Now</th></tr>")
         for ch in self.changes:
-            ctx.write(f"<tr><td>{html_tag(colour[ch.kind], ch.kind)}</td><td>{e(ch.title)}</td>"
+            note = f"<br><small>{e(ch.note)}</small>" if ch.note else ""
+            ctx.write(f"<tr><td>{html_tag(colour[ch.kind], ch.kind)}</td><td>{e(ch.title)}{note}</td>"
                       f"<td>{e(self._label(ch.before))}</td><td>{e(self._label(ch.after))}"
                       "</td></tr>")
         ctx.write("</table>")
 
 
 # Production-setup check statuses, from least to most done. A check that went up
-# made progress; down, it regressed.
-_DONE_RANK = {"failed": 0, "to-do": 1, "attested": 2, "verified-attested": 3, "verified": 3,
-              "not-applicable": 3}
+# made progress; down, it regressed. An accepted risk is not done, but handled.
+_DONE_RANK = {"failed": 0, "to-do": 1, "accepted-risk": 2, "attested": 3,
+              "verified-attested": 4, "verified": 4, "not-applicable": 4}
 
 
 def finding_changes(cmps: Iterable[Comparison]) -> tuple[set[str], set[str]]:
@@ -129,13 +138,16 @@ def compare_checks(baseline: dict, comp: Completion, warnings: list[str],
             kind = "changed"
         elif _DONE_RANK[now] > _DONE_RANK[then]:
             kind = "progress"
+        elif then == RISK_ACCEPTED and cs.acceptance_ended:
+            kind = "acceptance-ended"
         elif _DONE_RANK[now] < _DONE_RANK[then]:
             kind = "new-evidence" if _failed_on_new_evidence(
                 cs, new_checks, worse | elsewhere.get(cs.check.id, set())) else "regress"
         else:
             kind = "changed"
-        out.append(CheckChange(cs.check.id, cs.check.title, then, now, kind))
-    order = {"regress": 0, "new-evidence": 1, "changed": 2, "progress": 3}
+        note = cs.acceptance_ended if kind == "acceptance-ended" else ""
+        out.append(CheckChange(cs.check.id, cs.check.title, then, now, kind, note))
+    order = {"regress": 0, "acceptance-ended": 1, "new-evidence": 2, "changed": 3, "progress": 4}
     out.sort(key=lambda c: order[c.kind])
     return out
 

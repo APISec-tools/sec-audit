@@ -453,7 +453,8 @@ product = "wso2-apim"               # prodscan --list-products
 deployment = "k8s"
 tags = ["prod"]                     # --tag picks by them
 # A copy of the product's deployment.toml, refreshed by your own job (prodscan
-# fetches nothing), and your answers for the manual checks (--attest-template):
+# fetches nothing), and your answers for the manual checks and the risks you
+# accept, for every target of the system (--attest-template):
 # config = "copies/apim-prod/deployment.toml"
 # attest = "attest/apim-prod.toml"
 # outside = true                    # this run is made from outside the DMZ

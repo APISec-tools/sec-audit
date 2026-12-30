@@ -9,13 +9,25 @@ import os
 import ssl
 import sys
 import traceback
-from pathlib import Path
+from datetime import UTC, datetime
 
 from . import __version__
+from .accept import AcceptanceError, apply_acceptances, load_acceptances
 from .compare import CompareError, compare, load_baseline
-from .findings import FINDING_SECTIONS, Severity, evaluate, unknowns, verdict
+from .findings import FINDING_IDS, FINDING_SECTIONS, Severity, evaluate, unknowns, verdict
 from .kb import KBError, KnowledgeBase, annotate
-from .report import render_html, render_text, to_json
+from .output import (
+    DEFAULT,
+    OutputError,
+    console,
+    default_stem,
+    finish,
+    plan_reports,
+    use_colour,
+    write_reports,
+)
+from .progress import Progress
+from .report import render_html, render_summary, to_json
 from .scanner import SECTIONS, ScanError, Scanner
 from .target import SCHEMES, TargetError, host_name_error, parse_target
 
@@ -164,8 +176,9 @@ EXAMPLES = (
     "https://example.com",
     "ldaps://ldap.example.com --tests versions,ciphers",
     "https://localhost:9443 --product wso2-apim --html report.html",
-    "https://example.com --json > before.json",
+    "https://example.com --json before.json",
     "https://example.com --compare before.json",
+    "https://example.com --accept accepted-risks.toml",
 )
 
 
@@ -188,13 +201,17 @@ def _epilog() -> str:
         "tests (--tests, default all):",
         *(f"  {name:<9} {what}" for name, what in TEST_HELP.items()),
         "",
+        "The reports go to files: tlsscan-HOST-PORT-TIME.html and .json in the current",
+        "directory, or only the one --html or --json names. stdout shows the progress",
+        "(-q: none), then a summary.",
+        "",
         "examples:",
         *(f"  tlsscan {e}" for e in EXAMPLES),
         "",
         *_wrap_items("schemes:", schemes),
         "",
         "exit codes: 0 all green, 1 some orange, 2 some red, 3 no verdict (usage error,",
-        "scan failure, or no test reached a result).",
+        "scan failure, or no test reached a result). Accepted risks (--accept) do not count.",
         "",
         "Only scan servers you own or are authorised to test.",
     ])
@@ -231,15 +248,25 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--workers", type=int, default=4,
                       help="parallel connections (default 4; lower it for fragile servers)")
 
-    out = ap.add_argument_group("output")
-    out.add_argument("--json", action="store_true", help="print JSON instead of text")
-    out.add_argument("--html", metavar="FILE", help="also write a standalone HTML report")
+    out = ap.add_argument_group("output (the reports always go to files, both of them unless "
+                                "one is named; stdout shows the progress, then a summary)")
+    out.add_argument("--html", metavar="FILE", nargs="?", const=DEFAULT,
+                     help="write only the HTML report, to FILE (default name: "
+                          "tlsscan-HOST-PORT-TIME.html). '-' writes it to stdout")
+    out.add_argument("--json", metavar="FILE", nargs="?", const=DEFAULT,
+                     help="write only the JSON report, to FILE (default name: "
+                          "tlsscan-HOST-PORT-TIME.json), for --compare. '-' writes it to "
+                          "stdout; the progress and the summary then go to stderr")
     out.add_argument("--compare", metavar="BASELINE",
                      help="compare with an earlier --json report of the same target: "
                           "shows what was fixed, what got worse and what is unchanged")
-    out.add_argument("--brief", action="store_true", help="findings only, no detail tables")
+    out.add_argument("--accept", metavar="FILE",
+                     help="accepted risks: red or orange findings, by id, that someone "
+                          "accepted until a date, with a reason; they are reported apart and "
+                          "do not count toward the verdict or the exit code")
     out.add_argument("--no-color", action="store_true", help="plain text output")
-    out.add_argument("-q", "--quiet", action="store_true", help="no progress on stderr")
+    out.add_argument("-q", "--quiet", action="store_true",
+                     help="no progress: only the summary and the report paths")
 
     kb = ap.add_argument_group("product fixes (knowledge base)")
     kb.add_argument("--product", metavar="ID[:COMPONENT]",
@@ -310,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _main(argv: list[str] | None) -> int:
+    started = datetime.now(UTC)
     argv = sys.argv[1:] if argv is None else argv
     parser = build_parser()
     if not argv:
@@ -377,6 +405,16 @@ def _main(argv: list[str] | None) -> int:
             print(f"tlsscan: --compare: {e}", file=sys.stderr)
             return EXIT_ERROR
 
+    acceptances = None
+    if args.accept:
+        try:
+            acceptances = load_acceptances(args.accept, FINDING_IDS)
+        except AcceptanceError as e:
+            print(f"tlsscan: --accept: {e}", file=sys.stderr)
+            return EXIT_ERROR
+        for note in acceptances.notes:
+            print(f"tlsscan: --accept: {note}", file=sys.stderr)
+
     selection = None
     if args.product:
         try:
@@ -385,50 +423,50 @@ def _main(argv: list[str] | None) -> int:
             print(f"tlsscan: {e}", file=sys.stderr)
             return EXIT_ERROR
 
-    show_progress = not args.quiet and sys.stderr.isatty()
-
-    def progress(msg: str) -> None:
-        if show_progress:
-            print(f"\r\033[K  scanning {host}: {msg}…", end="", file=sys.stderr, flush=True)
-
     try:
-        scanner = Scanner(host, port, sni=args.sni, timeout=args.timeout,
-                          workers=args.workers, progress=progress, cafile=args.cafile,
-                          scheme=target.scheme.name)
-        result = scanner.scan(sorted(sections))
-    except ScanError as e:
-        if show_progress:
-            print("\r\033[K", end="", file=sys.stderr)
+        reports = plan_reports(args.html, args.json, default_stem("tlsscan", f"{host}-{port}",
+                                                                 started))
+    except OutputError as e:
         print(f"tlsscan: {e}", file=sys.stderr)
         return EXIT_ERROR
-    except KeyboardInterrupt:
-        print("\ntlsscan: interrupted", file=sys.stderr)
-        return 130
-    if show_progress:
-        print("\r\033[K", end="", file=sys.stderr, flush=True)
+
+    out = console(reports)
+    colour = use_colour(args.no_color, out)
+    progress = Progress(out, live=out.isatty(), quiet=args.quiet, colour=colour)
+    product = f" ({selection.product.name})" if selection is not None else ""
+    progress.say(f"tlsscan: {target}{product}")
+    read = [f"{args.accept} ({len(acceptances.entries)} accepted risks)"] if acceptances else []
+    read += [f"{args.compare} (baseline)"] if args.compare else []
+    if read:
+        progress.say("  read " + ", ".join(read))
+    try:
+        with progress:
+            progress("connecting")
+            scanner = Scanner(host, port, sni=args.sni, timeout=args.timeout,
+                              workers=args.workers, progress=progress, cafile=args.cafile,
+                              scheme=target.scheme.name)
+            result = scanner.scan(sorted(sections))
+    except ScanError as e:
+        print(f"tlsscan: {e}", file=sys.stderr)
+        return EXIT_ERROR
 
     findings = evaluate(result)
     if selection is not None:
         annotate(findings, kb, selection)
+    if acceptances is not None:
+        apply_acceptances(findings, acceptances.entries)
 
     cmp = compare(baseline, args.compare, result, findings) if baseline is not None else None
 
-    if args.json:
-        print(json.dumps(to_json(result, findings, selection, cmp), indent=2))
-    else:
-        colour = not args.no_color and sys.stdout.isatty() and "NO_COLOR" not in os.environ
-        print(render_text(result, findings, colour=colour, brief=args.brief, sel=selection,
-                          cmp=cmp))
-
-    if args.html:
-        path = Path(args.html)
-        try:
-            path.write_text(render_html(result, findings, selection, cmp), encoding="utf-8")
-        except OSError as e:
-            print(f"tlsscan: cannot write HTML report: {e}", file=sys.stderr)
-            return EXIT_ERROR
-        if not args.json:
-            print(f"\nHTML report written to {path.resolve()}")
+    try:
+        written = write_reports(reports, {
+            "json": lambda: json.dumps(to_json(result, findings, selection, cmp), indent=2),
+            "html": lambda: render_html(result, findings, selection, cmp)})
+    except OutputError as e:
+        print(f"tlsscan: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    finish(out, render_summary(result, findings, colour, selection, cmp), written,
+           (datetime.now(UTC) - started).total_seconds(), quiet=args.quiet)
 
     if not any(result.protocols.values()):
         return EXIT_ERROR

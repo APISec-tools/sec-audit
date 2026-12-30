@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import html
 
-from tlsscan.extension import HtmlContext, TextContext
+from tlsscan.extension import HtmlContext, SummaryContext
 from tlsscan.findings import Finding, Severity
 from tlsscan.report import html_tag, md
 
@@ -15,6 +15,7 @@ from .completion import (
     ATTESTED,
     FAILED,
     NOT_APPLICABLE,
+    RISK_ACCEPTED,
     THIS_SCAN,
     TO_DO,
     VERIFIED,
@@ -29,13 +30,16 @@ from .kb import PROD_SECTIONS
 CSS = """
 .bar{display:flex;height:8px;min-width:120px;border-radius:4px;overflow:hidden;background:#e9e9ee}
 .bar i{display:block}.bar i.done{background:var(--green)}.bar i.failed{background:var(--red)}
+.bar i.accepted{background:#8e8e93}
 .card .cmd{font-size:13px;margin-top:6px}.card .cmd b{margin-right:4px}
 """
 
-STATUS_LABEL = {FAILED: "failed", TO_DO: "to do", ATTESTED: "attested",
+STATUS_LABEL = {FAILED: "failed", TO_DO: "to do", RISK_ACCEPTED: "risk accepted",
+                ATTESTED: "attested",
                 VERIFIED_ATTESTED: "verified + attested", VERIFIED: "verified",
                 NOT_APPLICABLE: "not applicable"}
-_STATUS_COLOUR = {FAILED: "red", TO_DO: "none", ATTESTED: "green", VERIFIED_ATTESTED: "green",
+_STATUS_COLOUR = {FAILED: "red", TO_DO: "none", RISK_ACCEPTED: "orange", ATTESTED: "green",
+                  VERIFIED_ATTESTED: "green",
                   VERIFIED: "green", NOT_APPLICABLE: "none"}
 
 
@@ -89,7 +93,11 @@ def _check_json(cs: CheckStatus) -> dict:
                          "severity": m.severity.colour if m.severity is not None else None,
                          "from": m.source} for m in cs.measured],
         "attestation": {"status": a.status, "by": a.by or None, "date": _iso(a.date),
-                        "note": a.note or None} if a is not None else None,
+                        "note": a.note or None, "expires": _iso(a.expires),
+                        "reason": a.reason or None, "ticket": a.ticket or None}
+        if a is not None else None,
+        "accepted_findings": {fid: acc.to_dict() for fid, acc in cs.acceptances.items()},
+        "acceptance_ended": cs.acceptance_ended or None,
         "manual": c.manual or None, "vm": c.vm or None, "k8s": c.k8s or None,
         "applies_if": c.applies_if or None, "source": c.source,
     }
@@ -135,6 +143,9 @@ def _failed_lines(cs: CheckStatus, by_id: dict[str, Finding], number: dict) -> l
         line = f"{m.finding}: {m.severity.colour}"
         if m.source and m.source != THIS_SCAN:
             line += f" (from {m.source})"
+        acc = cs.acceptances.get(m.finding)
+        if acc is not None:
+            line += f"; {acc.describe()}"
         f = by_id.get(m.finding) if m.source == THIS_SCAN else None
         nums = sorted({number[fx.key()] for fx in f.product_fixes}) if f else []
         if nums:
@@ -144,85 +155,48 @@ def _failed_lines(cs: CheckStatus, by_id: dict[str, Finding], number: dict) -> l
 
 
 
-def prod_text(ext, comp: Completion, ctx: TextContext) -> None:
-    w, wrap, st, by_id, number, brief = (ctx.write, ctx.wrap, ctx.style, ctx.findings,
-                                         ctx.fix_numbers, ctx.brief)
-    w("")
-    reviewed = f"  (guidelines reviewed {comp.reviewed})" if comp.reviewed else ""
-    w(st.bold(f"PRODUCTION SETUP: {comp.product_name.upper()}") + st.dim(reviewed))
-    for url in comp.guidelines:
-        w(st.dim("  Guidelines: " + url))
+def _table_summary(comp: Completion, ctx: SummaryContext) -> None:
+    """The completion per section: done, failed, to do, accepted, n/a, total."""
+    w, st = ctx.write, ctx.style
     summary = comp.summary()
-    w("")
-    w(st.dim(f"  {'section':<10}{'done':>6}{'failed':>8}{'to do':>7}{'n/a':>5}{'total':>7}"))
+    w(st.dim(f"  {'section':<10}{'done':>6}{'failed':>8}{'to do':>7}{'accepted':>10}{'n/a':>5}"
+             f"{'total':>7}"))
     for section in (*PROD_SECTIONS, "total"):
         c = summary[section]
         if not c["total"] and not c[NOT_APPLICABLE]:
             continue
         pct = f"  {round(100 * c['done'] / c['total'])}%" if c["total"] else ""
-        row = (f"  {section:<10}{c['done']:>6}{c[FAILED]:>8}{c[TO_DO]:>7}"
+        row = (f"  {section:<10}{c['done']:>6}{c[FAILED]:>8}{c[TO_DO]:>7}{c[RISK_ACCEPTED]:>10}"
                f"{c[NOT_APPLICABLE]:>5}{c['total']:>7}")
         w((st.bold(row) if section == "total" else row) + st.dim(pct))
 
-    failed = comp.with_status(FAILED)
-    if failed:
-        w("")
-        w("  " + st.red(st.bold(f"Failed ({len(failed)})")))
-        for cs in failed:
-            w(f"    {st.red('✗') if st.on else '[x]'} {st.bold(cs.check.title)}"
-              + st.dim(f"  ({cs.check.id})"))
-            for line in _failed_lines(cs, by_id, number):
-                w(st.dim("        - ") + line)
-            if cs.conflict:
-                wrap("Conflict: " + cs.conflict, "        ")
 
-    todo = comp.with_status(TO_DO)
+def _accepted_until(cs: CheckStatus) -> str:
+    """The first day an accepted-risk check's acceptances run out."""
+    days = [a.expires for a in cs.acceptances.values()]
+    if cs.attestation is not None and cs.attestation.expires is not None:
+        days.append(cs.attestation.expires)
+    return min(days).isoformat() if days else "?"
+
+
+def prod_summary(ext, comp: Completion, ctx: SummaryContext) -> None:
+    """The production setup in the end-of-run summary: the completion table, the
+    failed and accepted checks by title, and how many are left to do."""
+    w, st = ctx.write, ctx.style
+    w("")
+    w(st.bold(f"PRODUCTION SETUP: {comp.product_name.upper()}"))
+    _table_summary(comp, ctx)
+    for cs in comp.with_status(FAILED):
+        w(f"  {st.red('✗') if st.on else '[failed]'} {cs.check.title}  "
+          + st.dim(f"({cs.check.id})"))
+    for cs in comp.with_status(RISK_ACCEPTED):
+        w(f"  {'!' if st.on else '[accepted]'} {cs.check.title}  "
+          + st.dim(f"({cs.check.id}: risk accepted until {_accepted_until(cs)})"))
+    todo = len(comp.with_status(TO_DO))
     if todo:
-        w("")
-        w("  " + st.bold(f"To do ({len(todo)})"))
-        for section in PROD_SECTIONS:
-            rows = [cs for cs in todo if cs.check.section == section]
-            if not rows:
-                continue
-            w("    " + st.dim(section))
-            for cs in rows:
-                w(f"    {'○' if st.on else '[ ]'} {cs.check.title}" + st.dim(f"  ({cs.check.id})"))
-                if cs.reason:
-                    wrap(cs.reason, "        ")
-                if brief:
-                    continue
-                if cs.check.manual:
-                    wrap("Check: " + cs.check.manual, "        ")
-                if cs.check.vm and comp.deployment != "k8s":
-                    wrap("VM: " + cs.check.vm, "        ")
-                if cs.check.k8s and comp.deployment != "vm":
-                    wrap("Kubernetes: " + cs.check.k8s, "        ")
-
-    attested = comp.with_status(ATTESTED, VERIFIED_ATTESTED, NOT_APPLICABLE)
-    attested = [cs for cs in attested if cs.attestation is not None]
-    if attested:
-        w("")
-        w("  " + st.bold(f"Attested ({len(attested)})"))
-        for cs in attested:
-            a = cs.attestation
-            who = ", ".join(x for x in (a.by, _iso(a.date)) if x)
-            w(f"    {st.green('✓') if st.on else '[a]'} {cs.check.title}"
-              + st.dim(f"  ({cs.check.id}: {STATUS_LABEL[cs.status]}"
-                       + (f", by {who}" if who else "") + ")"))
-            if a.note and not brief:
-                wrap(a.note, "        ")
-
-    verified = comp.with_status(VERIFIED)
-    if verified and not brief:
-        w("")
-        wrap(f"Verified ({len(verified)}): " + ", ".join(cs.check.id for cs in verified), "  ")
-
-    notes = _prod_notes(ext, comp)
-    if notes and not brief:
-        w("")
-        for note in notes:
-            wrap(note, "  ")
-
+        w(f"  {todo} check{'s' if todo != 1 else ''} to do: the report lists what each needs")
+    for note in _prod_notes(ext, comp):
+        ctx.wrap(note, "  ")
 
 
 def prod_html(ext, comp: Completion, ctx: HtmlContext) -> None:
@@ -235,19 +209,21 @@ def prod_html(ext, comp: Completion, ctx: HtmlContext) -> None:
           f"rel='noopener noreferrer'>{e(url)}</a></p>")
     summary = comp.summary()
     p("<table><tr><th>Section</th><th>Progress</th><th>Done</th><th>Failed</th>"
-      "<th>To do</th><th>N/A</th><th>Total</th></tr>")
+      "<th>To do</th><th>Accepted</th><th>N/A</th><th>Total</th></tr>")
     for section in (*PROD_SECTIONS, "total"):
         c = summary[section]
         if not c["total"] and not c[NOT_APPLICABLE]:
             continue
         done = 100 * c["done"] / c["total"] if c["total"] else 0
         bad = 100 * c[FAILED] / c["total"] if c["total"] else 0
+        risk = 100 * c[RISK_ACCEPTED] / c["total"] if c["total"] else 0
         bar = (f"<div class='bar' title='{round(done)}% done'><i class='done' "
                f"style='width:{done:.1f}%'></i><i class='failed' style='width:{bad:.1f}%'>"
-               "</i></div>")
+               f"</i><i class='accepted' style='width:{risk:.1f}%'></i></div>")
         name = f"<b>{e(section)}</b>" if section == "total" else e(section)
         p(f"<tr><td>{name}</td><td>{bar}</td><td>{c['done']}</td><td>{c[FAILED]}</td>"
-          f"<td>{c[TO_DO]}</td><td>{c[NOT_APPLICABLE]}</td><td>{c['total']}</td></tr>")
+          f"<td>{c[TO_DO]}</td><td>{c[RISK_ACCEPTED]}</td><td>{c[NOT_APPLICABLE]}</td>"
+          f"<td>{c['total']}</td></tr>")
     p("</table>")
 
     def source(cs: CheckStatus) -> str:
@@ -264,6 +240,8 @@ def prod_html(ext, comp: Completion, ctx: HtmlContext) -> None:
                 p("<ul>" + "".join(f"<li>{e(x)}</li>" for x in lines) + "</ul>")
             if cs.conflict:
                 p(f"<p>{html_tag('orange', 'conflict')} {e(cs.conflict)}</p>")
+            if cs.acceptance_ended:
+                p(f"<p>{html_tag('red', 'acceptance ended')} {e(cs.acceptance_ended)}</p>")
             p(source(cs) + "</div>")
 
     todo = comp.with_status(TO_DO)
@@ -285,6 +263,13 @@ def prod_html(ext, comp: Completion, ctx: HtmlContext) -> None:
                 if c.applies_if:
                     p(f"<p class='cmd'><b>Applies only if</b>{md(c.applies_if)}</p>")
                 p(source(cs) + "</div>")
+
+    accepted = comp.with_status(RISK_ACCEPTED)
+    if accepted:
+        p(f"<h4>Risk accepted <small>{len(accepted)}</small></h4>")
+        for cs in accepted:
+            p(f"<div class='card grey'><h3>{e(cs.check.title)} <small>{e(cs.check.section)} · "
+              f"{e(cs.check.id)}</small></h3><p>{e(cs.reason)}</p>{source(cs)}</div>")
 
     attested = [cs for cs in comp.with_status(ATTESTED, VERIFIED_ATTESTED, NOT_APPLICABLE)
                 if cs.attestation is not None]

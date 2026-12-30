@@ -8,7 +8,7 @@ from tests.test_findings import STRONG12, TLS13_SUITES, http_info, make
 from tlsscan.compare import ADDED_WITH_CHECKS_LIST, CompareError, compare, load_baseline
 from tlsscan.constants import TLS12, TLS13
 from tlsscan.findings import FINDING_IDS, Finding, Severity, evaluate
-from tlsscan.report import render_html, render_text, to_json
+from tlsscan.report import render_html, render_summary, to_json
 
 
 def report(r):
@@ -74,7 +74,7 @@ class CompareTests(unittest.TestCase):
         self.assertIn("\\x1b[2Jbogus", [x.id for x in c.not_rechecked])
         self.assertEqual(c.baseline_scanned, "\\x1b[2J\\x1b[H")
         f = evaluate(after)
-        text = render_text(after, f, colour=False, brief=False, cmp=c)
+        text = render_summary(after, f, colour=False, cmp=c)
         self.assertIn("evil\\x1b[2J:\\x9b31m", text)
         self.assertTrue(all(ch.isprintable() or ch == "\n" for ch in text))
 
@@ -93,8 +93,7 @@ class CompareTests(unittest.TestCase):
     def test_rendered_in_all_formats(self):
         c = self.changes(self.before)
         f = evaluate(self.before)
-        self.assertIn("CHANGES SINCE BASELINE", render_text(self.before, f, colour=False,
-                                                             brief=True, cmp=c))
+        self.assertIn("CHANGES SINCE BASELINE", render_summary(self.before, f, colour=False, cmp=c))
         self.assertIn("Changes since baseline", render_html(self.before, f, cmp=c))
         self.assertEqual(to_json(self.before, f, cmp=c)["comparison"]["unchanged"][0]["after"],
                          "red")

@@ -9,10 +9,10 @@ from datetime import UTC, datetime
 
 from tlsscan.compare import compare
 from tlsscan.constants import TLS12
-from tlsscan.extension import HtmlContext, TextContext
+from tlsscan.extension import HtmlContext, SummaryContext
 from tlsscan.findings import Finding, Severity, Unknown, evaluate, unknowns
 from tlsscan.kb import KnowledgeBase, annotate, parse_fixes
-from tlsscan.report import render_html, render_text, to_json
+from tlsscan.report import render_html, render_summary, to_json
 from tlsscan.scanner import ScanResult
 
 SECTION, SECTION2 = "dummy", "dummy2"
@@ -46,7 +46,7 @@ class Changes:
     def to_dict(self) -> dict:
         return {"dummy_changes": [self.note]}
 
-    def render_text(self, ctx: TextContext) -> None:
+    def render_summary(self, ctx: SummaryContext) -> None:
         ctx.write("  dummy change: " + self.note)
 
     def render_html(self, ctx: HtmlContext) -> None:
@@ -76,10 +76,8 @@ class Dummy:
     def to_json(self, r, findings):
         return {"seen": sorted(f.id for f in findings if f.id.startswith("dummy-"))}
 
-    def render_text(self, r, ctx):
-        f = ctx.findings.get("dummy-bad")
-        nums = [ctx.fix_numbers[fx.key()] for fx in f.product_fixes] if f else []
-        ctx.write("DUMMY SECTION " + " ".join(f"#{n}" for n in nums))
+    def render_summary(self, r, ctx):
+        ctx.write("DUMMY SUMMARY")
 
     def render_html(self, r, ctx):
         f = ctx.findings.get("dummy-bad")
@@ -140,7 +138,7 @@ class ExtensionTests(unittest.TestCase):
         r.scheme = ""
         ids = {f.id for f in evaluate(r)}
         self.assertEqual(ids, {"dummy-bad"})
-        self.assertIn("offline review", render_text(r, evaluate(r), colour=False))
+        self.assertIn("offline review", render_summary(r, evaluate(r), colour=False))
 
     def test_json_block_checks_and_tool(self):
         r = result(Dummy())
@@ -152,22 +150,21 @@ class ExtensionTests(unittest.TestCase):
         self.assertIn("tlsscan", data["tool"])
         json.dumps(data)
 
-    def test_sections_and_fix_numbers_in_text_and_html(self):
+    def test_section_and_fix_numbers_in_html(self):
         kb, sel = kb_with_dummy_fix()
         r = result(Dummy())
         findings = evaluate(r)
         annotate(findings, kb, sel)
         f = next(f for f in findings if f.id == "dummy-bad")
         self.assertEqual([fx.id for fx in f.product_fixes], ["dummy-fix"])
-        text = render_text(r, findings, colour=False, sel=sel)
-        # The section comes before "How to fix", and names the fix's number there
-        self.assertLess(text.index("DUMMY SECTION"), text.index("HOW TO FIX"))
-        number = text.split("DUMMY SECTION ")[1].split("\n")[0]
-        self.assertRegex(number, r"^#\d+$")
-        self.assertIn(f"{number} Fix it", text.replace("  ", " "))
-        self.assertIn("dummytool 9.9 (tlsscan", text)
         page = render_html(r, findings, sel)
-        self.assertIn("<h2>Dummy section</h2>" + number, page)
+        # The section comes before "How to fix", and names the fix's number there
+        number = page.split("<h2>Dummy section</h2>")[1][:4].split("<")[0].strip()
+        self.assertRegex(number, r"^#\d+$")
+        howto = page.index("<h2 class='howto'>How to fix")
+        self.assertLess(page.index("<h2>Dummy section</h2>"), howto)
+        self.assertIn(f"<h3>{number} Fix it</h3>", page[howto:])
+        self.assertIn("dummytool 9.9 (tlsscan", render_summary(r, findings, colour=False))
         self.assertIn(".dummy{color:red}", page)
         self.assertIn("<title>Dummy report:", page)
 
@@ -180,7 +177,7 @@ class ExtensionTests(unittest.TestCase):
         self.assertIn("dummy warning", cmp.warnings)
         self.assertEqual(cmp.to_dict()["dummy_changes"],
                          ["from " + baseline["started"] + " worse dummy-bad"])
-        self.assertIn("dummy change: from", render_text(r, findings, colour=False, cmp=cmp))
+        self.assertIn("dummy change: from", render_summary(r, findings, colour=False, cmp=cmp))
         self.assertIn("<p>dummy change: from", render_html(r, findings, cmp=cmp))
         # A baseline that did not run the extension's section did not check its finding
         plain = to_json(result(sections=("versions",)), evaluate(result(sections=("versions",))))
