@@ -121,7 +121,8 @@ Testing uses *implicit* TLS: the TLS handshake starts as soon as the connection 
 | Options         | Description                                                  |
 | --------------- | ------------------------------------------------------------ |
 | `--cafile FILE` | Verify the certificate chain against this PEM bundle <br />instead of the system CA store, for internal CAs |
-| `--accept FILE` | accepted risks: findings someone decided to live with until a date (see below) |
+| `--attest FILE` | the attest file: accepted risks, i.e. findings someone decided to live with until a date (see below) |
+| `--from REPORT` | recompute an earlier `--json` report instead of testing (see [Recomputing a report](#recomputing-a-report)) |
 | `--timeout`     | seconds per connection, default 5                            |
 | `--workers`     | parallel connections, default 4; lower it for fragile servers |
 | `--no-ciphers`  | skip cipher-suite enumeration (the slowest part); same as <br />leaving `ciphers` out of `--tests` |
@@ -176,7 +177,7 @@ The other way round, a red or orange finding from a check the baseline did not r
 
 ### Accepted risks
 
-When a red or orange finding cannot be fixed for now, record the decision in a TOML file and pass it with `--accept FILE`. Each entry names a finding id, the worst severity accepted, who accepted it, when, until when and why:
+When a red or orange finding cannot be fixed for now, record the decision in a TOML file, the attest file, and pass it with `--attest FILE` (prodscan's `--attest` file holds the same tables). Each entry names a finding id, the worst severity accepted, who accepted it, when, until when and why:
 
 ```toml
 [findings.server-header]
@@ -189,6 +190,18 @@ ticket = "SEC-142"           # optional: the entry in your risk register
 ```
 
 An accepted finding keeps its severity and stays in the report, in its own "Accepted risk" group with the decision next to it, but it no longer counts toward the verdict or the exit code. An acceptance holds until the end of its `expires` day. After that, or if the finding gets worse than the severity accepted (orange accepted, now red), the finding counts again and the report says why. A finding that turns green says its acceptance can be removed. Every acceptance must expire within a year of its date, so that the decision is made again, and the date cannot be in the future (one day ahead is allowed, for time zones): otherwise a future date would keep an acceptance in force for as long as it likes. With `--compare`, findings whose acceptance began or ended since the baseline are listed as "accepted" and "acceptance ended". The file is read and checked before anything is sent: an unknown finding id, a missing field, a date in the future or a term over a year stops the run with exit code 3. Its text is cleaned like server text before any report shows it.
+
+### Recomputing a report
+
+When only the attest file has changed (a risk accepted, an acceptance renewed), there is no need to scan again. `--from` takes an earlier `--json` report and recomputes it, without testing:
+
+```sh
+tlsscan --from tlsscan-example.com-443-20261230T101502Z.json --attest attest.toml
+```
+
+The findings stay exactly as that scan measured them. Only the attest file and the knowledge base's fixes are applied again (an acceptance recorded in the earlier report is not carried over: give the attest file again), and the verdict and exit code are worked out from the result. Nothing is sent to the server. The reports say so first: the console summary and the HTML report open with "Recomputed … no test was run and nothing was sent", with the date of the scan the measurements come from and how old they are, and the JSON report has a `recomputed` block (`from`, `sha256` of the earlier report, `tool`, `at`, `html`), while its `started` and `finished` stay those of the scan. The HTML report has no Details section: it links to the earlier HTML report when one with the same name sits beside the JSON report. The new reports are named `tlsscan-recomputed-HOST-PORT-TIME.*`.
+
+The product comes from the earlier report (a different `--product` is refused), and the options that say how to test (a target, `--tests`, `--sni`, `--cafile`, `--timeout`, `--workers`, `--no-ciphers`) cannot be given. `--compare` cannot be used either: compare the earlier report itself, which holds the same measurements. The earlier report may have been edited by hand: it is checked (a finding id this version does not know, or a report of another tool, stops the run with exit code 3) and every value of it is cleaned like server text before any report shows it.
 
 ### Exit codes
 

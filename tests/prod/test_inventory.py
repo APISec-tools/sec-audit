@@ -231,6 +231,7 @@ class SettingsTests(unittest.TestCase):
             product = "wso2-is"
             tests = "versions"
             timeout = 2
+            workers = 2
             deployment = "vm"
             targets = ["https://www.test"]
             """)
@@ -241,6 +242,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual((apim.timeout, apim.deployment), (9.0, "k8s"))
         self.assertEqual(apim.prod.deployment, "k8s")
         self.assertEqual((site.timeout, site.deployment), (2.0, "vm"))
+        # workers left out: not set, so the internal-port probes are not limited
+        self.assertEqual((apim.workers, site.workers), (None, 2))
         # The probes and the certificate checks always run
         self.assertEqual(site.sections, {"versions", "certs", "prodsetup"})
         # The probes run once per host: on its first target

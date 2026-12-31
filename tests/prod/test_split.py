@@ -60,11 +60,14 @@ class DependencyTests(unittest.TestCase):
 class TlsscanStaysTlsOnlyTests(unittest.TestCase):
     def test_help_has_no_production_setup_option(self):
         text = build_parser().format_help()
-        for word in ("--config", "--attest", "--with", "--outside", "--port-offset",
+        for word in ("--config", "--with", "--outside", "--port-offset",
                      "--try-default-credentials", "--deployment", "--inventory",
-                     "--dry-run", "prod-setup", "production"):
+                     "--dry-run", "prod-setup", "production", "[checks"):
             with self.subTest(word):
                 self.assertNotIn(word, text)
+        # --attest is shared: both tools call the file of accepted risks the attest
+        # file; tlsscan's holds [findings] tables only
+        self.assertIn("--attest", text)
 
     def test_knowledge_base_has_no_production_setup_data(self):
         for path in sorted(TLS_KB.glob("*.toml")):

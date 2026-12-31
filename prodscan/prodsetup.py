@@ -22,14 +22,20 @@ import base64
 import socket
 import ssl
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 
+from tlsscan import __version__ as tlsscan_version
 from tlsscan.scanner import get_head, host_header, parse_head, permissive_context
 from tlsscan.text import clean_server_text, truncate
 from tlsscan.x509 import CertInfo, X509Error, parse_certificate
 
+from . import __version__
 from .kb import CredentialsProbe, DefaultCert, ProdPath, ProdPort, ProdProfile
+
+# What every HTTP request of prodscan says it is: its probes', and tlsscan's GET /
+# when prodscan runs it, so that a server's logs tell prodscan from tlsscan
+USER_AGENT = f"prodscan/{__version__} (tlsscan/{tlsscan_version})"
 
 # Response headers the path probes keep (lower case)
 _KEPT_HEADERS = ("location", "content-security-policy", "x-frame-options", "www-authenticate")
@@ -193,22 +199,33 @@ def contacts(profile: ProdProfile, port: int, offset: int, *, outside: bool,
 # --- probing ----------------------------------------------------------------------
 
 
-ProgressFn = Callable[[str], None]
+ProgressFn = Callable[..., None]   # progress(step) or progress(step, detail)
+
+# How often the progress says which internal ports are still silent
+WAIT_TICK = 1.0
 
 
 class ProdProber:
     """Runs the prod-setup probes against one host. `port` is the scanned port, whose
-    paths are requested; `sni` names the host in TLS and in the Host header."""
+    paths are requested; `sni` names the host in TLS and in the Host header.
+
+    `workers`: at most that many internal ports are probed at once. None (not set by
+    the user): all of them at once. A port behind a firewall that drops connections
+    answers only when the timeout runs out, so probing them in rounds would add a
+    timeout per round; they are few, and a probe sends nothing."""
 
     def __init__(self, host: str, ip: str, port: int, sni: str | None = None,
-                 timeout: float = 5.0, workers: int = 4, progress: ProgressFn | None = None):
+                 timeout: float = 5.0, workers: int | None = None,
+                 progress: ProgressFn | None = None, user_agent: str = USER_AGENT):
         self.host = host
+        self.user_agent = user_agent
         self.ip = ip
         self.port = port
         self.sni = sni if sni is not None else host
         self.timeout = timeout
-        self.workers = max(1, workers)
-        self.progress = progress or (lambda _msg: None)
+        self.workers = None if workers is None else max(1, workers)
+        self.progress = progress or (lambda *_: None)
+        self.wait_tick = WAIT_TICK
 
     def run(self, profile: ProdProfile, *, offset: int | None = None,
             offset_from: str = "given", outside: bool = False,
@@ -255,11 +272,16 @@ class ProdProber:
         out.portal_paths = [probe(p) for p in profile.paths_with("portal")]
 
         if outside:
-            self.progress("production setup: admin paths and internal ports")
-            out.admin_paths = [probe(p) for p in profile.paths_with("admin")]
+            step = "production setup: admin paths and internal ports"
+            self.progress(step)
             internal = profile.ports_with("internal")
-            with ThreadPoolExecutor(self.workers) as pool:
-                out.internal_ports = list(pool.map(lambda p: self.probe_port(p, offset), internal))
+            size = len(internal) if self.workers is None else min(self.workers, len(internal))
+            with ThreadPoolExecutor(max(1, size)) as pool:
+                # The ports wait in the background while the paths are requested
+                futures = [pool.submit(self.probe_port, p, offset) for p in internal]
+                out.admin_paths = [probe(p) for p in profile.paths_with("admin")]
+                self._wait_for_ports(step, futures)
+                out.internal_ports = [f.result() for f in futures]
         else:
             out.notes.append("admin paths and internal ports were not probed: they matter "
                              "from outside the DMZ, and the scan was not run from there")
@@ -268,6 +290,18 @@ class ProdProber:
             self.progress("production setup: default credentials (one request)")
             out.credentials = self.probe_credentials(profile.credentials_probe, web)
         return out
+
+    def _wait_for_ports(self, step: str, futures: list) -> None:
+        """Wait for the port probes, saying every tick how many have not answered:
+        a firewall that drops connections answers only with silence, until the
+        timeout, and the run should not look stuck meanwhile."""
+        pending = set(futures)
+        while pending:
+            _, pending = wait(pending, timeout=self.wait_tick)
+            if pending:
+                self.progress(step, f"{len(pending)} of {len(futures)} internal ports silent "
+                                    f"so far, waiting up to {self.timeout:g} s (a firewall "
+                                    "may be dropping the connections)")
 
     # One probe each
 
@@ -293,7 +327,8 @@ class ProdProber:
         if not out.open:
             return out
         data, failure = get_head(self.ip, out.port, tls=False, timeout=self.timeout,
-                                 host=host_header(self.sni or self.host, out.port, 80))
+                                 host=host_header(self.sni or self.host, out.port, 80),
+                                 user_agent=self.user_agent)
         head = parse_head(data, ())
         if head is None:
             out.http_error = failure or "no HTTP response to GET /"
@@ -324,7 +359,8 @@ class ProdProber:
     def _get(self, port: int, path: str, headers: tuple[tuple[str, str], ...] = ()):
         data, failure = get_head(self.ip, port, server_name=self.sni, path=path,
                                  host=host_header(self.sni or self.host, port, 443),
-                                 timeout=self.timeout, headers=headers)
+                                 timeout=self.timeout, headers=headers,
+                                 user_agent=self.user_agent)
         return parse_head(data, _KEPT_HEADERS), failure
 
     def probe_path(self, p: ProdPath, port: int) -> PathProbe:

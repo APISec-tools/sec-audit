@@ -129,7 +129,7 @@ class LoadTests(unittest.TestCase):
                 unittest.mock.patch("tlsscan.cli.Scanner") as scanner:
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                code = main(["https://example.test", "--accept", write(d, far)])
+                code = main(["https://example.test", "--attest", write(d, far)])
         self.assertEqual(code, EXIT_ERROR)
         self.assertIn("in the future", err.getvalue())
         scanner.assert_not_called()
@@ -261,18 +261,18 @@ class CliTests(unittest.TestCase):
         text = GOOD.replace("server-header", "pqc")
         with tempfile.TemporaryDirectory() as d:
             path = write(d, text)
-            self.assertEqual(self.run_cli("--accept", path)[0], 1)
+            self.assertEqual(self.run_cli("--attest", path)[0], 1)
             both = text + text.replace("[findings.pqc]", "[findings.mozilla-intermediate]")
             Path(path).write_text(textwrap.dedent(both), encoding="utf-8")
-            code, out, _, _ = self.run_cli("--accept", path)
+            code, out, _, _ = self.run_cli("--attest", path)
         self.assertEqual(code, 0)
         self.assertIn("2 accepted", out)
 
     def test_an_unusable_file_stops_the_run_before_any_scan(self):
         with tempfile.TemporaryDirectory() as d:
-            code, _, err, cls = self.run_cli("--accept", write(d, "[findings.nope]\n"))
+            code, _, err, cls = self.run_cli("--attest", write(d, "[findings.nope]\n"))
         self.assertEqual(code, 3)
-        self.assertIn("tlsscan: --accept:", err)
+        self.assertIn("tlsscan: --attest:", err)
         cls.assert_not_called()
 
 

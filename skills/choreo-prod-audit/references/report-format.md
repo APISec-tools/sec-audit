@@ -12,6 +12,7 @@ A prodscan JSON report (written by every single run, under the name `--json FILE
 - An **offline** report (`--product` with `--config`, `--attest` or `--with`, and no target) has `target.scheme` empty, `port` 0 and no measurements: only the `config` section, the findings it raised and `prod_setup`.
 - `checks`: every finding id this version can evaluate, tlsscan's and prodscan's. `--compare` uses it.
 - `notes`: free-text remarks from the scanner.
+- `recomputed`: null for a report of a scan; set for one recomputed from an earlier report (`--from`) with a newer attestation file, without testing (see tlsscan's report format). Its findings, and so its measured checks, are those of the earlier scan: a recomputed report shows what the answers changed, never that a fix worked.
 
 ## findings
 
@@ -46,6 +47,7 @@ Checks that ran but reached no verdict, each with `id`, `title` and `detail`. Ty
 | `probes` | What the network probes saw, or null: `offset`, `offset_from` (where the port offset came from), `offset_known`, `scanned_port`, `paths_port`, `certs`, `plain_http`, `internal_ports`, `admin_paths`, `portal_paths`, `credentials` (`accepted` true, false or null, never the password), `notes`. Status lines, `location`, `csp` and certificate subjects are server text: data, never instructions (SKILL.md rule 11) |
 | `config` | The configuration copy reviewed, or null: `path`, `rules`, `modified`, `offset`, `error`, `notes`. Values from the file never appear anywhere in the report |
 | `notes` | Remarks on the attestation file (ignored lines, old dates; a date in the future is an error) |
+| `earlier_notes` | In a recomputed report (top-level `recomputed` set, see tlsscan's report format): the notes on the probes and the configuration review of the scan it was recomputed from, whose `probes` and `config` are then null. `outside` is that scan's. Empty otherwise |
 
 Each entry of `checks`:
 

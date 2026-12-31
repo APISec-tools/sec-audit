@@ -10,9 +10,18 @@ from dataclasses import replace
 from datetime import UTC, date, datetime
 
 from tlsscan import __version__ as tlsscan_version
-from tlsscan.cli import TESTS, Parser, write_standalone_page, check_cafile, parse_tests, sections_for
+from tlsscan.cli import (
+    SCAN_OPTIONS,
+    TESTS,
+    Parser,
+    check_cafile,
+    options_given,
+    parse_tests,
+    sections_for,
+    write_standalone_page,
+)
 from tlsscan.compare import CompareError, compare, load_baseline
-from tlsscan.findings import evaluate
+from tlsscan.findings import FINDING_IDS, evaluate
 from tlsscan.kb import KBError, annotate
 from tlsscan.output import (
     DEFAULT,
@@ -25,6 +34,8 @@ from tlsscan.output import (
     write_reports,
 )
 from tlsscan.progress import Progress
+from tlsscan.recompute import RecomputeError, load_report, product_of
+from tlsscan.text import clean_server_text
 from tlsscan.report import render_html, render_summary, to_json
 from tlsscan.scanner import SECTIONS, ScanError, Scanner
 from tlsscan.target import TargetError, host_name_error, parse_target
@@ -33,9 +44,11 @@ from . import __version__
 from .attestview import render_attestations_html
 from .completion import attestation_template
 from .extension import attach
-from .findings import CONFIG
+from .findings import CONFIG, PROD_FINDING_IDS
+from .inventory import DEFAULT_WORKERS
 from .kb import ProdKB
 from .kbview import render_prod_kb_html
+from .prodsetup import USER_AGENT
 from .run import (
     ALWAYS_SECTIONS,
     DEPLOYMENTS,
@@ -154,8 +167,10 @@ def build_parser() -> argparse.ArgumentParser:
                            "of the system CA store (for internal CAs)")
     scan.add_argument("--timeout", type=float, default=5.0,
                       help="seconds per connection (default 5)")
-    scan.add_argument("--workers", type=int, default=4,
-                      help="parallel connections (default 4; lower it for fragile servers)")
+    scan.add_argument("--workers", type=int, default=None,
+                      help="parallel connections (default 4 for the TLS tests, and one per "
+                           "internal port for those probes; set it to limit both, for "
+                           "fragile servers)")
 
     out = ap.add_argument_group("output (the reports always go to files, both of them unless "
                                 "one is named; stdout shows the progress, then a summary)")
@@ -169,6 +184,11 @@ def build_parser() -> argparse.ArgumentParser:
     out.add_argument("--compare", metavar="BASELINE",
                      help="compare with an earlier --json report of the same target: "
                           "findings fixed or worse, checks whose status changed")
+    out.add_argument("--from", dest="recompute", metavar="REPORT",
+                     help="recompute an earlier --json report instead of testing: its "
+                          "findings as measured then, with the --attest file, --with "
+                          "reports and the knowledge base applied again; nothing is sent, "
+                          "and the reports say so")
     out.add_argument("--no-color", action="store_true", help="plain text output")
     out.add_argument("-q", "--quiet", action="store_true",
                      help="no progress: only the summary and the report paths (in a fleet "
@@ -320,6 +340,8 @@ def _main(argv: list[str] | None) -> int:
         return write_standalone_page(args.kb_html, render_prod_kb_html(kb), PROG)
     if args.list_products:
         return list_products(ProdKB.load(args.kb, tls_dirs=args.tls_kb))
+    if args.recompute:
+        return _recompute(parser, args)
     if not args.product:
         parser.error("--product is required, e.g. --product wso2-apim (see --list-products)")
     if not args.target:
@@ -410,8 +432,9 @@ def _main(argv: list[str] | None) -> int:
         with progress:
             progress("connecting")
             scanner = Scanner(host, port, sni=args.sni, timeout=args.timeout,
-                              workers=args.workers, progress=progress, cafile=args.cafile,
-                              scheme=target.scheme.name)
+                              workers=args.workers or DEFAULT_WORKERS, progress=progress,
+                              cafile=args.cafile, scheme=target.scheme.name,
+                              user_agent=USER_AGENT)
             opts = ProbeOptions(outside=args.outside, port_offset=args.port_offset,
                                 try_credentials=args.try_default_credentials)
             result = run_scan(scanner, sections, prod, opts, timeout=args.timeout,
@@ -507,11 +530,98 @@ def _offline(args, kb: ProdKB, prod: ProdSetup, started: datetime) -> int:
     return code if code is not None else outcome(result, findings)
 
 
+# What --from leaves out, besides tlsscan's scan options: what says how to probe or
+# review, and the options that exit before any report
+_NOT_WITH_FROM = (*SCAN_OPTIONS, "outside", "port_offset", "try_default_credentials",
+                  "config", "compare", "attest_template", "attest_html")
+
+
+def _recompute(parser: argparse.ArgumentParser, args) -> int:
+    """--from: the earlier report's findings, with the attest file, the --with reports
+    and the knowledge base applied again. Every input is read and checked; no socket
+    is opened."""
+    started = datetime.now(UTC)
+    if args.target:
+        parser.error("--from recomputes an earlier report: give no target")
+    refused = options_given(parser, args, _NOT_WITH_FROM)
+    if refused:
+        parser.error(f"--from runs no test: {', '.join(refused)} cannot be used with it"
+                     + (" (compare the earlier report itself)" if "--compare" in refused
+                        else ""))
+    kb = _load_kb(args)
+    if kb is None:
+        return EXIT_ERROR
+    try:
+        result = load_report(args.recompute, PROG, FINDING_IDS | PROD_FINDING_IDS)
+    except RecomputeError as e:
+        return _fail(f"--from: {e}")
+    data = result.recomputed.data
+    then = product_of(data)
+    if then is None:
+        return _fail(f"--from: {result.recomputed.path}: it names no product")
+    if args.product and args.product.split(":")[0] != then.split(":")[0]:
+        return _fail(f"--product {args.product}: the earlier report was scanned with "
+                     f"--product {then}; leave --product out to use it")
+    product = args.product or then
+    try:
+        prod = load_prod_setup(kb, product, attest=args.attest,
+                               with_reports=args.with_reports, deployment=args.deployment)
+        if result.scheme:
+            selection = kb.select(product, result.port)
+        else:  # an offline review
+            selection = replace(kb.select(product, 0), note="")
+        prod.load_reports(result.host or None)
+        where = (f"{result.host}-{result.port}" if result.scheme
+                 else f"offline-{prod.product.id}")
+        reports = plan_reports(args.html, args.json,
+                               default_stem(PROG, f"recomputed-{where}", started))
+    except (RunError, KBError, OutputError) as e:
+        return _fail(str(e))
+
+    ext = attach(result)
+    then_prod = data.get("prod_setup") if isinstance(data.get("prod_setup"), dict) else {}
+    ext.outside = then_prod.get("outside") is True
+    ext.earlier_notes = _earlier_notes(then_prod)
+    out = console(reports)
+    colour = _colour(args, out)
+    progress = Progress(out, quiet=args.quiet, colour=colour)
+    progress.say(f"{PROG}: {_product(selection)}, recomputing {result.recomputed.path}: "
+                 "no test is run, nothing is sent")
+    read = _read_line(args, prod)
+    if read:
+        progress.say(f"  {read}")
+    findings = evaluate(result)
+    annotate(findings, kb.tls, selection)
+    prod.accept(findings)
+    prod.complete([prod.evidence_of(result, findings, selection)], [result])
+    code = _output(args, reports, out, colour, result, findings, selection, None, started)
+    return code if code is not None else outcome(result, findings)
+
+
+def _earlier_notes(then: dict) -> list[str]:
+    """The notes of the scan a report is recomputed from: on its probes and its
+    configuration review, or those it carried itself if it was recomputed too."""
+    def strings(value) -> list[str]:
+        return [clean_server_text(x, 1000) for x in value if isinstance(x, str)] \
+            if isinstance(value, list) else []
+    out = strings(then.get("earlier_notes"))
+    probes = then.get("probes")
+    if isinstance(probes, dict):
+        out += strings(probes.get("notes"))
+    config = then.get("config")
+    if isinstance(config, dict) and isinstance(config.get("path"), str):
+        when = config.get("modified")
+        age = f", modified {clean_server_text(when[:10])}" if isinstance(when, str) else ""
+        out.append(f"configuration reviewed: {clean_server_text(config['path'])}{age}")
+        out += strings(config.get("notes"))
+    return out
+
+
 # Options of a single run, which an inventory gives per system instead
 _SINGLE_RUN = ("target", "tests", "port", "sni", "cafile", "html", "json", "compare",
                "product", "list_products", "check_kb", "config", "attest", "attest_template",
                "with_reports", "outside", "port_offset", "deployment",
-               "try_default_credentials")
+               "try_default_credentials", "recompute")
 
 
 def _fleet(parser: argparse.ArgumentParser, args) -> int:

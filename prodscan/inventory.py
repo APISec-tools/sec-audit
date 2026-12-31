@@ -93,7 +93,7 @@ class System:
     port_offset: int | None = None
     cafile: str | None = None
     timeout: float = DEFAULT_TIMEOUT
-    workers: int = DEFAULT_WORKERS
+    workers: int | None = None      # None: not set (the TLS tests use DEFAULT_WORKERS)
     max_config_age_days: int | None = None
     prod: ProdSetup | None = None   # the production-setup inputs, read and checked
     warnings: list[str] = field(default_factory=list)
@@ -298,8 +298,8 @@ def _system(i: int, raw: dict, defaults: dict, base: Path, kb: ProdKB,
     s.timeout = float(m.get("timeout", (int, float), DEFAULT_TIMEOUT, "a number"))
     if not 0 < s.timeout <= 120:
         r.error("'timeout' must be more than 0 and at most 120 seconds")
-    s.workers = m.get("workers", int, DEFAULT_WORKERS, "an integer")
-    if not 1 <= s.workers <= 32:
+    s.workers = m.get("workers", int, None, "an integer")
+    if s.workers is not None and not 1 <= s.workers <= 32:
         r.error("'workers' must be between 1 and 32")
     s.max_config_age_days = m.get("max_config_age_days", int, None, "an integer")
     if s.max_config_age_days is not None and s.max_config_age_days < 0:

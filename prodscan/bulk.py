@@ -28,7 +28,7 @@ from . import __version__
 from .compare import compare_checks, finding_changes
 from .completion import ATTESTED, FAILED, RISK_ACCEPTED, TO_DO, Completion
 from .findings import CONFIG, NAME, PROD_FINDING_SECTIONS, PRODSETUP
-from .inventory import RUN_NAME, Inventory, InvTarget, System, prober_of, sections_of
+from .inventory import DEFAULT_WORKERS, RUN_NAME, Inventory, InvTarget, System, prober_of, sections_of
 from .kb import ProdKB
 from .prodsetup import contacts
 from .run import (
@@ -224,7 +224,8 @@ def _run_system(s: System, kb: ProdKB, inv: Inventory, run_dir: Path, runs: list
         try:
             progress("connecting")
             scanner = Scanner(t.target.host, t.target.port, sni=t.sni, timeout=s.timeout,
-                              workers=s.workers, cafile=s.cafile, scheme=t.target.scheme.name,
+                              workers=s.workers or DEFAULT_WORKERS, cafile=s.cafile,
+                              scheme=t.target.scheme.name, user_agent=USER_AGENT,
                               progress=progress)
             # The configuration review goes with the first target that is reached
             tr.result = run_scan(scanner, sections_of(s, t), s.prod, opts, timeout=s.timeout,

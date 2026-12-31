@@ -7,6 +7,7 @@ import html
 import re
 import shutil
 import textwrap
+from pathlib import Path
 
 from . import __version__
 from .compare import Change, Comparison
@@ -40,12 +41,25 @@ def _tool_line(r: ScanResult) -> str:
     return f"{name} {version}" + (f" (tlsscan {__version__})" if name != "tlsscan" else "")
 
 
-def _accept_file(r: ScanResult) -> str:
-    """Where accepted risks are written: tlsscan's --accept file, or the file the
-    extension names (prodscan's --attest)."""
-    for ext in r.extensions.values():
-        return ext.accept_file
-    return "the --accept file"
+def recompute_line(r: ScanResult) -> str | None:
+    """What a recomputed report (--from) says first: that no test ran, and how old the
+    measurements are. None for a report of a run that tested."""
+    rc = r.recomputed
+    if rc is None:
+        return None
+    days = rc.age_days(r.started)
+    age = "today" if days < 1 else "1 day ago" if days == 1 else f"{days} days ago"
+    return (f"Recomputed {rc.at:%Y-%m-%d %H:%M} UTC from {rc.path}: no test was run and "
+            f"nothing was sent. The measurements are those of the scan of "
+            f"{r.started:%Y-%m-%d %H:%M} UTC ({age}, by {rc.tool or 'an unknown version'}); "
+            f"only the attest file given now, if any, and the knowledge base were applied.")
+
+
+def file_link(path: Path, text: str) -> str:
+    """A link to a local file the run itself found (the earlier report beside --from):
+    a file: URI built from the resolved path, never from a value in a report."""
+    e = html.escape
+    return f"<a href='{e(path.resolve().as_uri(), quote=True)}'>{e(text)}</a>"
 
 
 def _has_verdict(r: ScanResult, findings: list[Finding]) -> bool:
@@ -241,6 +255,9 @@ def to_json(r: ScanResult, findings: list[Finding], sel: Selection | None = None
         "unknown": [u.to_dict() for u in unknowns(r)],
         "product_fixes": [fx.to_dict() for _, fx, _ in entries],
         "comparison": cmp.to_dict() if cmp is not None else None,
+        # Set when this report was recomputed from an earlier one (--from): no test
+        # ran; started and finished are that scan's
+        "recomputed": r.recomputed.to_dict() if r.recomputed is not None else None,
         "protocols": {version_name(v): ok for v, ok in sorted(r.protocols.items(), reverse=True)},
         "ciphers": {
             version_name(v): {
@@ -369,6 +386,8 @@ def render_summary(r: ScanResult, findings: list[Finding], colour: bool,
             w(indent + line)
 
     w(st.bold(f"{_tool_line(r)}  {_where(r)}") + (st.dim(f"  ({r.ip})") if r.ip else ""))
+    if r.recomputed is not None:
+        wrap(recompute_line(r), "")
     if sel is not None:
         w(st.dim("Product: ") + sel.label)
     w(_overall(r, findings, st))
@@ -402,6 +421,10 @@ color:var(--ink);background:var(--bg)}
 main{max-width:960px;margin:0 auto;padding:32px 24px 64px}
 header h1{font-size:26px;margin:0 0 4px}
 header .meta{color:var(--muted);font-size:13px}
+.recomputed{margin:12px 0;padding:12px 16px;border-radius:10px;background:#eef2fb;
+border:1px solid #b9c6e6;color:#24325a;font-size:14px}
+h1 small.tag{font-size:13px;font-weight:600;vertical-align:middle;padding:2px 10px;
+border-radius:999px;background:#24325a;color:#fff}
 .verdict{display:flex;align-items:center;gap:20px;flex-wrap:wrap;margin:24px 0 8px;padding:20px 24px;
 border-radius:12px;background:#fff;border:1px solid var(--line)}
 .pill{font-weight:700;font-size:18px;padding:6px 16px;border-radius:999px;color:#fff}
@@ -499,7 +522,14 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
     p(f"<title>{e(_tool(r)[2])}: {e(_where(r))}</title><style>{css}</style></head><body><main id='top'>")
 
     sni = f" · SNI {e(r.sni)}" if r.sni and r.sni != r.host else ""
-    if r.scheme:
+    if r.recomputed is not None:
+        p(f"<header><h1>{e(_tool(r)[2])}: {e(_where(r))} <small class='tag'>recomputed"
+          f"</small></h1><div class='meta'>"
+          + (f"IP {e(r.ip)}{sni} · scanned" if r.scheme else "reviewed")
+          + f" {r.started:%Y-%m-%d %H:%M} UTC · recomputed {r.recomputed.at:%Y-%m-%d %H:%M}"
+          f" UTC · {e(_tool_line(r))}</div>"
+          f"<div class='recomputed'><b>Not a live test.</b> {e(recompute_line(r))}</div>")
+    elif r.scheme:
         p(f"<header><h1>{e(_tool(r)[2])}: {e(_where(r))}</h1>"
           f"<div class='meta'>IP {e(r.ip)}{sni} · scanned {r.started:%Y-%m-%d %H:%M} UTC "
           f"({_duration(r)}) · {e(_tool_line(r))}</div>")
@@ -525,7 +555,7 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
         nav += ext.html_nav(r)
     if entries and sel is not None:
         nav.append(("howto", "How to fix"))
-    nav.append(("details", "Details"))
+    nav.append(("details", "Earlier report" if r.recomputed is not None else "Details"))
     p("<nav class='jump'><a href='#top' class='top'>↑ Top</a>"
       + "".join(f"<a href='#{e(a, quote=True)}'>{e(label)}</a>" for a, label in nav) + "</nav>")
 
@@ -576,7 +606,7 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
                 p(f"<div class='pref'>{tag} <a href='#fix-{n}'>#{n} {e(fx.title)}</a></div>")
             if sev != Severity.OK and f.accepted is None:
                 p(f"<p class='hint'>To accept this risk instead, until a date: a "
-                  f"<code>[findings.\"{e(f.id)}\"]</code> table ({e(_accept_file(r))})</p>")
+                  f"<code>[findings.\"{e(f.id)}\"]</code> table (the --attest file)</p>")
             p("</div>")
 
     if cmp is not None:
@@ -641,6 +671,19 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
             p(f"<p class='src'>{label}: {links}</p></div>")
 
     p("<h2 id='details'>Details</h2>")
+    if r.recomputed is not None:
+        rc = r.recomputed
+        earlier = (file_link(rc.html, "the earlier HTML report") if rc.html is not None
+                   else "the earlier report")
+        p(f"<p class='recomputed'>Recomputed: what was measured (protocols, cipher suites, "
+          f"certificates, headers, probes) is in {earlier}, from the scan of "
+          f"{r.started:%Y-%m-%d %H:%M} UTC. JSON: <code>{e(rc.path)}</code> "
+          f"(SHA-256 <code>{e(rc.sha256)}</code>).</p>")
+        for note in r.notes:
+            p(f"<p>{e(note)}</p>")
+        p(f"<footer>Recomputed by {e(_tool(r)[0])} from an earlier report: the results are "
+          "what the server accepted at the time of that scan.</footer></main></body></html>")
+        return "".join(parts)
     if r.protocols:
         p("<h4>Protocols</h4><table><tr><th>Version</th><th>Status</th></tr>")
         for ver, ok in sorted(r.protocols.items(), reverse=True):

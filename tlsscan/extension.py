@@ -70,7 +70,6 @@ class Extension(Protocol):
     name: str                                 # its key in the JSON report
     tool: tuple[str, str]                     # the tool's name and version, for headers
     title: str                                # the HTML report's title, e.g. "TLS report"
-    accept_file: str                          # where accepted risks go, e.g. "the --attest file"
     finding_ids: frozenset[str]               # the ids its rules can raise
     finding_sections: Mapping[str, set[str]]  # id -> the sections that evaluate it
     # id -> the sections it is built from, for an id that merges several of them

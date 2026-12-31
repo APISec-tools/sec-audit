@@ -54,12 +54,15 @@ prodscan https://apim.example.com:9443 --product wso2-apim --config ./deployment
 # Offline: no target, nothing is sent
 prodscan --product wso2-is --config ./deployment.toml --attest answers.toml
 
+# The answers changed: recompute the last report with them, without testing again
+prodscan --from prodscan-apim.example.com-9443-20261230T101502Z.json --attest answers.toml
+
 # Which products have a checklist; every check, probe and fix as a searchable page
 prodscan --list-products
 prodscan --kb-html checklists.html
 ```
 
-`--product` is required: `wso2-apim` (API Manager 4.x, components `management` and `gateway`) or `wso2-is` (Identity Server 7.x). The target must be the product's `https://` URL. With a target, the probes and tlsscan's certificate checks always run; `--tests` picks which of tlsscan's other TLS tests run too (`versions`, `ciphers`, `pqc`, `http`, `certs`, default `all`), whose findings the completion report also uses (cipher suites, HSTS, the `Server` header). `--no-color`, `--compare`, `--sni`, `--cafile`, `--timeout` and `--workers` work as in tlsscan.
+`--product` is required: `wso2-apim` (API Manager 4.x, components `management` and `gateway`) or `wso2-is` (Identity Server 7.x). The target must be the product's `https://` URL. With a target, the probes and tlsscan's certificate checks always run; `--tests` picks which of tlsscan's other TLS tests run too (`versions`, `ciphers`, `pqc`, `http`, `certs`, default `all`), whose findings the completion report also uses (cipher suites, HSTS, the `Server` header). `--no-color`, `--compare`, `--sni`, `--cafile`, `--timeout` and `--workers` work as in tlsscan. One difference: the internal ports are all probed at once unless `--workers` is given (or `workers` in an inventory), because a port behind a firewall that drops connections answers only when `--timeout` runs out, and probing them in rounds would add a timeout per round. The admin paths are requested meanwhile, and the progress line says how many ports are still silent. "No answer (filtered)" is the result you want from outside; `--timeout` shortens the wait, at the risk of reporting a slow open port as filtered.
 
 Run `prodscan --help` for every option.
 
@@ -112,7 +115,7 @@ note = "JAVA_OPTS in the helm values, PR #123"
 
 ### Accepted risks
 
-The same file records the risks you decide to live with for a while. A red or orange finding is accepted in a `[findings.<id>]` table, in the format of tlsscan's `--accept` file (see [tlsscan's readme](../readme.md#accepted-risks)), and the part of a check that is still to do with `status = "accepted-risk"`:
+The same file records the risks you decide to live with for a while. A red or orange finding is accepted in a `[findings.<id>]` table, in the format of tlsscan's `--attest` file (see [tlsscan's readme](../readme.md#accepted-risks)), and the part of a check that is still to do with `status = "accepted-risk"`:
 
 ```toml
 [findings."prod-plain-http"]
@@ -148,6 +151,12 @@ The HTML report shows its summary table at the top, under the verdict, and its c
 - **not applicable**: attested so, for a check that says "applies only if …". prodscan never decides this itself, since it cannot see the whole setup: a `deployment.toml` without an LDAP user store says nothing of the secondary user stores, saved in their own files. A red or orange finding behind the check still makes it failed. Not counted in the total.
 
 `--deployment vm` or `--deployment k8s` keeps only the matching commands in the to-do list. `--compare` with an earlier `--json` report lists, besides the findings that changed, the checks whose status changed (progress, regress, new-evidence for a check that fails only through something the baseline could not see, such as a configuration copy it did not have: not a regression, and acceptance-ended for a check whose accepted risk expired or no longer covers a finding). The report format is described in [skills/choreo-prod-audit/references/report-format.md](../skills/choreo-prod-audit/references/report-format.md).
+
+### Recomputing a report
+
+Filling in the attest file is usually done after the scan, a few answers at a time. `--from REPORT.json` recomputes an earlier report with the attest file as it is now, without testing again and without sending anything: the findings stay as that scan measured them (the probes, the TLS tests and the configuration review it ran, including whether it ran from outside), and the attestations, the accepted risks, the `--with` reports and the knowledge base's fixes are applied again. The verdict, the exit code and the completion report are worked out from the result, so that a check measured then stays measured, and a check answered since moves to attested. The product comes from the earlier report: a different `--product` is refused, and so are a target and the options that say how to test or review (`--outside`, `--config`, `--port-offset`, `--try-default-credentials`, `--tests` and the other TLS options), and `--compare` (compare the earlier report itself). `--with` and `--deployment` work as in a scan.
+
+The reports say first that this is a recompute, not a live test: the summary and the HTML report open with "Recomputed … no test was run and nothing was sent", the date of the scan and its age, and the JSON report has a `recomputed` block (the earlier report's path and SHA-256, the tool that scanned, when it was recomputed). `started` and `finished` stay the scan's, and so does `prod_setup.outside`; the probes and the review are not repeated (`prod_setup.probes` and `config` are null), but their notes are kept in `prod_setup.earlier_notes`. The HTML report has no Details section: it links to the earlier HTML report when one with the same name sits beside the JSON report. The reports are named `prodscan-recomputed-HOST-PORT-TIME.*` (`prodscan-recomputed-offline-PRODUCT-…` for an offline review), and a recomputed report can be recomputed again. The earlier report may have been edited: it is checked (another tool's report, or a finding id prodscan does not know, stops the run with exit code 3) and every value of it is cleaned before any report shows it. A fleet run does not take `--from`.
 
 ## Auditing a fleet
 

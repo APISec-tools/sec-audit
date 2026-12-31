@@ -15,11 +15,15 @@ from prodscan.kb import (
     CredentialsProbe,
     DefaultCert,
     ProdPath,
+    ProdKB,
     ProdPort,
     ProdProfile,
 )
 from prodscan.prodsetup import (
+    CertProbe,
     CredentialsResult,
+    PathProbe,
+    PortProbe,
     ProdProber,
     default_cert_match,
     frame_ancestors,
@@ -425,6 +429,80 @@ class ProberLocalTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InternalPortTimingTests(unittest.TestCase):
+    """A firewall that drops connections answers only when the timeout runs out: the
+    internal ports are probed all at once unless --workers limits them, the admin
+    paths are requested meanwhile, and the progress says what is still silent."""
+
+    def setUp(self):
+        self.profile = ProdKB.load().prod_profile("wso2-is")
+        self.internal = self.profile.ports_with("internal")
+        self.assertGreater(len(self.internal), 4)   # more than the TLS tests' default
+
+    def prober(self, workers=None, port=None, path=None, progress=None):
+        prober = ProdProber("h.test", "127.0.0.1", 9443, timeout=5, workers=workers,
+                            progress=progress)
+        prober.probe_cert = lambda p, offset, certs: CertProbe(p.port + offset, p.port, p.name)
+        prober.probe_plain_http = lambda p, offset: PortProbe(p.port + offset, p.port, p.role,
+                                                              p.name)
+        prober.probe_path = path or (lambda p, port: PathProbe(p.path, p.name, p.roles))
+
+        def probe_port(p, offset):
+            (port or (lambda: None))()
+            return PortProbe(p.port + offset, p.port, p.role, p.name, open=False,
+                             detail="no answer (filtered)")
+        prober.probe_port = probe_port
+        return prober
+
+    def test_all_at_once_by_default(self):
+        together = threading.Barrier(len(self.internal), timeout=3)
+        result = self.prober(port=together.wait).run(self.profile, offset=0, outside=True)
+        self.assertEqual(len(result.internal_ports), len(self.internal))
+        self.assertFalse(together.broken)
+
+    def test_workers_limits_them(self):
+        lock, running, most = threading.Lock(), [0], [0]
+
+        def port():
+            with lock:
+                running[0] += 1
+                most[0] = max(most[0], running[0])
+            threading.Event().wait(0.05)
+            with lock:
+                running[0] -= 1
+        self.prober(workers=2, port=port).run(self.profile, offset=0, outside=True)
+        self.assertEqual(most[0], 2)
+
+    def test_admin_paths_are_requested_while_the_ports_wait(self):
+        asked = threading.Event()
+        # A path that is also a portal is requested before the ports start: watch the rest
+        admin_only = ({p.path for p in self.profile.paths_with("admin")}
+                      - {p.path for p in self.profile.paths_with("portal")})
+        self.assertTrue(admin_only)
+
+        def path(p, port):
+            if p.path in admin_only:
+                asked.set()
+            return PathProbe(p.path, p.name, p.roles)
+        waited = []
+        self.prober(port=lambda: waited.append(asked.wait(3)), path=path).run(
+            self.profile, offset=0, outside=True)
+        self.assertEqual(waited, [True] * len(self.internal))
+
+    def test_the_progress_says_what_is_still_silent(self):
+        said = []
+        prober = self.prober(port=lambda: threading.Event().wait(0.3),
+                             progress=lambda step, detail="": said.append((step, detail)))
+        prober.wait_tick = 0.05
+        prober.run(self.profile, offset=0, outside=True)
+        waiting = [d for s, d in said if s == "production setup: admin paths and internal ports"
+                   and d]
+        self.assertTrue(waiting)
+        self.assertEqual(waiting[0], f"{len(self.internal)} of {len(self.internal)} internal "
+                         "ports silent so far, waiting up to 5 s (a firewall may be dropping "
+                         "the connections)")
 
 
 class DryRunContactsTests(unittest.TestCase):

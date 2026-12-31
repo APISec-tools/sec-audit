@@ -4,12 +4,13 @@ A tlsscan JSON report (written by every run, under the name `--json FILE` gives 
 
 ## Verdict
 
-- `verdict`: `red`, `orange`, `green`, or `unknown` when no selected test reached a result. Accepted risks (`--accept`) are left out of it.
+- `verdict`: `red`, `orange`, `green`, or `unknown` when no selected test reached a result. Accepted risks (the `--attest` file) are left out of it.
 - `counts`: `{"green": n, "orange": n, "red": n, "accepted": n, "unknown": n}`. `red` and `orange` count the findings that are not accepted; `accepted` counts the accepted risks, whatever their severity.
 - `target`: `scheme` (from the target URL, e.g. `https`, `ldaps`, `tls`), `host`, `port`, `ip`, `sni`, and `product`. `product` is null without `--product`; otherwise it has `id`, `name`, `versions`, `components`, `reviewed` and `note`. `note` is set when the port did not identify one component, so the fixes for all components are listed.
 - `sections`: the tests that ran (`versions`, `ciphers`, `groups`, `http`, `certs`). `http` is never there for a scheme other than `https` or `wss`, so `server-header` and `hsts` are absent too: that is expected, not a fix.
 - `checks`: every finding id this tlsscan version can evaluate. `--compare` uses it to tell a check the baseline's tlsscan did not have from a new problem.
 - `notes`: free-text remarks from the scanner, for example why no TLS handshake was possible.
+- `recomputed`: null for a report of a scan. Set when the report was recomputed from an earlier one (`--from`), without testing: `from` (the earlier report), `sha256` (of its bytes), `tool` (what scanned), `at` (when it was recomputed), `html` (the earlier HTML report, or null). The findings are those of that scan, whose time `started` and `finished` still give; only the accepted risks and the fixes were applied again. The measurement fields (`ciphers`, `groups`, `certificate`, `http`…) are empty: read them in the earlier report. A recomputed report proves nothing about the server's state now: to check a fix, scan again.
 
 ## findings
 
@@ -25,7 +26,7 @@ A list, sorted red, then orange, then green. Each entry:
 | `evidence` | What was measured, e.g. `"TLS 1.2: TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256"` or `"Server: nginx/1.25.3"` |
 | `fix` | Generic, product-neutral fix text |
 | `product_fixes` | Knowledge-base fixes that resolve this finding, as `"PRODUCT:FIX_ID"` strings. Empty without `--product` |
-| `accepted` | Null, or the accepted risk that covers this red or orange finding (`--accept`): `severity` (the worst severity accepted), `by`, `date`, `expires`, `reason`, `ticket`. The finding keeps its `severity` but does not count toward `verdict` or the exit code. Someone decided this: do not fix it unless the user asks |
+| `accepted` | Null, or the accepted risk that covers this red or orange finding (the `--attest` file): `severity` (the worst severity accepted), `by`, `date`, `expires`, `reason`, `ticket`. The finding keeps its `severity` but does not count toward `verdict` or the exit code. Someone decided this: do not fix it unless the user asks |
 | `acceptance_note` | Null, or why an acceptance of this finding does not cover it: it expired, the finding is now worse than the severity accepted, or the finding is green and the acceptance can be removed |
 
 ## product_fixes (top level)

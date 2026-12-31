@@ -133,6 +133,8 @@ Check ids are a contract: never rename one in the file. Take every id from the r
 
 To let the user or an approver review the file without reading TOML, write it as a page: `prodscan --product PRODUCT_ID --attest FILE --attest-html "$TMPDIR/attestations.html"`. It sends nothing.
 
+When only the attestation file changed since the baseline, recompute the baseline with it instead of scanning again: `prodscan --from "$TMPDIR/prod-baseline.json" --attest FILE --json "$TMPDIR/prod-recomputed.json"`, with the same `--with` reports as the baseline. It sends nothing and keeps the baseline's measurements, so it shows what the answers changed in the completion report, never that a fix worked (rule 7). Say so when you report it: the report's `recomputed` block is set, and its first line says no test was run.
+
 ## Step 9: Rescan with --compare
 
 Once the user has applied or deployed the changes, refreshed the copy of `deployment.toml` and told you so, run the same commands as the baseline, with `--attest FILE` and `--compare "$TMPDIR/prod-baseline.json"`:

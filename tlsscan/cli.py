@@ -29,6 +29,7 @@ from .output import (
 )
 from .kbview import render_kb_html
 from .progress import Progress
+from .recompute import RecomputeError, load_report, product_of
 from .report import render_html, render_summary, to_json
 from .scanner import SECTIONS, ScanError, Scanner
 from .target import SCHEMES, TargetError, host_name_error, parse_target
@@ -180,8 +181,12 @@ EXAMPLES = (
     "https://localhost:9443 --product wso2-apim --html report.html",
     "https://example.com --json before.json",
     "https://example.com --compare before.json",
-    "https://example.com --accept accepted-risks.toml",
+    "https://example.com --attest attest.toml",
+    "--from tlsscan-example.com-443-20261230T101502Z.json --attest attest.toml",
 )
+
+# What --from leaves out: a target, and the options that say how to test it
+SCAN_OPTIONS = ("tests", "port", "sni", "cafile", "no_ciphers", "timeout", "workers")
 
 
 def _wrap_items(head: str, items: list[str], width: int = 78) -> list[str]:
@@ -213,7 +218,7 @@ def _epilog() -> str:
         *_wrap_items("schemes:", schemes),
         "",
         "exit codes: 0 all green, 1 some orange, 2 some red, 3 no verdict (usage error,",
-        "scan failure, or no test reached a result). Accepted risks (--accept) do not count.",
+        "scan failure, or no test reached a result). Accepted risks (--attest) do not count.",
         "",
         "Only scan servers you own or are authorised to test.",
     ])
@@ -262,10 +267,16 @@ def build_parser() -> argparse.ArgumentParser:
     out.add_argument("--compare", metavar="BASELINE",
                      help="compare with an earlier --json report of the same target: "
                           "shows what was fixed, what got worse and what is unchanged")
-    out.add_argument("--accept", metavar="FILE",
-                     help="accepted risks: red or orange findings, by id, that someone "
-                          "accepted until a date, with a reason; they are reported apart and "
-                          "do not count toward the verdict or the exit code")
+    out.add_argument("--attest", metavar="FILE",
+                     help="the attest file: accepted risks, i.e. red or orange findings, by "
+                          "id, that someone accepted until a date, with a reason; they are "
+                          "reported apart and do not count toward the verdict or the exit "
+                          "code")
+    out.add_argument("--from", dest="recompute", metavar="REPORT",
+                     help="recompute an earlier --json report instead of testing: its "
+                          "findings as measured then, with the --attest file and the "
+                          "knowledge base applied again; nothing is sent, and the reports "
+                          "say so")
     out.add_argument("--no-color", action="store_true", help="plain text output")
     out.add_argument("-q", "--quiet", action="store_true",
                      help="no progress: only the summary and the report paths")
@@ -377,9 +388,11 @@ def _main(argv: list[str] | None) -> int:
             return EXIT_ERROR
         if args.kb_html:
             return write_standalone_page(args.kb_html, render_kb_html(kb))
+    if args.recompute:
+        return _recompute(parser, args, kb, started)
     if not args.target:
         parser.error("a target is required, e.g. tlsscan https://example.com "
-                     "(or use --list-products / --check-kb; see --help)")
+                     "(or use --from / --list-products / --check-kb; see --help)")
     if not any(c in args.target for c in ":/."):
         # A bare word: an option typed without its dashes ("list-products", "help")?
         hint = parser.option_hint(args.target)
@@ -425,14 +438,14 @@ def _main(argv: list[str] | None) -> int:
             return EXIT_ERROR
 
     acceptances = None
-    if args.accept:
+    if args.attest:
         try:
-            acceptances = load_acceptances(args.accept, FINDING_IDS)
+            acceptances = load_acceptances(args.attest, FINDING_IDS)
         except AcceptanceError as e:
-            print(f"tlsscan: --accept: {e}", file=sys.stderr)
+            print(f"tlsscan: --attest: {e}", file=sys.stderr)
             return EXIT_ERROR
         for note in acceptances.notes:
-            print(f"tlsscan: --accept: {note}", file=sys.stderr)
+            print(f"tlsscan: --attest: {note}", file=sys.stderr)
 
     selection = None
     if args.product:
@@ -454,7 +467,8 @@ def _main(argv: list[str] | None) -> int:
     progress = Progress(out, live=out.isatty(), quiet=args.quiet, colour=colour)
     product = f" ({selection.product.name})" if selection is not None else ""
     progress.say(f"tlsscan: {target}{product}")
-    read = [f"{args.accept} ({len(acceptances.entries)} accepted risks)"] if acceptances else []
+    read = [f"{args.attest} (attest file, {len(acceptances.entries)} accepted risks)"
+            ] if acceptances else []
     read += [f"{args.compare} (baseline)"] if args.compare else []
     if read:
         progress.say("  read " + ", ".join(read))
@@ -487,9 +501,96 @@ def _main(argv: list[str] | None) -> int:
     finish(out, render_summary(result, findings, colour, selection, cmp), written,
            (datetime.now(UTC) - started).total_seconds(), quiet=args.quiet)
 
+    return _exit_code(result, findings)
+
+
+def _exit_code(result, findings) -> int:
     if not any(result.protocols.values()):
         return EXIT_ERROR
     if not findings and unknowns(result):
         return EXIT_ERROR  # nothing could be concluded
     return {Severity.OK: EXIT_OK, Severity.COULD: EXIT_COULD,
             Severity.MUST: EXIT_MUST}[verdict(findings)]
+
+
+def options_given(parser: argparse.ArgumentParser, args: argparse.Namespace,
+                  dests) -> list[str]:
+    """The options among `dests` that the command line set (as --name), for refusing
+    those that do not go with another one. A tool's parser may lack some of them."""
+    return [f"--{d.replace('_', '-')}" for d in dests
+            if hasattr(args, d) and getattr(args, d) != parser.get_default(d)]
+
+
+def _recompute(parser, args, kb: KnowledgeBase | None, started: datetime) -> int:
+    """--from: the earlier report's findings, with the attest file and the knowledge
+    base applied again. Every input is read and checked; no socket is opened."""
+    if args.target:
+        parser.error("--from recomputes an earlier report: give no target")
+    refused = options_given(parser, args, SCAN_OPTIONS)
+    if refused:
+        parser.error(f"--from runs no test: {', '.join(refused)} cannot be used with it")
+    if args.compare:
+        parser.error("--from cannot be used with --compare: compare the earlier report "
+                     "itself (--compare), it holds the same measurements")
+    try:
+        result = load_report(args.recompute, "tlsscan", FINDING_IDS)
+    except RecomputeError as e:
+        print(f"tlsscan: --from: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    then = product_of(result.recomputed.data)
+    if args.product and then and args.product.split(":")[0] != then.split(":")[0]:
+        print(f"tlsscan: --product {args.product}: the earlier report was scanned with "
+              f"--product {then}; leave --product out to use it", file=sys.stderr)
+        return EXIT_ERROR
+    product = args.product or then
+    selection = None
+    if product:
+        kb = kb or KnowledgeBase.load(args.kb)
+        if kb.errors:
+            for err in kb.errors:
+                print(f"tlsscan: knowledge base: {err}", file=sys.stderr)
+            return EXIT_ERROR
+        try:
+            selection = kb.select(product, result.port)
+        except KBError as e:
+            print(f"tlsscan: {e}", file=sys.stderr)
+            return EXIT_ERROR
+    acceptances = None
+    if args.attest:
+        try:
+            acceptances = load_acceptances(args.attest, FINDING_IDS)
+        except AcceptanceError as e:
+            print(f"tlsscan: --attest: {e}", file=sys.stderr)
+            return EXIT_ERROR
+        for note in acceptances.notes:
+            print(f"tlsscan: --attest: {note}", file=sys.stderr)
+    try:
+        reports = plan_reports(args.html, args.json, default_stem(
+            "tlsscan", f"recomputed-{result.host}-{result.port}", started))
+    except OutputError as e:
+        print(f"tlsscan: {e}", file=sys.stderr)
+        return EXIT_ERROR
+
+    out = console(reports)
+    colour = use_colour(args.no_color, out)
+    progress = Progress(out, live=out.isatty(), quiet=args.quiet, colour=colour)
+    progress.say(f"tlsscan: recomputing {result.recomputed.path}: no test is run, "
+                 "nothing is sent")
+    if acceptances is not None:
+        progress.say(f"  read {args.attest} (attest file, {len(acceptances.entries)} "
+                     "accepted risks)")
+    findings = evaluate(result)
+    if selection is not None:
+        annotate(findings, kb, selection)
+    if acceptances is not None:
+        apply_acceptances(findings, acceptances.entries)
+    try:
+        written = write_reports(reports, {
+            "json": lambda: json.dumps(to_json(result, findings, selection), indent=2),
+            "html": lambda: render_html(result, findings, selection)})
+    except OutputError as e:
+        print(f"tlsscan: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    finish(out, render_summary(result, findings, colour, selection), written,
+           (datetime.now(UTC) - started).total_seconds(), quiet=args.quiet)
+    return _exit_code(result, findings)

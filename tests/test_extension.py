@@ -62,7 +62,6 @@ class Dummy:
     name: str = "dummy"
     tool: tuple[str, str] = ("dummytool", "9.9")
     title: str = "Dummy report"
-    accept_file: str = "the dummy file"
     finding_ids: frozenset[str] = frozenset({"dummy-bad", "dummy-merged"})
     finding_sections: dict = field(default_factory=lambda: {
         "dummy-bad": {SECTION}, "dummy-merged": {SECTION, SECTION2}})

@@ -66,7 +66,7 @@ class Run:
             for name in self.existing:
                 Path(name).write_text("earlier run")
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
-                    mock.patch("prodscan.cli.Scanner", return_value=scanner), \
+                    mock.patch("prodscan.cli.Scanner", return_value=scanner) as scanner_class, \
                     mock.patch("prodscan.run.ProdProber", prober):
                 code = main(self.argv)
             self.reports = {f.suffix[1:]: f.read_text(encoding="utf-8")
@@ -76,6 +76,7 @@ class Run:
             os.chdir(here)
             tmp.cleanup()
         self.scanner, self.prober = scanner, prober
+        self.scanner_class = scanner_class
         return code, out.getvalue(), err.getvalue()
 
     @property
@@ -370,6 +371,17 @@ class ScanTests(unittest.TestCase):
         self.config = self.files.write("deployment.toml",
                                        APIM_SHIPPED.replace('[server]\n',
                                                             '[server]\noffset = 4\n', 1))
+
+    def test_workers_limit_the_port_probes_only_when_given(self):
+        """Not given, --workers leaves the TLS tests at 4 and lets the prober probe
+        every internal port at once; given, it limits both."""
+        for argv, scanner_workers, prober_workers in (((), 4, None), (("--workers", "2"), 2, 2)):
+            with self.subTest(argv=argv):
+                run = Run("https://h.test", "--product", "wso2-apim", *argv,
+                          result=scan_result(), prod=probes())
+                run()
+                self.assertEqual(run.scanner_class.call_args.kwargs["workers"], scanner_workers)
+                self.assertEqual(run.prober.call_args.kwargs["workers"], prober_workers)
 
     def test_probes_get_the_options_and_the_config_offset(self):
         run = Run("https://h.test:9447", "--product", "wso2-apim:management", "--tests",

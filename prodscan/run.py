@@ -86,7 +86,7 @@ class ProdSetup:
         return None, ""
 
     def add_to(self, result: ScanResult, scanner: Scanner, sections: set[str],
-               opts: ProbeOptions, *, timeout: float, workers: int,
+               opts: ProbeOptions, *, timeout: float, workers: int | None,
                progress: ProgressFn | None = None, with_config: bool = True) -> None:
         """Add the configuration review and the network probes to a scan's result."""
         ext = attach(result)
@@ -95,6 +95,7 @@ class ProdSetup:
             result.sections.add(CONFIG)
         if PRODSETUP in sections:
             offset, offset_from = self.offset(opts)
+            # The prober's requests always say prodscan (its default User-Agent)
             prober = ProdProber(scanner.host, scanner.ip, scanner.port, sni=scanner.sni,
                                 timeout=timeout, workers=workers, progress=progress)
             ext.prod = prober.run(self.profile, offset=offset, offset_from=offset_from,
@@ -114,8 +115,8 @@ class ProdSetup:
                      if selection is not None and len(selection.components) == 1 else None)
         ext = result.extensions.get(NAME)
         prod = ext.prod if ext is not None else None
-        return evidence_from_scan(findings, component, result.sections,
-                                  outside=prod is not None and prod.outside)
+        outside = prod.outside if prod is not None else ext is not None and ext.outside
+        return evidence_from_scan(findings, component, result.sections, outside=outside)
 
     def complete(self, evidence: Iterable[Evidence],
                  results: Iterable[ScanResult] = ()) -> Completion:
@@ -175,7 +176,7 @@ def config_age_days(config: ConfigReview, today: date | None = None) -> int | No
 
 
 def scan(scanner: Scanner, sections: set[str], prod: ProdSetup | None = None,
-         opts: ProbeOptions | None = None, *, timeout: float, workers: int,
+         opts: ProbeOptions | None = None, *, timeout: float, workers: int | None,
          progress: ProgressFn | None = None, with_config: bool = True) -> ScanResult:
     """Scan one target: the TLS sections, then the production-setup probes and the
     configuration review. Raises ScanError."""

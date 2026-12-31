@@ -958,6 +958,8 @@ class Unknown:
 
 
 def unknowns(r: ScanResult) -> list[Unknown]:
+    if r.recomputed is not None:
+        return list(r.recomputed.unknowns)
     out: list[Unknown] = []
     if _legacy_hello_checked(r):
         version = version_name(_highest_legacy(r))
@@ -1205,7 +1207,10 @@ FINDING_INPUTS = {"mozilla-intermediate": {"ciphers", "groups"}}
 
 
 def finding_ids(r: ScanResult) -> frozenset[str]:
-    """Every finding id this scan could raise: tlsscan's, and its extensions'."""
+    """Every finding id this scan could raise: tlsscan's, and its extensions' (for a
+    recomputed result, those of the scan it was recomputed from)."""
+    if r.recomputed is not None:
+        return r.recomputed.checks
     return FINDING_IDS.union(*(ext.finding_ids for ext in r.extensions.values()))
 
 
@@ -1228,7 +1233,13 @@ def finding_inputs(r: ScanResult) -> dict[str, set[str]]:
 def evaluate(result: ScanResult) -> list[Finding]:
     """Run all rules, tlsscan's and the extensions' (see extension.py); return the
     findings sorted red, orange, green. A result that ran none of tlsscan's
-    sections (an extension's offline review) has no TLS handshake to report."""
+    sections (an extension's offline review) has no TLS handshake to report. A
+    recomputed result (--from) runs no rule: its findings are the ones measured then,
+    fresh copies, without the fixes and acceptances of the earlier run."""
+    if result.recomputed is not None:
+        return sorted((replace(f, evidence=list(f.evidence), product_fixes=[], accepted=None,
+                               acceptance_note="") for f in result.recomputed.findings),
+                      key=lambda f: -f.severity)
     scanned = bool(result.sections & set(SECTIONS))
     if scanned and not any(result.protocols.values()):
         return [Finding(

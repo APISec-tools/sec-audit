@@ -55,6 +55,7 @@ class FakeScanner:
                  cafile=None, scheme="https"):
         if host == "down.test":
             raise ScanError(f"{host}:{port}: connect: <refused>")
+        assert isinstance(workers, int), "the TLS tests always get a number of workers"
         self.host, self.port, self.sni, self.ip = host, port, sni or host, "192.0.2.1"
         FakeScanner.made.append(self)
 

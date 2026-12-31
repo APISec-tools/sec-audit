@@ -116,7 +116,7 @@ def prod_json(ext, comp: Completion) -> dict:
     return {
         "product": comp.product_id, "name": comp.product_name, "reviewed": comp.reviewed,
         "guidelines": comp.guidelines, "deployment": comp.deployment,
-        "outside": ext.prod is not None and ext.prod.outside,
+        "outside": ext.prod.outside if ext.prod is not None else ext.outside,
         "probes": _probes_json(ext),
         "config": {"path": cfg.path, "rules": cfg.rules, "modified": _iso(cfg.modified),
                    "offset": cfg.offset, "error": cfg.error, "notes": cfg.notes}
@@ -124,13 +124,15 @@ def prod_json(ext, comp: Completion) -> dict:
         "summary": comp.summary(),
         "checks": [_check_json(cs) for cs in comp.checks],
         "notes": comp.notes,
+        # A recomputed report's notes from the scan it was recomputed from (--from)
+        "earlier_notes": ext.earlier_notes,
     }
 
 
 def _prod_notes(ext, comp: Completion) -> list[str]:
     """What the reader needs to trust the production-setup numbers: where the port
     offset came from, how old the configuration copy is, attestation-file notes."""
-    out = []
+    out = list(ext.earlier_notes)
     if ext.prod is not None:
         out += ext.prod.notes
     if ext.config is not None:

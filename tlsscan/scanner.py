@@ -37,6 +37,7 @@ from .x509 import CertInfo, X509Error, parse_certificate
 
 if TYPE_CHECKING:
     from .extension import Extension
+    from .recompute import Recomputed
 
 CHUNK = 64  # cipher-list size used when a server rejects big hellos
 
@@ -163,9 +164,15 @@ def host_header(name: str, port: int, default_port: int) -> str:
     return name if port == default_port else f"{name}:{port}"
 
 
+# What tlsscan's requests say they are. A tool built on tlsscan passes its own to
+# get_head and Scanner, so that a server's logs tell the two apart.
+USER_AGENT = f"tlsscan/{__version__}"
+
+
 def get_head(ip: str, port: int, *, host: str, timeout: float, path: str = "/",
              server_name: str | None = None, tls: bool = True,
-             headers: Sequence[tuple[str, str]] = ()) -> tuple[bytes, str | None]:
+             headers: Sequence[tuple[str, str]] = (),
+             user_agent: str = USER_AGENT) -> tuple[bytes, str | None]:
     """Send one `GET path` without a body and read the head of the final response.
 
     Returns the bytes that arrived and, if the exchange failed, the error, cleaned
@@ -173,7 +180,7 @@ def get_head(ip: str, port: int, *, host: str, timeout: float, path: str = "/",
     no response at all. Over TLS (`tls`), with SNI `server_name`, the certificate is
     not verified: callers look at the response, not at trust.
     """
-    lines = [f"GET {path} HTTP/1.1", f"Host: {host}", f"User-Agent: tlsscan/{__version__}",
+    lines = [f"GET {path} HTTP/1.1", f"Host: {host}", f"User-Agent: {user_agent}",
              "Accept: */*", *(f"{k}: {v}" for k, v in headers), "Connection: close"]
     request = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii", "replace")
     data, failure = bytearray(), None
@@ -455,6 +462,9 @@ class ScanResult:
     # attaches nothing
     extensions: dict[str, Extension] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    # Set when the result was rebuilt from an earlier --json report (--from): no test
+    # ran, and evaluate() and unknowns() return what that report measured
+    recomputed: Recomputed | None = None
 
     @property
     def tls13(self) -> bool:
@@ -478,8 +488,10 @@ class Scanner:
         progress: ProgressFn | None = None,
         cafile: str | None = None,
         scheme: str = "https",
+        user_agent: str = USER_AGENT,
     ):
         self.host = host
+        self.user_agent = user_agent    # for the http section's GET /
         self.scheme = scheme
         self.port = port
         self.sni = sni if sni is not None else host
@@ -639,7 +651,7 @@ class Scanner:
         self.progress("HTTP headers")
         data, failure = get_head(self.ip, self.port, server_name=self.sni,
                                  host=host_header(self.sni or self.host, self.port, 443),
-                                 timeout=self.timeout)
+                                 timeout=self.timeout, user_agent=self.user_agent)
         if failure and not data:
             return HttpInfo(error=f"HTTPS request failed: {failure}")
         return parse_response_head(data, failure)

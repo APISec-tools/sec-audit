@@ -1,5 +1,6 @@
 """Accepted risks: red or orange findings that someone accountable decided to live
-with for a while, with a reason (--accept FILE).
+with for a while, with a reason, in an attest file (--attest FILE; prodscan's
+attest file holds the same tables, beside its checklist answers).
 
 An accepted finding keeps its severity in every report, shown apart with who
 accepted it, when, until when and why, but it no longer counts toward the verdict or
@@ -42,7 +43,7 @@ MAX_FILE_SIZE = 1024 * 1024
 
 
 class AcceptanceError(Exception):
-    """The acceptance file is unusable (a usage error: exit 3)."""
+    """The attest file is unusable (a usage error: exit 3)."""
 
 
 @dataclass(frozen=True)
@@ -211,13 +212,16 @@ def read_toml(path: str | Path, what: str, error: type[Exception]) -> dict:
 
 def load_acceptances(path: str | Path, known_ids: Iterable[str], *,
                      today: date | None = None) -> Acceptances:
-    """Read and validate an acceptance file (tlsscan --accept). Every problem is listed
-    in one AcceptanceError."""
-    doc = read_toml(path, "an acceptance file", AcceptanceError)
+    """Read and validate tlsscan's attest file (--attest). Every problem is listed in
+    one AcceptanceError."""
+    doc = read_toml(path, "an attest file", AcceptanceError)
     errors: list[str] = []
     out = Acceptances(str(path))
     for key in sorted(set(doc) - {"findings"}):
-        errors.append(f"unknown key '{clean_server_text(key)}' (expected [findings.<id>] tables)")
+        theirs = ("; product and [checks] tables are prodscan's: give this file to prodscan "
+                  "--attest" if key in ("product", "checks") else "")
+        errors.append(f"unknown key '{clean_server_text(key)}' (tlsscan's attest file holds "
+                      f"[findings.<id>] tables only{theirs})")
     out.entries = parse_acceptances(doc.get("findings", {}), known_ids, errors, out.notes,
                                     today=today)
     if errors:

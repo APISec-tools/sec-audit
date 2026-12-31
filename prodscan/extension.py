@@ -35,10 +35,14 @@ class ProdSetupExtension:
     prod: ProdSetupResult | None = None      # the network probes ("prodsetup" section)
     config: ConfigReview | None = None       # the deployment.toml review ("config" section)
     completion: Completion | None = None
+    # For a result recomputed from an earlier report (--from), which has no probes or
+    # review to read them from: whether that scan ran from outside the DMZ, and its
+    # notes on the probes and the review (cleaned)
+    outside: bool = False
+    earlier_notes: list[str] = field(default_factory=list)
 
     name: str = NAME
     tool: tuple[str, str] = ("prodscan", __version__)
-    accept_file: str = "the --attest file"
     title: str = "Production setup report"
     finding_ids: frozenset[str] = PROD_FINDING_IDS
     finding_sections: dict[str, set[str]] = field(

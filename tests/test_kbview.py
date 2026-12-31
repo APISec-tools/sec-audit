@@ -151,7 +151,7 @@ class FindingIdTests(unittest.TestCase):
                 self.assertNotIn(table, card)
             else:
                 self.assertIn(table, card)
-                self.assertIn("the --accept file", card)
+                self.assertIn("the --attest file", card)
 
     def test_an_accepted_finding_shows_no_accept_table(self):
         from datetime import date
@@ -204,10 +204,12 @@ class WebLinkTests(unittest.TestCase):
         self.assertNotIn("href='javascript", page)
 
     def test_only_the_helper_writes_a_link_from_a_variable(self):
-        """Every href built from a value goes through web_link, except in-page anchors
-        and the fleet index's links to the report files it wrote itself."""
+        """Every href built from a value goes through web_link, except in-page anchors,
+        the fleet index's links to the report files it wrote itself, and file_link's to
+        the earlier report a recompute found beside --from."""
         root = Path(__file__).resolve().parent.parent
-        allowed = {("tlsscan/report.py", "web_link"), ("prodscan/bulk.py", "rel")}
+        allowed = {("tlsscan/report.py", "web_link"), ("prodscan/bulk.py", "rel"),
+                   ("tlsscan/report.py", "path")}
         for path in [*root.glob("tlsscan/*.py"), *root.glob("prodscan/*.py")]:
             rel = str(path.relative_to(root))
             for m in re.finditer(r"href='\{(?:e\()?(\w+)", path.read_text()):
