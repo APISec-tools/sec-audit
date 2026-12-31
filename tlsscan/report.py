@@ -321,7 +321,8 @@ class Style:
 
     def badge(self, sev: Severity) -> str:
         if self.on:
-            return self.sev(sev, {Severity.MUST: "●", Severity.COULD: "●", Severity.OK: "✓"}[sev])
+            # A shape per level, not only a colour: red and green look alike to many
+            return self.sev(sev, {Severity.MUST: "✗", Severity.COULD: "!", Severity.OK: "✓"}[sev])
         return {Severity.MUST: "[MUST]", Severity.COULD: "[COULD]", Severity.OK: "[OK]"}[sev]
 
 
@@ -396,7 +397,7 @@ def render_summary(r: ScanResult, findings: list[Finding], colour: bool,
             note = st.dim(f"  {f.acceptance_note}") if f.acceptance_note else ""
             w(f"  {st.badge(f.severity)} {f.title}  " + st.dim(f"({f.id})") + note)
     for f in _accepted(findings):
-        w(f"  {'!' if st.on else '[accepted]'} {f.title}  "
+        w(f"  {'–' if st.on else '[accepted]'} {f.title}  "
           + st.dim(f"({f.id}: {f.severity.colour}, accepted until "
                    f"{f.accepted.expires.isoformat()})"))
     for u in unknowns(r):
@@ -413,8 +414,8 @@ def render_summary(r: ScanResult, findings: list[Finding], colour: bool,
 # --- HTML ----------------------------------------------------------------------
 
 CSS = """
-:root{--red:#c62828;--red-bg:#fdecea;--orange:#d9670b;--orange-bg:#fff3e6;
---green:#2e7d32;--green-bg:#edf7ed;--ink:#1d1d1f;--muted:#6e6e73;--line:#e3e3e8;--bg:#f6f6f8}
+:root{--red:#9b1c1c;--red-bg:#fbeaea;--orange:#a15c07;--orange-bg:#fdf2e4;
+--green:#0f766e;--green-bg:#e7f5f3;--grey:#6e6e73;--ink:#1d1d1f;--muted:#6e6e73;--line:#e3e3e8;--bg:#f6f6f8}
 *{box-sizing:border-box}
 body{margin:0;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
 color:var(--ink);background:var(--bg)}
@@ -431,20 +432,28 @@ border-radius:12px;background:#fff;border:1px solid var(--line)}
 .pill.red{background:var(--red)}.pill.orange{background:var(--orange)}.pill.green{background:var(--green)}
 .counts{display:flex;gap:18px;font-size:14px}
 .counts .count{display:inline-flex;align-items:center;gap:6px}
-.dot{width:10px;height:10px;border-radius:50%;display:inline-block}
-.dot.red{background:var(--red)}.dot.orange{background:var(--orange)}.dot.green{background:var(--green)}
+.mark{display:inline-flex;align-items:center;justify-content:center;width:1.15em;height:1.15em;
+border-radius:50%;font:normal 700 .75em/1 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+color:#fff;vertical-align:.1em;margin-right:.35em;flex:none}
+.mark.red{background:var(--red)}.mark.orange{background:var(--orange)}.mark.green{background:var(--green)}
+.mark.grey{background:var(--grey)}.mark.none{background:#fff;color:var(--muted);box-shadow:inset 0 0 0 1.5px var(--muted)}
+.tag .mark{width:auto;height:auto;background:none;color:inherit;margin-right:.3em;font-size:1em}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 h2{font-size:18px;margin:36px 0 12px;padding-bottom:6px;border-bottom:1px solid var(--line)}
 h2.red{color:var(--red)}h2.orange{color:var(--orange)}h2.green{color:var(--green)}
 .card{background:#fff;border:1px solid var(--line);border-left:5px solid;border-radius:8px;
 padding:14px 18px;margin:10px 0;break-inside:avoid}
 .card.red{border-left-color:var(--red)}.card.orange{border-left-color:var(--orange)}
 .card.green{border-left-color:var(--green);padding:10px 18px}
-.card.grey{border-left-color:#8e8e93}.pill.grey{background:#8e8e93}h2.grey{color:#636366}.dot.grey{background:#8e8e93}
+.card.grey{border-left-color:#8e8e93}.pill.grey{background:var(--grey)}h2.grey{color:#636366}
+.pill .mark{background:#fff;font-size:.7em}.pill.red .mark{color:var(--red)}.pill.orange .mark{color:var(--orange)}
+.pill.green .mark{color:var(--green)}.pill.grey .mark{color:var(--grey)}
 nav.jump{position:sticky;top:0;z-index:10;display:flex;flex-wrap:wrap;gap:4px 6px;margin:16px -8px 0;
 padding:8px;background:rgba(246,246,248,.94);backdrop-filter:blur(6px);border-bottom:1px solid var(--line)}
 nav.jump a{font-size:13px;color:var(--ink);text-decoration:none;padding:3px 10px;border-radius:999px;
 background:#fff;border:1px solid var(--line);white-space:nowrap}
 nav.jump a:hover{border-color:#0b57d0;color:#0b57d0}nav.jump a.top{color:var(--muted)}
+nav.jump .sep{width:1px;align-self:stretch;margin:2px 6px;background:#c7c7cc}
 [id]{scroll-margin-top:64px}
 a.count{color:inherit;text-decoration:none;border-bottom:1px dotted var(--muted)}a.count:hover{color:#0b57d0}
 h2 small{color:var(--muted);font-weight:400;font-size:14px}
@@ -506,6 +515,27 @@ def html_tag(colour: str, text: str) -> str:
     return f'<span class="tag {colour}">{html.escape(text)}</span>'
 
 
+# A shape per level, so that colour is never the only cue: red and green look alike to
+# most colour-blind readers. "grey" is set aside (an accepted risk), "none" still open.
+MARKS = {"red": "✗", "orange": "!", "green": "✓", "grey": "–", "none": "○"}
+MARK_WORDS = {"red": "must change", "orange": "could change", "green": "OK",
+              "grey": "accepted risk", "none": "to do"}
+
+
+def mark(colour: str, shape: str | None = None) -> str:
+    """The level's shape (or `shape`: "?" for an unknown) in a coloured circle; hidden
+    from screen readers, so the text beside it must say the level (`sev_tag` adds a
+    hidden word)."""
+    return f"<i class='mark {colour}' aria-hidden='true'>{shape or MARKS[colour]}</i>"
+
+
+def sev_tag(colour: str, text: str) -> str:
+    """A tag for something whose level only its colour would show otherwise: the
+    level's shape, a word for screen readers, and the text."""
+    return (f'<span class="tag {colour}">{mark(colour)}<span class="sr">'
+            f'{MARK_WORDS[colour]}: </span>{html.escape(text)}</span>')
+
+
 def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = None,
                 cmp: Comparison | None = None) -> str:
     e = html.escape
@@ -551,28 +581,41 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
         nav.append(("unknown", f"Unknown {len(unknowns(r))}"))
     if cmp is not None:
         nav.append(("changes", "Changes"))
+    # Each extension's entries are set apart: they count its own items (a finding
+    # and the guideline check it measures are two entries, in two parts)
+    SEP = ("", "")
     for ext in r.extensions.values():
-        nav += ext.html_nav(r)
+        entries_of = ext.html_nav(r)
+        if entries_of:
+            nav += [SEP, *entries_of, SEP]
     if entries and sel is not None:
         nav.append(("howto", "How to fix"))
     nav.append(("details", "Earlier report" if r.recomputed is not None else "Details"))
+    shown: list[tuple[str, str]] = []   # no separator first, last or twice
+    for x in nav:
+        if x != SEP or (shown and shown[-1] != SEP):
+            shown.append(x)
+    nav = shown[:-1] if shown and shown[-1] == SEP else shown
     p("<nav class='jump'><a href='#top' class='top'>↑ Top</a>"
-      + "".join(f"<a href='#{e(a, quote=True)}'>{e(label)}</a>" for a, label in nav) + "</nav>")
+      + "".join("<span class='sep' aria-hidden='true'></span>" if (a, label) == SEP
+                else f"<a href='#{e(a, quote=True)}'>{e(label)}</a>" for a, label in nav)
+      + "</nav>")
 
-    def count(n: int, colour: str, label: str, anchor: str) -> str:
-        text = f"<i class='dot {colour}'></i>{n} {label}"
+    def count(n: int, colour: str, label: str, anchor: str, shape: str | None = None) -> str:
+        text = f"{mark(colour, shape)}{n} {label}"
         return (f"<a class='count' href='#{anchor}'>{text}</a>" if n
                 else f"<span class='count'>{text}</span>")
     p("<section class='verdict'>"
-      + (f"<span class='pill {v.colour}'>{e(v.label)}</span>" if _has_verdict(r, findings)
-         else "<span class='pill grey'>Unknown</span>")
+      + (f"<span class='pill {v.colour}'>{mark(v.colour)}{e(v.label)}</span>"
+         if _has_verdict(r, findings)
+         else f"<span class='pill grey'>{mark('grey', '?')}Unknown</span>")
       + "<div class='counts'>"
       + count(c[Severity.MUST], "red", "must change", "group-red")
       + count(c[Severity.COULD], "orange", "could change", "group-orange")
       + (count(len(_accepted(findings)), "grey", "accepted", "group-accepted")
          if _accepted(findings) else "")
       + count(c[Severity.OK], "green", "OK", "group-green")
-      + (count(len(unknowns(r)), "grey", "unknown", "unknown") if unknowns(r) else "")
+      + (count(len(unknowns(r)), "grey", "unknown", "unknown", "?") if unknowns(r) else "")
       + "</div></section>")
     for ext in r.extensions.values():
         ext.render_overview(r, HtmlContext(p, number, by_id))
@@ -582,13 +625,15 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
         if not group:
             continue
         p(f"<h2 id='group-{name}' class='{'grey' if name == 'accepted' else name}'>"
+          f"{mark('grey' if name == 'accepted' else name)}"
           f"{e(_GROUP_LABEL[name])} <small>{len(group)}</small></h2>")
         for f in group:
             sev = f.severity
             tag = f" {html_tag(sev.colour, sev.colour)}" if f.accepted is not None else ""
             p(f"<div class='card {'grey' if f.accepted is not None else sev.colour}' "
               f"id='finding-{e(f.id, quote=True)}'>"
-              f"<h3>{e(f.title)}{tag} <code class='fid'>{e(f.id)}</code></h3>")
+              f"<h3>{mark('grey' if f.accepted is not None else sev.colour)}"
+              f"{e(f.title)}{tag} <code class='fid'>{e(f.id)}</code></h3>")
             if f.accepted is not None:
                 p(f"<p class='accepted'><b>Accepted risk:</b> {e(f.accepted.describe())}</p>")
             if f.acceptance_note:
@@ -607,6 +652,9 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
             if sev != Severity.OK and f.accepted is None:
                 p(f"<p class='hint'>To accept this risk instead, until a date: a "
                   f"<code>[findings.\"{e(f.id)}\"]</code> table (the --attest file)</p>")
+            if sev != Severity.OK:
+                for ext in r.extensions.values():
+                    p(ext.finding_html(r, f, HtmlContext(p, number, by_id)))
             p("</div>")
 
     if cmp is not None:
@@ -637,9 +685,9 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
         p("</div>")
 
     if unknowns(r):
-        p("<h2 id='unknown' class='grey'>Unknown</h2>")
+        p(f"<h2 id='unknown' class='grey'>{mark('grey', '?')}Unknown</h2>")
         for u in unknowns(r):
-            p(f"<div class='card grey'><h3>{e(u.title)}</h3><p>{e(u.detail)}</p></div>")
+            p(f"<div class='card grey'><h3>{mark('grey', '?')}{e(u.title)}</h3><p>{e(u.detail)}</p></div>")
 
     for ext in r.extensions.values():
         ext.render_html(r, HtmlContext(p, number, by_id))
@@ -657,7 +705,7 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
             p(f"<h3>#{n} {e(fx.title)}"
               + (f" <small>{' · '.join(meta)}</small>" if meta else "") + "</h3>")
             p("<p class='resolves'>Resolves: " + " ".join(
-                f"<span class='tag {f.severity.colour}'>{e(f.title)}</span>" for f in fs) + "</p>")
+                sev_tag(f.severity.colour, f.title) for f in fs) + "</p>")
             if fx.file:
                 p(f"<p><b>File:</b> <code>{e(fx.file)}</code></p>")
             if fx.steps:

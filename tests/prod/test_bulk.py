@@ -19,6 +19,7 @@ from prodscan.cli import EXIT_ERROR, EXIT_MUST, EXIT_OK, main
 from tlsscan.constants import TLS12
 from prodscan.inventory import load_inventory
 from prodscan.kb import ProdKB
+from prodscan.prodsetup import USER_AGENT
 from tlsscan.scanner import ScanError, ScanResult
 
 KB = ProdKB.load()
@@ -52,10 +53,11 @@ class FakeScanner:
     made: list = []
 
     def __init__(self, host, port, sni=None, timeout=5.0, workers=4, progress=None,
-                 cafile=None, scheme="https"):
+                 cafile=None, scheme="https", user_agent=None):
         if host == "down.test":
             raise ScanError(f"{host}:{port}: connect: <refused>")
         assert isinstance(workers, int), "the TLS tests always get a number of workers"
+        assert user_agent == USER_AGENT, "tlsscan's GET / says prodscan in a fleet run too"
         self.host, self.port, self.sni, self.ip = host, port, sni or host, "192.0.2.1"
         FakeScanner.made.append(self)
 

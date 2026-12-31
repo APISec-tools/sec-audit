@@ -18,7 +18,7 @@ from unittest import mock
 from tests.prod.test_configreview import APIM_SHIPPED, IS_SHIPPED
 from prodscan.cli import EXIT_ERROR, EXIT_MUST, EXIT_OK, main
 from tlsscan.constants import TLS12
-from prodscan.prodsetup import CredentialsResult, PortProbe, ProdSetupResult
+from prodscan.prodsetup import USER_AGENT, CredentialsResult, PortProbe, ProdSetupResult
 from tlsscan.scanner import ScanResult
 
 # A value no knowledge-base text contains, in keys the review flags (a plain-text
@@ -381,6 +381,8 @@ class ScanTests(unittest.TestCase):
                           result=scan_result(), prod=probes())
                 run()
                 self.assertEqual(run.scanner_class.call_args.kwargs["workers"], scanner_workers)
+                # tlsscan's GET / says prodscan too
+                self.assertEqual(run.scanner_class.call_args.kwargs["user_agent"], USER_AGENT)
                 self.assertEqual(run.prober.call_args.kwargs["workers"], prober_workers)
 
     def test_probes_get_the_options_and_the_config_offset(self):

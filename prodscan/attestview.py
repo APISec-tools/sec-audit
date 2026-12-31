@@ -11,7 +11,7 @@ import html
 from datetime import date
 
 from tlsscan.report import CSS as TLS_CSS
-from tlsscan.report import html_tag, md, web_link
+from tlsscan.report import html_tag, mark, md, web_link
 
 from . import __version__
 from .completion import (
@@ -28,7 +28,7 @@ EXPIRING_DAYS = 30   # an acceptance this close to its end is flagged
 
 _STATUS = {ATTEST_DONE: ("green", "done"), ATTEST_NOT_APPLICABLE: ("none", "not applicable"),
            ATTEST_NOT_DONE: ("none", "not done"),
-           ATTEST_ACCEPTED_RISK: ("orange", "risk accepted")}
+           ATTEST_ACCEPTED_RISK: ("orange", "accepted risk")}
 
 CSS = """
 .term{white-space:nowrap}
@@ -73,11 +73,11 @@ def render_attestations_html(product: Product, checks: list[ProdCheck],
 
     n_risks = len(att.findings) + counts[ATTEST_ACCEPTED_RISK]
     p("<section class='verdict'><div class='counts'>"
-      f"<span><i class='dot green'></i>{counts[ATTEST_DONE]} done</span>"
-      f"<span><i class='dot grey'></i>{counts[ATTEST_NOT_APPLICABLE]} not applicable</span>"
-      f"<span><i class='dot orange'></i>{n_risks} risk{'s' if n_risks != 1 else ''} "
+      f"<span>{mark('green')}{counts[ATTEST_DONE]} done</span>"
+      f"<span>{mark('none', '–')}{counts[ATTEST_NOT_APPLICABLE]} not applicable</span>"
+      f"<span>{mark('grey')}{n_risks} risk{'s' if n_risks != 1 else ''} "
       "accepted</span>"
-      f"<span><i class='dot red'></i>{len(open_)} of {len(manual)} manual checks open</span>"
+      f"<span>{mark('none')}{len(open_)} of {len(manual)} manual checks open</span>"
       "</div></section>")
     p("<p class='note'>This page shows what the file says. A scan measures what it can: "
       "a measurement always beats an attestation, and only a scan's report says whether a "

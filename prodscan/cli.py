@@ -643,8 +643,9 @@ def _fleet(parser: argparse.ArgumentParser, args) -> int:
     if kb is None:
         return EXIT_ERROR
     try:
-        inv = load_inventory(args.inventory, kb)
-        systems = inv.select(_names(args.select), _names(args.tag))
+        inv = load_inventory(args.inventory, kb, names=_names(args.select),
+                             tags=_names(args.tag))
+        systems = inv.chosen
     except InventoryError as e:
         return _fail(str(e))
     if args.dry_run:

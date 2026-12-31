@@ -369,6 +369,64 @@ class ReportNavigationTests(unittest.TestCase):
         self.assertEqual(total["attested"], 1)
         self.assertRegex(out, r"measured\s+attested\s+failed")
 
+    def test_every_id_is_unique(self):
+        ids = re.findall(r" id='([^']+)'", self.html)
+        self.assertEqual(sorted(i for i in set(ids) if ids.count(i) > 1), [])
+
+    def test_an_accepted_finding_and_its_check_read_alike_and_link_each_other(self):
+        """One decision, two levels: the finding (the verdict) and the guideline check
+        it measures (the completion), under one label, each card linking to the
+        other, and the navigation bar setting the two parts apart."""
+        from tests.prod.test_prod_cli import acceptances
+        bad = [f["id"] for f in self.json["findings"] if f["severity"] != "green"]
+        files = Files()
+        self.addCleanup(files.close)
+        config = files.write("deployment.toml", IS_SHIPPED)
+        attest = files.write("a.toml", 'product = "wso2-is"\n\n' + acceptances(bad))
+        run = Run("--product", "wso2-is", "--config", config, "--attest", attest, "--no-color")
+        _, out, _ = run()
+        page = run.reports["html"]
+        self.assertNotIn("isk accepted", page + out)
+        accepted = [c for c in run.json["prod_setup"]["checks"]
+                    if c["status"] == "accepted-risk"]
+        self.assertTrue(accepted)
+        for c in accepted:
+            card = page.split(f"id='check-{c['id']}'")[1].split("</div>")[0]
+            for m in c["verified_by"]:
+                if m["severity"] in ("red", "orange"):
+                    self.assertIn(f"href='#finding-{m['id']}'", card)
+                    finding = page.split(f"id='finding-{m['id']}'")[1].split(
+                        "<div class='card")[0]
+                    self.assertIn(f"href='#check-{c['id']}'", finding)
+                    self.assertIn("(accepted risk)", finding)
+        nav = page.split("<nav class='jump'>")[1].split("</nav>")[0]
+        self.assertEqual(nav.count(">Accepted risk "), 2)
+        order = [nav.index(x) for x in ("href='#group-accepted'", "class='sep'",
+                                        "href='#prod-setup'", "href='#prod-accepted'",
+                                        "class='sep'", "href='#details'")]
+        self.assertEqual(order[:4], sorted(order[:4]))
+        self.assertEqual(nav.count("class='sep'"), 2)
+        self.assertFalse(nav.split("</a>")[-1].strip())   # no separator last
+        links = set(re.findall(r"href='#([^']+)'", page))
+        self.assertEqual(links - set(re.findall(r" id='([^']+)'", page)), set())
+
+    def test_every_check_and_group_shows_its_shape_not_only_a_colour(self):
+        """Red and green look alike to many colour-blind readers: every check card and
+        group heading starts with its level's shape, and the failed and accepted
+        segments of the progress bars are patterned."""
+        from tlsscan.report import MARKS
+        shape = {"failed": MARKS["red"], "to-do": MARKS["none"], "accepted-risk": MARKS["grey"]}
+        cards = {c["id"]: c["status"] for c in self.json["prod_setup"]["checks"]}
+        found = re.findall(r"<div class='card \w+' id='check-([^']+)'><h3>(.{0,60})", self.html)
+        self.assertTrue(found)
+        for cid, h3 in found:
+            self.assertRegex(h3, rf"^<i class='mark \w+' aria-hidden='true'>"
+                                 rf"{re.escape(shape[cards[cid]])}</i>")
+        for h3 in re.findall(r"<h3 class='group' id='prod-\w+'>(.{0,40})", self.html):
+            self.assertTrue(h3.startswith("<i class='mark "), h3)
+        for segment in ("failed", "accepted"):   # the measured one is solid
+            self.assertRegex(self.html, rf"\.bar i\.{segment}[^{{]*\{{background:repeating-linear-gradient")
+
     def test_navigation_bar_names_every_group(self):
         nav = self.html.split("<nav class='jump'>")[1].split("</nav>")[0]
         for anchor in ("top", "prod-setup", "prod-failed", "prod-todo", "details"):

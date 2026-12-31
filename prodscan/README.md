@@ -89,6 +89,8 @@ Ports are the product's defaults plus the port offset.
 
 tlsscan's tests add their own handshakes to the scanned port, and one `GET /` for the header checks.
 
+Every HTTP request of a prodscan run, tlsscan's `GET /` included, says `User-Agent: prodscan/VERSION (tlsscan/VERSION)` (tlsscan alone says `tlsscan/VERSION`), so that the server's access logs show which tool sent it. Handshakes and TCP connects carry no User-Agent.
+
 The paths go to the servlet port (9443 plus the offset) when the scanned port is another product port, such as the API gateway's. Admin paths and internal ports matter only from outside the DMZ, so without `--outside` those two findings are reported as unknown, not green.
 
 **The port offset** comes from `--port-offset`, else `[server] offset` in the `--config` copy, else the distance of the scanned port from the product's default port (9447 means offset 4). The report says which. When the scanned port is not a product port (443 on a load balancer, say), the offset is unknown: 0 is assumed for the probes, and the default-ports check is not judged.
@@ -134,7 +136,7 @@ expires = 2027-06-30
 reason = "Central log shipping replaces rotation on this VM"
 ```
 
-An accepted finding keeps its severity in every report, but it no longer counts toward the verdict or the exit code. A check whose red and orange findings are all accepted, or whose open part is, is *risk accepted*: not done and not failed, shown in its own list with who accepted it, until when and why. An acceptance of a check covers only what is not measured. A red or orange finding behind it keeps the check failed, and the report says to accept the finding itself. An acceptance holds until the end of its `expires` day. After that, or if a finding gets worse than the severity accepted, it counts again and the check is failed or to do, with the reason. In a fleet run, a system's attestation file covers all its targets.
+An accepted finding keeps its severity in every report, but it no longer counts toward the verdict or the exit code. A check whose red and orange findings are all accepted, or whose open part is, is an *accepted risk* too: not done and not failed, shown in its own list with who accepted it, until when and why. The report shows the decision at both levels, under the same label: the finding in the findings' "Accepted risk" group (it decides the verdict), the check in the production checks' "Accepted risk" list (it decides the completion), each card linking to the other. An acceptance of a check covers only what is not measured. A red or orange finding behind it keeps the check failed, and the report says to accept the finding itself. An acceptance holds until the end of its `expires` day. After that, or if a finding gets worse than the severity accepted, it counts again and the check is failed or to do, with the reason. In a fleet run, a system's attestation file covers all its targets.
 
 ### Reading an attestation file without TOML
 
@@ -146,7 +148,7 @@ The HTML report shows its summary table at the top, under the verdict, and its c
 
 - **failed**: a finding behind it is red or orange (with the fix number from the knowledge base);
 - **to do**: not measured yet, with what would measure it (a scan of the product, `--config`, a scan from outside with `--outside`, or a scan of the gateway passed with `--with`), or its manual part is not attested;
-- **risk accepted**: its red and orange findings, or what it still has to do, are accepted risks (see above). Counted in the total, not as done;
+- **accepted risk**: its red and orange findings, or what it still has to do, are accepted risks (see above). Counted in the total, not as done;
 - **attested**, **verified + attested** or **verified**: done. The summary tables split done by evidence: *measured* (verified, or verified + attested: a scan saw it) and *attested* (someone's word only);
 - **not applicable**: attested so, for a check that says "applies only if …". prodscan never decides this itself, since it cannot see the whole setup: a `deployment.toml` without an LDAP user store says nothing of the secondary user stores, saved in their own files. A red or orange finding behind the check still makes it failed. Not counted in the total.
 

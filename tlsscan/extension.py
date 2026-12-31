@@ -93,7 +93,12 @@ class Extension(Protocol):
 
     def html_nav(self, r: ScanResult) -> list[tuple[str, str]]:
         """Its entries in the HTML report's navigation bar: (anchor, label), the anchors
-        being ids its render_html writes."""
+        being ids its render_html writes. The bar sets them apart from tlsscan's."""
+
+    def finding_html(self, r: ScanResult, f: Finding, ctx: HtmlContext) -> str:
+        """HTML to add at the end of a red, orange or accepted finding's card (what
+        the extension ties to it, linked to its section), or ''. Escaped by the
+        extension."""
 
     def compare(self, baseline: dict, cmp: Comparison) -> ExtensionChanges | None:
         """Its part of the comparison with an earlier JSON report (None: nothing to

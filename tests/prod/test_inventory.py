@@ -293,6 +293,46 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaises(InventoryError):
             inv.select(tags=["staging"])
 
+    def test_only_the_chosen_systems_have_their_files_read(self):
+        """--select and --tag leave out systems whose files may not exist yet, but every
+        system is still checked: a typo anywhere stops the run."""
+        d = Dir(self)
+        d.write("is.toml", 'product = "wso2-is"\n')
+        text = """
+            [[systems]]
+            name = "apim"
+            product = "wso2-apim"
+            tags = ["later"]
+            config = "missing/deployment.toml"
+            attest = "missing/attest.toml"
+            cafile = "missing/ca.pem"
+            targets = ["https://apim.test"]
+            [[systems]]
+            name = "is"
+            product = "wso2-is"
+            attest = "is.toml"
+            targets = ["https://is.test"]
+            """
+        for kw in ({"names": ["is"]}, {"names": ["is"], "tags": []}):
+            inv = load(d, text, **kw)
+            self.assertEqual([s.name for s in inv.chosen], ["is"])
+            self.assertIsNotNone(inv.chosen[0].prod.attestations)
+            self.assertIsNone(inv.systems[0].prod)   # never read
+        # Chosen, or with no selection, the missing files are problems
+        for kw in ({"names": ["apim"]}, {"tags": ["later"]}, {}):
+            with self.subTest(kw), no_network(), self_raises() as cm:
+                load_inventory(d.write("fleet.toml", text), KB, **kw)
+            msg = "\n".join(cm.exception.errors)
+            self.assertIn("systems[0] (apim): attest: cannot read", msg)
+            self.assertIn("'cafile'", msg)
+        # A system left out is still checked
+        with no_network(), self_raises() as cm:
+            load_inventory(d.write("fleet.toml", text.replace('tags = ["later"]',
+                                                              'tagz = ["later"]')),
+                           KB, names=["is"])
+        self.assertIn("systems[0] (apim): unknown key 'tagz' (did you mean tags?)",
+                      cm.exception.errors)
+
     def test_run_dir_name(self):
         from datetime import UTC, datetime
         d = Dir(self)

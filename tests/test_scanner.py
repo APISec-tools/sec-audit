@@ -19,14 +19,17 @@ from tlsscan.constants import LEGACY_CIPHERS, TLS12, TLS13
 from tlsscan.findings import Severity, evaluate, unknowns
 from tlsscan.probe import MAX_CERTIFICATES, Alert, ServerHello
 from tlsscan.report import render_summary, to_json
+from tlsscan import __version__
 from tlsscan.scanner import (
     CHUNK,
+    USER_AGENT,
     OP_LEGACY_SERVER_CONNECT,
     HttpInfo,
     Scanner,
     _no_system_cas,
     permissive_context,
     clean_server_text,
+    get_head,
     parse_response_head,
     read_intermediates,
     read_trust_anchor,
@@ -688,6 +691,53 @@ class CutOffHttpResponseLocalTests(unittest.TestCase):
                 ids = {f.id for f in evaluate(r)}
                 self.assertFalse({"hsts", "server-header"} & ids)
                 self.assertEqual({u.id for u in unknowns(r)}, {"server-header", "hsts"})
+
+
+class UserAgentTests(unittest.TestCase):
+    """tlsscan's requests say tlsscan; a tool built on it can say its own name."""
+
+    def request_sent(self, **kw) -> bytes:
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        got = []
+
+        def handle():
+            conn, _ = sock.accept()
+            with conn:
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                got.append(data)
+                conn.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
+        thread = threading.Thread(target=handle, daemon=True)
+        thread.start()
+        try:
+            get_head("127.0.0.1", sock.getsockname()[1], host="h.test", timeout=2, tls=False,
+                     **kw)
+        finally:
+            thread.join(5)
+            sock.close()
+        return got[0]
+
+    def test_get_head_says_tlsscan_unless_told_otherwise(self):
+        self.assertIn(f"\r\nUser-Agent: tlsscan/{__version__}\r\n".encode(),
+                      self.request_sent())
+        sent = self.request_sent(user_agent="other/1.0")
+        self.assertIn(b"\r\nUser-Agent: other/1.0\r\n", sent)
+        self.assertNotIn(b"tlsscan", sent)
+
+    def test_the_scanner_passes_its_own_to_the_http_check(self):
+        for kw, expected in (({}, USER_AGENT), ({"user_agent": "other/1.0"}, "other/1.0")):
+            with self.subTest(kw), \
+                    unittest.mock.patch.object(Scanner, "_resolve", return_value="127.0.0.1"), \
+                    unittest.mock.patch("tlsscan.scanner.get_head",
+                                        return_value=(b"", "refused")) as get:
+                Scanner("example.test", 443, **kw).check_http()
+            self.assertEqual(get.call_args.kwargs["user_agent"], expected)
 
 
 def offline_scanner() -> Scanner:

@@ -12,6 +12,7 @@ import argparse
 import os
 import re
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -112,7 +113,8 @@ class Inventory:
     formats: list[str]
     compare: str
     parallel: int
-    systems: list[System]
+    systems: list[System]       # every system; only the chosen ones have their files read
+    chosen: list[System] = field(default_factory=list)   # --select and --tag's
 
     @property
     def runs_dir(self) -> Path:
@@ -193,9 +195,13 @@ def _read_file(path: Path) -> dict:
         raise InventoryError(str(path), [f"not UTF-8 text (byte {e.start})"]) from e
 
 
-def load_inventory(path: str | Path, kb: ProdKB, *, today: date | None = None) -> Inventory:
-    """Read and check an inventory. Paths in it are relative to the file. Reads the
-    files it names (configuration copies, attestations, CA bundles); sends nothing."""
+def load_inventory(path: str | Path, kb: ProdKB, *, names: list[str] | None = None,
+                   tags: list[str] | None = None, today: date | None = None) -> Inventory:
+    """Read and check an inventory, and choose the systems to run (`names`, `tags`: see
+    Inventory.select; Inventory.chosen). Paths in it are relative to the file. Every
+    system is checked, but only the chosen ones have the files they name read
+    (configuration copies, attestations, CA bundles): a system left out may name a
+    file that does not exist yet. Sends nothing."""
     p = Path(path)
     doc = _read_file(p)
     base = p.parent
@@ -233,7 +239,9 @@ def load_inventory(path: str | Path, kb: ProdKB, *, today: date | None = None) -
         raw_systems = []
     if not raw_systems and isinstance(raw_systems, list):
         errors.append("no [[systems]]: nothing to audit")
-    systems = [_system(i, raw, raw_defaults, base, kb, errors, today)
+    def wanted(name: str, system_tags: list[str]) -> bool:  # as Inventory.select picks
+        return (names is None or name in names) and all(t in system_tags for t in tags or [])
+    systems = [_system(i, raw, raw_defaults, base, kb, errors, today, wanted)
                for i, raw in enumerate(raw_systems)]
 
     seen: dict[str, str] = {}
@@ -255,12 +263,18 @@ def load_inventory(path: str | Path, kb: ProdKB, *, today: date | None = None) -
                 reports.setdefault(key, f"{s.name} {t.url}")
     if errors:
         raise InventoryError(str(p), errors)
-    return Inventory(str(p), Path(os.path.normpath(base / report_dir)), formats, compare,
-                     parallel, systems)
+    inv = Inventory(str(p), Path(os.path.normpath(base / report_dir)), formats, compare,
+                    parallel, systems)
+    inv.chosen = inv.select(names, tags)
+    return inv
 
 
 def _system(i: int, raw: dict, defaults: dict, base: Path, kb: ProdKB,
-            errors: list[str], today: date | None) -> System:
+            errors: list[str], today: date | None,
+            wanted: Callable[[str, list[str]], bool] = lambda _n, _t: True) -> System:
+    """One system, checked. The files it names are read (and its CA bundle checked)
+    only if it is `wanted` (its name and tags): one that will not run may name a file
+    that does not exist yet."""
     name = raw.get("name") if isinstance(raw.get("name"), str) else ""
     r = _Reader(raw, f"systems[{i}]" + (f" ({name})" if name else ""), SYSTEM_KEYS, errors)
     merged = {**{k: v for k, v in defaults.items() if k in SHARED}, **raw}
@@ -275,6 +289,7 @@ def _system(i: int, raw: dict, defaults: dict, base: Path, kb: ProdKB,
                 "and must start with a letter or digit")
     s.product = r.get("product", str, None, "a string")
     s.tags = r.strings("tags", []) or []
+    read_files = wanted(name, s.tags)
     s.deployment = m.get("deployment", str, None, "a string")
     if s.deployment is not None and s.deployment not in DEPLOYMENTS:
         r.error(f"'deployment' must be one of {', '.join(DEPLOYMENTS)}")
@@ -310,7 +325,7 @@ def _system(i: int, raw: dict, defaults: dict, base: Path, kb: ProdKB,
         return os.path.normpath(base / v) if v else None
 
     s.cafile = file("cafile", m)
-    if s.cafile:
+    if s.cafile and read_files:
         problem = check_cafile(s.cafile)
         if problem:
             r.error(f"'cafile': {problem}")
@@ -326,6 +341,7 @@ def _system(i: int, raw: dict, defaults: dict, base: Path, kb: ProdKB,
                 f"{', '.join(checklists)}" + (f" (did you mean {hint}?)" if hint else ""))
     else:
         product = kb.products[s.product]
+    if product is not None and read_files:
         try:
             s.prod = load_prod_setup(kb, s.product, config=s.config, attest=s.attest,
                                      deployment=s.deployment,

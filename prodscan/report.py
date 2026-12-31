@@ -9,7 +9,7 @@ import html
 
 from tlsscan.extension import HtmlContext, SummaryContext
 from tlsscan.findings import Severity
-from tlsscan.report import html_tag, md, web_link
+from tlsscan.report import html_tag, mark, md, web_link
 
 from .completion import (
     ATTESTED,
@@ -29,20 +29,22 @@ from .kb import PROD_SECTIONS
 # and the commands of the to-do cards
 CSS = """
 .bar{display:flex;height:8px;min-width:120px;border-radius:4px;overflow:hidden;background:#e9e9ee}
-.bar i{display:block}.bar i.done{background:var(--green)}.bar i.failed{background:var(--red)}
-.bar i.accepted{background:#8e8e93}.bar i.attested{background:#8fcf93}
+.bar i{display:block}.bar i+i{box-shadow:inset 1px 0 #fff}.bar i.done{background:var(--green)}
+.bar i.failed,.legend i.failed{background:repeating-linear-gradient(135deg,var(--red) 0 2px,#f2c4c4 2px 4px)}
+.bar i.accepted,.legend i.accepted{background:repeating-linear-gradient(90deg,var(--grey) 0 2px,#d5d5d9 2px 4px)}
+.bar i.attested{background:#8ccfc6}
 .legend{font-size:12px;color:var(--muted);margin:-8px 0 12px}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin:0 4px 0 10px;
 vertical-align:-1px}.legend i:first-child{margin-left:0}
-.legend i.done{background:var(--green)}.legend i.attested{background:#8fcf93}
-.legend i.failed{background:var(--red)}.legend i.accepted{background:#8e8e93}
+.legend i.done{background:var(--green)}.legend i.attested{background:#8ccfc6}
 .card .cmd{font-size:13px;margin-top:6px}.card .cmd b{margin-right:4px}
 h3.group{font-size:17px;margin:22px 0 4px;padding-bottom:4px;border-bottom:1px solid var(--line)}
 h3.group small,h4 small{color:var(--muted);font-weight:400}
 table.prod-summary a.count{font-weight:600}
 """
 
-STATUS_LABEL = {FAILED: "failed", TO_DO: "to do", RISK_ACCEPTED: "risk accepted",
+# RISK_ACCEPTED reads as tlsscan's group of accepted findings does: "accepted risk"
+STATUS_LABEL = {FAILED: "failed", TO_DO: "to do", RISK_ACCEPTED: "accepted risk",
                 ATTESTED: "attested",
                 VERIFIED_ATTESTED: "verified + attested", VERIFIED: "verified",
                 NOT_APPLICABLE: "not applicable"}
@@ -178,8 +180,8 @@ def prod_summary(ext, comp: Completion, ctx: SummaryContext) -> None:
         w(f"  {st.red('✗') if st.on else '[failed]'} {cs.check.title}  "
           + st.dim(f"({cs.check.id})"))
     for cs in comp.with_status(RISK_ACCEPTED):
-        w(f"  {'!' if st.on else '[accepted]'} {cs.check.title}  "
-          + st.dim(f"({cs.check.id}: risk accepted until {_accepted_until(cs)})"))
+        w(f"  {'–' if st.on else '[accepted]'} {cs.check.title}  "
+          + st.dim(f"({cs.check.id}: accepted risk until {_accepted_until(cs)})"))
     todo = len(comp.with_status(TO_DO))
     if todo:
         w(f"  {todo} check{'s' if todo != 1 else ''} to do: the report lists what each needs")
@@ -191,7 +193,7 @@ def prod_summary(ext, comp: Completion, ctx: SummaryContext) -> None:
 # Done is split by evidence: measured by a scan (attested too, or not), or attested only. Accepted risks are
 # neither: not fixed, and someone signed off.
 _HTML_GROUPS = (("failed", "Failed", (FAILED,)), ("todo", "To do", (TO_DO,)),
-                ("accepted", "Risk accepted", (RISK_ACCEPTED,)),
+                ("accepted", "Accepted risk", (RISK_ACCEPTED,)),
                 ("measured", "Measured", (VERIFIED, VERIFIED_ATTESTED)),
                 ("attested", "Attested", (ATTESTED,)),
                 ("na", "Not applicable", (NOT_APPLICABLE,)))
@@ -249,7 +251,7 @@ def prod_overview(ext, comp: Completion, ctx: HtmlContext) -> None:
           f"{cell(c[NOT_APPLICABLE], 'na', section)}<td>{c['total']}</td></tr>")
     p("</table><p class='legend'><i class='done'></i>measured by a scan "
       "<i class='attested'></i>attested only <i class='failed'></i>failed "
-      "<i class='accepted'></i>risk accepted</p>")
+      "<i class='accepted'></i>accepted risk</p>")
 
 
 def prod_html(ext, comp: Completion, ctx: HtmlContext) -> None:
@@ -264,20 +266,20 @@ def prod_html(ext, comp: Completion, ctx: HtmlContext) -> None:
     def source(cs: CheckStatus) -> str:
         return f"<p class='src'>Guideline: {web_link(cs.check.source)}</p>"
 
-    def head(cs: CheckStatus, colour: str) -> str:
+    def head(cs: CheckStatus, colour: str, shape: str) -> str:
         return (f"<div class='card {colour}' id='check-{e(cs.check.id, quote=True)}'>"
-                f"<h3>{e(cs.check.title)} <code class='fid'>{e(cs.check.id)}</code></h3>")
+                f"<h3>{mark(shape)}{e(cs.check.title)} <code class='fid'>{e(cs.check.id)}</code></h3>")
 
     rows = comp.with_status(FAILED)
     if rows:
-        p(f"<h3 class='group' id='prod-failed'>Failed <small>{len(rows)}</small></h3>")
+        p(f"<h3 class='group' id='prod-failed'>{mark('red')}Failed <small>{len(rows)}</small></h3>")
     for section in PROD_SECTIONS:
         mine = [cs for cs in rows if cs.check.section == section]
         if not mine:
             continue
         p(f"<h4 id='prod-failed-{section}'>{e(section)} <small>{len(mine)}</small></h4>")
         for cs in mine:
-            p(head(cs, "red"))
+            p(head(cs, "red", "red"))
             items = _failed_items_html(cs, by_id, number)
             if items:
                 p("<ul>" + "".join(f"<li>{x}</li>" for x in items) + "</ul>")
@@ -290,7 +292,7 @@ def prod_html(ext, comp: Completion, ctx: HtmlContext) -> None:
 
     rows = comp.with_status(TO_DO)
     if rows:
-        p(f"<h3 class='group' id='prod-todo'>To do <small>{len(rows)}</small></h3>")
+        p(f"<h3 class='group' id='prod-todo'>{mark('none')}To do <small>{len(rows)}</small></h3>")
     for section in PROD_SECTIONS:
         mine = [cs for cs in rows if cs.check.section == section]
         if not mine:
@@ -298,7 +300,7 @@ def prod_html(ext, comp: Completion, ctx: HtmlContext) -> None:
         p(f"<h4 id='prod-todo-{section}'>{e(section)} <small>{len(mine)}</small></h4>")
         for cs in mine:
             c = cs.check
-            p(head(cs, "grey"))
+            p(head(cs, "grey", "none"))
             if cs.reason:
                 p(f"<p>{md(cs.reason)}</p>")
             if c.manual:
@@ -314,21 +316,27 @@ def prod_html(ext, comp: Completion, ctx: HtmlContext) -> None:
 
     rows = comp.with_status(RISK_ACCEPTED)
     if rows:
-        p(f"<h3 class='group' id='prod-accepted'>Risk accepted <small>{len(rows)}</small></h3>")
+        p(f"<h3 class='group' id='prod-accepted'>{mark('grey')}Accepted risk <small>{len(rows)}</small></h3>")
     for section in PROD_SECTIONS:
         mine = [cs for cs in rows if cs.check.section == section]
         if not mine:
             continue
         p(f"<h4 id='prod-accepted-{section}'>{e(section)} <small>{len(mine)}</small></h4>")
         for cs in mine:
-            p(head(cs, "grey") + f"<p>{e(cs.reason)}</p>{source(cs)}</div>")
+            # Accepted through its findings: each linked to its card, with the
+            # acceptance and the fixes; else the check itself was accepted
+            items = _failed_items_html(cs, by_id, number)
+            body = ("<ul>" + "".join(f"<li>{x}</li>" for x in items) + "</ul>" if items
+                    else f"<p>{e(cs.reason)}</p>")
+            p(head(cs, "grey", "grey") + body + source(cs) + "</div>")
 
     # Done, by evidence, then the checks that do not apply: one table per section
     for key, label, statuses in _HTML_GROUPS[3:]:
         rows = comp.with_status(*statuses)
         if not rows:
             continue
-        p(f"<h3 class='group' id='prod-{key}'>{label} <small>{len(rows)}</small></h3>")
+        shape = mark("none", "–") if key == "na" else mark("green")
+        p(f"<h3 class='group' id='prod-{key}'>{shape}{label} <small>{len(rows)}</small></h3>")
         if key == "attested":
             p("<p class='note'>Done on the word of whoever attested them: no scan measures "
               "these.</p>")
@@ -353,6 +361,21 @@ def prod_html(ext, comp: Completion, ctx: HtmlContext) -> None:
                   f"<td>{html_tag(_STATUS_COLOUR[cs.status], STATUS_LABEL[cs.status])}</td>"
                   f"<td>{'<br>'.join(evidence)}</td></tr>")
             p("</table>")
+
+
+def prod_finding_html(comp: Completion, fid: str) -> str:
+    """For a finding's card: the guideline checks it measures, linked to their cards,
+    with their status."""
+    e = html.escape
+    checks = [cs for cs in comp.checks
+              if any(m.finding == fid and m.source == THIS_SCAN for m in cs.measured)]
+    if not checks:
+        return ""
+    label = "Guideline check" if len(checks) == 1 else "Guideline checks"
+    return (f"<p class='hint'>{label}: " + ", ".join(
+        f"<a href='#check-{e(cs.check.id, quote=True)}'>{e(cs.check.title)}</a> "
+        f"<code class='fid'>{e(cs.check.id)}</code> ({e(STATUS_LABEL[cs.status])})"
+        for cs in checks) + "</p>")
 
 
 def _file_hint(cs: CheckStatus) -> str:

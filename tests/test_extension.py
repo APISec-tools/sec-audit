@@ -82,6 +82,9 @@ class Dummy:
     def html_nav(self, r):
         return [("dummy", "Dummy section")]
 
+    def finding_html(self, r, f, ctx):
+        return f"<p class='dummy-link'>dummy ties {f.id}</p>"
+
     def render_overview(self, r, ctx):
         ctx.write("<p>DUMMY OVERVIEW <a href='#dummy'>go</a></p>")
 
@@ -171,6 +174,14 @@ class ExtensionTests(unittest.TestCase):
         # Its navigation entry sits in the bar, between tlsscan's own
         nav = page.split("<nav class='jump'>")[1].split("</nav>")[0]
         self.assertLess(nav.index("href='#dummy'>Dummy section</a>"), nav.index("href='#howto'"))
+        # ... set apart from them by a separator on each side
+        sep = "<span class='sep' aria-hidden='true'></span>"
+        self.assertIn(f"{sep}<a href='#dummy'>Dummy section</a>{sep}", nav)
+        # Its link from the card of a red finding, not from a green one
+        card = page.split("id='finding-dummy-bad'")[1].split("<div class='card")[0]
+        self.assertIn("<p class='dummy-link'>dummy ties dummy-bad</p>", card)
+        self.assertEqual(page.count("class='dummy-link'"),
+                         sum(1 for x in findings if x.severity != Severity.OK))
         # Its overview sits right under the verdict, before every finding
         overview = page.index("DUMMY OVERVIEW")
         self.assertLess(page.index("<section class='verdict'>"), overview)

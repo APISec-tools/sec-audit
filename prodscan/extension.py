@@ -25,7 +25,16 @@ from .findings import (
     prod_unknowns,
 )
 from .prodsetup import ProdSetupResult
-from .report import CSS, STATUS_LABEL, prod_html, prod_json, prod_nav, prod_overview, prod_summary
+from .report import (
+    CSS,
+    STATUS_LABEL,
+    prod_finding_html,
+    prod_html,
+    prod_json,
+    prod_nav,
+    prod_overview,
+    prod_summary,
+)
 
 
 @dataclass
@@ -68,6 +77,9 @@ class ProdSetupExtension:
 
     def html_nav(self, r: ScanResult) -> list[tuple[str, str]]:
         return prod_nav(self.completion) if self.completion is not None else []
+
+    def finding_html(self, r: ScanResult, f: Finding, ctx: HtmlContext) -> str:
+        return prod_finding_html(self.completion, f.id) if self.completion is not None else ""
 
     def render_summary(self, r: ScanResult, ctx: SummaryContext) -> None:
         if self.completion is not None:

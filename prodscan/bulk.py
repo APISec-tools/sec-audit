@@ -30,7 +30,7 @@ from .completion import ATTESTED, FAILED, RISK_ACCEPTED, TO_DO, Completion
 from .findings import CONFIG, NAME, PROD_FINDING_SECTIONS, PRODSETUP
 from .inventory import DEFAULT_WORKERS, RUN_NAME, Inventory, InvTarget, System, prober_of, sections_of
 from .kb import ProdKB
-from .prodsetup import contacts
+from .prodsetup import USER_AGENT, contacts
 from .run import (
     EXIT_ERROR,
     ProbeOptions,

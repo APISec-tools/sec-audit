@@ -19,7 +19,9 @@ from prodscan.kb import (
     ProdPort,
     ProdProfile,
 )
+from prodscan import __version__ as prodscan_version
 from prodscan.prodsetup import (
+    USER_AGENT,
     CertProbe,
     CredentialsResult,
     PathProbe,
@@ -30,6 +32,7 @@ from prodscan.prodsetup import (
     paths_port,
     port_offset,
 )
+from tlsscan import __version__ as tlsscan_version
 from tlsscan.scanner import parse_head
 from tlsscan.x509 import CertInfo
 
@@ -364,6 +367,19 @@ class ProberLocalTests(unittest.TestCase):
             self.assertTrue(line.startswith(b"GET /"), line)
             self.assertNotIn(b"?", line)
             self.assertTrue(raw.endswith(b"\r\n\r\n"))
+
+    def test_every_request_says_prodscan(self):
+        """Each probe's request carries prodscan's User-Agent, not tlsscan's, so that
+        the server's logs tell the two tools apart."""
+        self.setup_product().run(self.profile, offset=0, outside=True, try_credentials=True)
+        requests = self.https.requests + self.http.requests
+        self.assertGreater(len(requests), 3)
+        expected = f"User-Agent: prodscan/{prodscan_version} (tlsscan/{tlsscan_version})"
+        self.assertEqual(USER_AGENT, expected.removeprefix("User-Agent: "))
+        for raw in requests:
+            agents = [line for line in raw.decode().split("\r\n")
+                      if line.lower().startswith("user-agent:")]
+            self.assertEqual(agents, [expected], raw)
 
     def test_credentials_probe_is_one_request_and_only_on_opt_in(self):
         for code, accepted in (("200 OK", True), ("401 Unauthorized", False)):
