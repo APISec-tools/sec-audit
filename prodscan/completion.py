@@ -35,7 +35,8 @@ from tlsscan.accept import (
     unknown_id_hint,
     unknown_key,
 )
-from tlsscan.findings import FINDING_IDS, FINDING_SECTIONS, Finding, Severity
+from tlsscan.cli import TESTS
+from tlsscan.findings import FINDING_IDS, FINDING_SECTIONS, Finding, NotApplicable, Severity
 from tlsscan.text import clean_server_text
 
 from .findings import PROD_FINDING_IDS, PROD_FINDING_SECTIONS
@@ -48,9 +49,11 @@ RISK_ACCEPTED = "accepted-risk"
 ATTESTED = "attested"
 VERIFIED_ATTESTED = "verified-attested"
 VERIFIED = "verified"
-NOT_APPLICABLE = "not-applicable"
+NOT_APPLICABLE = "not-applicable"              # on someone's word (the attestation file)
+NOT_APPLICABLE_SETUP = "not-applicable-setup"  # measured: nothing to judge on this setup
 STATUSES = (FAILED, TO_DO, RISK_ACCEPTED, ATTESTED, VERIFIED_ATTESTED, VERIFIED,
-            NOT_APPLICABLE)
+            NOT_APPLICABLE_SETUP, NOT_APPLICABLE)
+NOT_APPLICABLE_ANY = (NOT_APPLICABLE_SETUP, NOT_APPLICABLE)
 DONE = (VERIFIED, VERIFIED_ATTESTED, ATTESTED)
 # Done, split by evidence: measured by a scan (whether or not also attested), or only
 # on someone's word
@@ -142,6 +145,10 @@ class Evidence:
     findings: dict[str, Severity]   # finding id -> severity; absent: not evaluated
     sections: set[str] = field(default_factory=set)        # the scan sections that ran
     outside: bool = False           # the prod-setup probes ran from outside the DMZ
+    scanned: bool = False           # a scan of this run, not an earlier report (--with)
+    # The checks that ran but had nothing to judge (TLS 1.2 off: no CBC suite in it):
+    # finding id -> why, as tlsscan's not_applicable() measured it (cleaned)
+    not_applicable: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -150,6 +157,8 @@ class Measurement:
     severity: Severity | None       # None: not evaluated
     source: str | None              # Evidence.label it came from
     sources: tuple[str, ...] = ()   # every Evidence.label with that severity, source first
+    # Not evaluated (severity None), but measured as having nothing to judge: why
+    not_applicable: str = ""
 
 
 @dataclass
@@ -176,19 +185,32 @@ class Completion:
     checks: list[CheckStatus]
     notes: list[str] = field(default_factory=list)
     deployment: str | None = None   # vm | k8s: the commands the to-do list shows; None: both
+    # The Evidence labels of this run's scans ("this scan", or in a fleet run each
+    # target's URL), as opposed to earlier reports (--with)
+    scanned: frozenset[str] = frozenset({THIS_SCAN})
+    # The findings the scans measured as having nothing to judge on this setup, in the
+    # order found: a check is not applicable (setup) only when all of its findings are
+    not_applicable: tuple[str, ...] = ()
+
+    def not_applicable_by_check(self) -> list[tuple[str, list[CheckStatus]]]:
+        """Each not-applicable finding with the checks it is behind (none: no check of
+        this product uses it), so that the summary can account for every one."""
+        return [(fid, [cs for cs in self.checks if fid in cs.check.verified_by])
+                for fid in self.not_applicable]
 
     def summary(self) -> dict[str, dict[str, int]]:
         """Per section, and in total: the count of each status, `done` (verified,
         verified and attested, attested), `measured` (the done checks a scan measured:
         verified, or verified and attested; the rest of done is `attested`, on someone's
-        word only) and `total`, which leaves out the checks that do not apply."""
+        word only) and `total`, which leaves out the checks that do not apply (measured
+        or attested)."""
         out: dict[str, dict[str, int]] = {}
         for section in (*PROD_SECTIONS, "total"):
             rows = [c for c in self.checks if section in ("total", c.check.section)]
             counts = {s: sum(c.status == s for c in rows) for s in STATUSES}
             counts["done"] = sum(counts[s] for s in DONE)
             counts["measured"] = sum(counts[s] for s in MEASURED_DONE)
-            counts["total"] = len(rows) - counts[NOT_APPLICABLE]
+            counts["total"] = len(rows) - sum(counts[s] for s in NOT_APPLICABLE_ANY)
             out[section] = counts
         return out
 
@@ -389,9 +411,12 @@ def attestation_template(product: Product, checks: Iterable[ProdCheck], today: d
 
 def evidence_from_scan(findings: Iterable[Finding], component: str | None,
                        sections: Iterable[str], *, outside: bool = False,
-                       label: str = THIS_SCAN) -> Evidence:
-    return Evidence(label, component, {f.id: f.severity for f in findings},
-                    set(sections), outside)
+                       label: str = THIS_SCAN,
+                       not_applicable: Iterable[NotApplicable] = ()) -> Evidence:
+    found = {f.id: f.severity for f in findings}
+    return Evidence(label, component, found, set(sections), outside, scanned=True,
+                    not_applicable={n.id: n.detail for n in not_applicable
+                                    if n.id not in found})
 
 
 def evidence_from_report(data: dict, path: str | Path, host: str, product_id: str) -> Evidence:
@@ -419,11 +444,17 @@ def evidence_from_report(data: dict, path: str | Path, host: str, product_id: st
     for f in data.get("findings", []):
         if isinstance(f, dict) and isinstance(f.get("id"), str) and f.get("severity") in _COLOUR:
             found[f["id"]] = _COLOUR[f["severity"]]
+    na = data.get("not_applicable")  # absent from reports made before it existed
+    not_applicable = {n["id"]: clean_server_text(str(n.get("detail") or ""))
+                      for n in (na if isinstance(na, list) else [])
+                      if isinstance(n, dict) and n.get("id") in FINDING_IDS | PROD_FINDING_IDS
+                      and n["id"] not in found}
     prod = data.get("prod_setup") or {}
     sections = data.get("sections") or []
     return Evidence(f"{name} ({started})" if started else name,
                     components[0] if len(components) == 1 else None, found,
-                    {x for x in sections if isinstance(x, str)}, prod.get("outside") is True)
+                    {x for x in sections if isinstance(x, str)}, prod.get("outside") is True,
+                    not_applicable=not_applicable)
 
 
 # --- status ----------------------------------------------------------------------------
@@ -442,6 +473,33 @@ def how_to_evaluate(fid: str, ran: set[str] = frozenset(), outside: bool = False
     return " or ".join(hows) if hows else None
 
 
+def how_to_measure(fids: Iterable[str], ran: set[str] = frozenset(),
+                   outside: bool = False) -> list[str]:
+    """How to rerun so that every finding of `fids` is evaluated, each step once: the
+    fewest of tlsscan's tests that cover the findings only they evaluate, as one
+    --tests option (not one per finding), then the other steps."""
+    tested = set().union(*TESTS.values())
+    tests_for: dict[str, list[str]] = {}  # finding -> the tests, any of which evaluates it
+    other = []
+    for fid in fids:
+        how = how_to_evaluate(fid, ran, outside)
+        if how is None:
+            continue
+        sections = (FINDING_SECTIONS.get(fid) or PROD_FINDING_SECTIONS.get(fid) or set()) - ran
+        tests = [t for t, needs in TESTS.items() if needs & sections]
+        if tests and sections <= tested and fid not in _OUTSIDE_ONLY:
+            tests_for[fid] = tests
+        else:
+            other.append(how)
+    chosen: list[str] = []
+    while tests_for:  # the test that covers the most findings left; ties: TESTS order
+        best = max(TESTS, key=lambda t: sum(t in ts for ts in tests_for.values()))
+        chosen.append(best)
+        tests_for = {f: ts for f, ts in tests_for.items() if best not in ts}
+    steps = [f"with --tests {','.join(t for t in TESTS if t in chosen)}"] if chosen else []
+    return list(dict.fromkeys(steps + other))
+
+
 def _measure(check: ProdCheck, evidence: list[Evidence]) -> list[Measurement]:
     """Each finding of the check at its worst across the relevant scans."""
     sources = [e for e in evidence if check.component is None or e.component == check.component]
@@ -452,6 +510,9 @@ def _measure(check: ProdCheck, evidence: list[Evidence]) -> list[Measurement]:
             severity, label = max(seen, key=lambda x: x[0])
             out.append(Measurement(fid, severity, label,
                                    tuple(dict.fromkeys(lb for s, lb in seen if s == severity))))
+        elif na := [e for e in sources if fid in e.not_applicable]:
+            out.append(Measurement(fid, None, na[0].label, tuple(e.label for e in na),
+                                   not_applicable=na[0].not_applicable[fid] or "nothing to judge"))
         else:
             out.append(Measurement(fid, None, None))
     return out
@@ -485,7 +546,12 @@ def check_status(check: ProdCheck, evidence: list[Evidence], att: Attestation | 
         ended.append(f"the risk acceptance of the check by {att.by} expired on "
                      f"{att.expires.isoformat()}")
         risk = False
-    missing = [m for m in measured if m.severity is None]
+    missing = [m for m in measured if m.severity is None and not m.not_applicable]
+    # Measured as having nothing to judge here: neither green nor to do
+    na = [m for m in measured if m.not_applicable]
+    na_note = "not applicable on this setup: " + "; ".join(
+        f"{m.finding} ({m.source}): {m.not_applicable}" for m in na)
+    green = [m for m in measured if m.severity is not None]
     done = att is not None and att.status == ATTEST_DONE
     relevant = [e for e in evidence if check.component is None or e.component == check.component]
 
@@ -505,17 +571,28 @@ def check_status(check: ProdCheck, evidence: list[Evidence], att: Attestation | 
         out.status = RISK_ACCEPTED
         out.reason = "; ".join(f"{m.finding} is {m.severity.colour} ({m.source}), "
                                + out.acceptances[m.finding].describe() for m in bad)
+    elif check.automated and not missing and not green and not check.manual:
+        # Measured, and nothing of it applies here: this beats an attestation
+        out.status, out.reason = NOT_APPLICABLE_SETUP, na_note
     elif att is not None and att.status == ATTEST_NOT_APPLICABLE:
         out.status, out.reason = NOT_APPLICABLE, f"attested by {att.by} on {att.date}"
     elif check.automated and not missing:
-        if not check.manual:
+        also = f"; {na_note}" if na else ""
+        if not green:  # nothing measured applies; the manual part is what is left
+            if done:
+                out.status = ATTESTED
+                out.reason = f"attested by {att.by} on {att.date}{also}"
+            else:
+                out.reason = f"{na_note}; the manual part is " + _not_attested(att)
+        elif not check.manual:
             out.status = VERIFIED
             out.reason = "measured green (" + ", ".join(
-                dict.fromkeys(m.source for m in measured if m.source)) + ")"
+                dict.fromkeys(m.source for m in green if m.source)) + ")" + also
         elif done:
-            out.status, out.reason = VERIFIED_ATTESTED, f"attested by {att.by} on {att.date}"
+            out.status = VERIFIED_ATTESTED
+            out.reason = f"attested by {att.by} on {att.date}{also}"
         else:
-            out.reason = "measured green; the manual part is " + _not_attested(att)
+            out.reason = "measured green; the manual part is " + _not_attested(att) + also
     elif not check.automated:
         if done:
             out.status, out.reason = ATTESTED, f"attested by {att.by} on {att.date}"
@@ -531,13 +608,15 @@ def check_status(check: ProdCheck, evidence: list[Evidence], att: Attestation | 
             ran = set().union(*(e.sections for e in relevant))
             outside = any(e.outside for e in relevant)
             hows = {m.finding: how_to_evaluate(m.finding, ran, outside) for m in missing}
-            reruns = list(dict.fromkeys(h for h in hows.values() if h))
+            reruns = how_to_measure(hows, ran, outside)
             silent = [fid for fid, h in hows.items() if h is None]
             parts = []
             if reruns:
                 parts.append("not measured: rerun " + "; ".join(reruns))
             if silent:
                 parts.append(f"the scan ran but reached no verdict on {', '.join(silent)}")
+            if na:
+                parts.append(na_note)
             if check.manual and not done:
                 parts.append("the manual part is " + _not_attested(att))
             out.reason = "; ".join(parts)
@@ -578,4 +657,7 @@ def completion(product: Product, checks: list[ProdCheck], guidelines: list[str],
     rows = [check_status(c, evidence, att.get(c.id), component_hint, accepted, today)
             for c in checks]
     notes = list(attestations.notes) if attestations else []
-    return Completion(product.id, product.name, product.reviewed, list(guidelines), rows, notes)
+    return Completion(product.id, product.name, product.reviewed, list(guidelines), rows, notes,
+                      scanned=frozenset(e.label for e in evidence if e.scanned),
+                      not_applicable=tuple(dict.fromkeys(
+                          fid for e in evidence for fid in e.not_applicable)))

@@ -431,6 +431,24 @@ class CertCheck:
     intermediates_checked: bool = False
 
 
+# Where a setting of the run came from, as the reports say it
+FROM_COMMAND_LINE, FROM_DEFAULT = "command line", "default"
+
+
+@dataclass
+class RunOption:
+    """One setting of the run, as the reports show it: its name (the inventory's key,
+    the option without its dashes), its value in words, and where it came from
+    (FROM_COMMAND_LINE, FROM_DEFAULT, or what a tool built on tlsscan says, such as the
+    inventory)."""
+    name: str
+    value: str
+    source: str
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "value": self.value, "source": self.source}
+
+
 @dataclass
 class ScanResult:
     host: str
@@ -462,6 +480,9 @@ class ScanResult:
     # attaches nothing
     extensions: dict[str, Extension] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    # The settings of the run (RunOption), in the order the reports list them; set by
+    # the command that ran the scan
+    options: list[RunOption] = field(default_factory=list)
     # Set when the result was rebuilt from an earlier --json report (--from): no test
     # ran, and evaluate() and unknowns() return what that report measured
     recomputed: Recomputed | None = None

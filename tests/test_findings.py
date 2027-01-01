@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 from typing import ClassVar
 
 from tlsscan.constants import SSL3, TLS10, TLS11, TLS12, TLS13, cipher_by_code
-from tlsscan.findings import Severity, evaluate, unknowns, verdict
+from tlsscan.findings import Severity, evaluate, not_applicable, unknowns, verdict
 from tlsscan.hsts import parse_hsts
 from tlsscan.report import render_html, render_summary, to_json
 from tlsscan.scanner import SECTIONS, HttpInfo, ScanResult
@@ -87,6 +87,66 @@ class FindingsTests(unittest.TestCase):
         f = by_id(evaluate(r))
         self.assertEqual(f["forward-secrecy"].severity, Severity.COULD)
         self.assertEqual(f["cbc"].severity, Severity.COULD)
+
+    def test_what_has_nothing_to_judge_is_not_applicable(self):
+        """A TLS 1.3-only server has no CBC suite, no DHE and no weaker suite to be
+        steered to: not applicable, measured, never green and never silent (a
+        guideline check that relies on them would stay to do with "no verdict")."""
+        r = make({TLS13}, {TLS13: TLS13_SUITES}, groups={0x11EC: True})
+        f = by_id(evaluate(r))
+        na = {n.id: n for n in not_applicable(r)}
+        self.assertEqual(set(na), {"cbc", "dh-params", "server-order", "renegotiation",
+                                   "compression"})
+        self.assertFalse(set(na) & set(f))           # never a finding as well
+        self.assertIn("TLS 1.2 is off", na["cbc"].detail)
+        # Something to judge: a finding, not "not applicable"
+        r = make({TLS12, TLS13}, {TLS13: TLS13_SUITES, TLS12: [0xC02F, 0xC013]},
+                 weak_first={TLS12: 0xC02F})
+        self.assertFalse({"cbc", "server-order"} & {n.id for n in not_applicable(r)})
+        # Without the ciphers test: nothing judged of the suites, either way (the
+        # versions test still shows that TLS 1.3 has no renegotiation or compression)
+        r = make({TLS13}, {TLS13: TLS13_SUITES})
+        r.sections.discard("ciphers")
+        self.assertEqual({n.id for n in not_applicable(r)}, {"renegotiation", "compression"})
+        # An RC4-only TLS 1.2: weak, not "nothing to judge"
+        r = make({TLS12}, {TLS12: [0xC011, 0x0005]}, weak_first={TLS12: 0x0005})
+        self.assertNotIn("server-order", {n.id for n in not_applicable(r)})
+
+    def test_reports_list_not_applicable_apart_from_the_verdict(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from tlsscan.findings import FINDING_IDS
+        from tlsscan.recompute import load_report
+        r = make({TLS13}, {TLS13: TLS13_SUITES}, groups={0x11EC: True})
+        f = evaluate(r)
+        data = to_json(r, f)
+        self.assertEqual({n["id"] for n in data["not_applicable"]},
+                         {"cbc", "dh-params", "server-order", "renegotiation", "compression"})
+        self.assertEqual(data["counts"]["not_applicable"], 5)
+        self.assertEqual(data["verdict"], "green")
+        self.assertFalse({n["id"] for n in data["not_applicable"]}
+                         & {x["id"] for x in data["findings"]})
+        self.assertIn("· 5 not applicable", render_summary(r, f, colour=False))
+        page = render_html(r, f)
+        self.assertIn("<h2 id='not-applicable' class='grey'>", page)
+        self.assertIn("href='#not-applicable'", page)
+        self.assertIn("<div class='card none' id='finding-cbc'>", page)
+        # A recompute keeps them; a report from before the field has none, and an id
+        # that is also a finding, or no finding id at all, is dropped
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "r.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            again = load_report(path, "tlsscan", FINDING_IDS)
+            self.assertEqual([n.id for n in not_applicable(again)],
+                             [n["id"] for n in data["not_applicable"]])
+            data["not_applicable"] += [{"id": "tls13", "detail": "x"}, {"id": "nope"}]
+            path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(len(not_applicable(load_report(path, "tlsscan", FINDING_IDS))), 5)
+            del data["not_applicable"]
+            path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(not_applicable(load_report(path, "tlsscan", FINDING_IDS)), [])
 
     def test_rc4_only_server_makes_no_false_ok_claims(self):
         # Regression: FS/AEAD/order "OK" lines used to appear for an RC4-only TLS 1.2.
@@ -242,13 +302,19 @@ class RenegotiationCompressionRuleTests(unittest.TestCase):
                 self.assertIn(name, x.title)
                 self.assertIn("CVE-2012-4929", x.detail)
 
-    def test_tls13_only_is_green_not_absent(self):
-        """Otherwise --compare reports "not re-checked" once TLS 1.2 is turned off to fix it."""
+    def test_tls13_only_is_not_applicable_not_absent(self):
+        """Not applicable, not green, and not silent: --compare would otherwise report
+        "not re-checked" once TLS 1.2 is turned off to fix it."""
         r, f = self.findings(protocols=(TLS13,), renegotiation=None, compression=None)
-        self.assertIn("TLS 1.3 only", f["renegotiation"].title)
-        self.assertIn("TLS 1.3 only", f["compression"].title)
-        self.assertEqual(f["renegotiation"].severity, Severity.OK)
+        self.assertNotIn("renegotiation", f)
+        self.assertNotIn("compression", f)
+        na = {n.id: n for n in not_applicable(r)}
+        self.assertIn("TLS 1.3 has no renegotiation", na["renegotiation"].detail)
+        self.assertIn("TLS 1.3 has no compression", na["compression"].detail)
         self.assertEqual(unknowns(r), [])
+        # No version accepted at all: nothing measured (no-tls says so), not "not applicable"
+        r, f = self.findings(protocols=(), renegotiation=None, compression=None)
+        self.assertFalse({"renegotiation", "compression"} & {n.id for n in not_applicable(r)})
 
     def test_highest_legacy_version_is_named(self):
         r = make({TLS10}, {TLS10: [0xC013]}, renegotiation=False, compression=1)

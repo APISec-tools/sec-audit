@@ -9,12 +9,14 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 
+from tlsscan.cli import scan_settings, setting, tests_text
 from tlsscan.compare import CompareError, load_baseline
-from tlsscan.findings import Finding, Severity, unknowns, verdict
+from tlsscan.findings import Finding, Severity, not_applicable, unknowns, verdict
 from tlsscan.kb import Selection
-from tlsscan.scanner import SECTIONS, Scanner, ScanResult
+from tlsscan.scanner import SECTIONS, RunOption, Scanner, ScanResult
 
 from .completion import (
+    THIS_SCAN,
     AttestationError,
     Completion,
     Evidence,
@@ -28,13 +30,18 @@ from .configreview import ConfigReview, review
 from .extension import attach
 from .findings import CONFIG, NAME, OFFSET_FROM_CONFIG, PRODSETUP
 from .kb import ProdCheck, ProdKB, ProdProfile, Product
-from .prodsetup import ProdProber, port_offset
+from .prodsetup import ProdProber, ProdSetupResult, port_offset
 
 EXIT_OK, EXIT_COULD, EXIT_MUST, EXIT_ERROR = 0, 1, 2, 3
 DEPLOYMENTS = ("vm", "k8s")
 # The sections every scan of a target runs, whatever TLS tests are picked: the
 # probes, and the certificate checks the default-keystore check relies on
 ALWAYS_SECTIONS = {PRODSETUP, "certs"}
+
+DEFAULT_TIMEOUT, DEFAULT_WORKERS = 5.0, 4
+# Where a fleet run's settings came from, as the reports say it
+INV_SYSTEM, INV_TARGET, INV_DEFAULTS = ("inventory: the system's table",
+                                        "inventory: the target", "inventory: [defaults]")
 
 ProgressFn = Callable[[str], None]
 
@@ -110,13 +117,17 @@ class ProdSetup:
             self.attestations.accept(findings)
 
     def evidence_of(self, result: ScanResult, findings: list[Finding],
-                    selection: Selection | None) -> Evidence:
+                    selection: Selection | None, label: str = THIS_SCAN) -> Evidence:
+        """The scan's findings for the completion, under `label`, which its report
+        calls "this scan" (a fleet system's targets share one completion)."""
         component = (selection.components[0].id
                      if selection is not None and len(selection.components) == 1 else None)
         ext = result.extensions.get(NAME)
         prod = ext.prod if ext is not None else None
         outside = prod.outside if prod is not None else ext is not None and ext.outside
-        return evidence_from_scan(findings, component, result.sections, outside=outside)
+        attach(result).this_scan = label
+        return evidence_from_scan(findings, component, result.sections, outside=outside,
+                                  label=label, not_applicable=not_applicable(result))
 
     def complete(self, evidence: Iterable[Evidence],
                  results: Iterable[ScanResult] = ()) -> Completion:
@@ -167,6 +178,41 @@ def load_prod_setup(kb: ProdKB, product: str, *, config: str | None = None,
                                         f"(more than {max_age_days}): copy it again from "
                                         "the server")
     return prod
+
+
+def prod_settings(values: dict, source: Callable[[str], str],
+                  probes: ProdSetupResult | None = None, *, scanned: bool = True
+                  ) -> list[RunOption]:
+    """The run's settings as the reports show them, from `values` by name (product,
+    tests, outside, port_offset, try_default_credentials, config, attest, with,
+    deployment, compare, then tlsscan's sni, cafile, timeout and workers); `source(name)`
+    says where each came from. A port offset not given is the one the probes worked
+    out. An offline review (not `scanned`) has no scan settings."""
+    def yes(name: str) -> RunOption:
+        return setting(name, "yes" if values.get(name) else "no", source(name))
+    out = [setting("product", values["product"], source("product"))]
+    if scanned:  # the tests picked: the certificate checks and the probes always run
+        out += [setting("tests", tests_text(values.get("tests")), source("tests")),
+                yes("outside")]
+        if values.get("port_offset") is not None:
+            out.append(setting("port_offset", values["port_offset"], source("port_offset")))
+        elif probes is not None:
+            out.append(setting("port_offset", probes.offset,
+                               probes.offset_from if probes.offset_from.startswith("assumed")
+                               else f"worked out from {probes.offset_from}"))
+        out.append(yes("try_default_credentials"))
+    out += [setting(name, values.get(name) or "none", source(name))
+            for name in ("config", "attest")]
+    out += [setting("with", ", ".join(values.get("with") or ()) or "none", source("with")),
+            setting("deployment", values.get("deployment") or "vm and k8s",
+                    source("deployment")),
+            setting("compare", values.get("compare") or "none", source("compare"))]
+    if scanned:
+        workers = values.get("workers") or (f"{DEFAULT_WORKERS} for the TLS tests, one per "
+                                            "internal port for the probes")
+        out += [o for o in scan_settings({**values, "workers": workers}, source)
+                if o.name != "tests"]
+    return out
 
 
 def config_age_days(config: ConfigReview, today: date | None = None) -> int | None:

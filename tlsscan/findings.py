@@ -161,7 +161,8 @@ def rule_tls13(r: ScanResult) -> Finding | None:
 
 def _legacy_hello_checked(r: ScanResult) -> bool | None:
     """Whether the renegotiation / compression hello applies: None when the versions
-    test did not run, False for a TLS 1.3-only server (nothing to check)."""
+    test did not run, False for a TLS 1.3-only server (nothing to check: see
+    not_applicable()) or one that accepted no version (no-tls says so)."""
     if "versions" not in r.sections:
         return None
     return any(r.protocols.get(v) for v in LEGACY_VERSIONS)
@@ -172,8 +173,7 @@ def rule_renegotiation(r: ScanResult) -> Finding | None:
     if applies is None:
         return None
     if not applies:
-        return Finding("renegotiation", Severity.OK, "No renegotiation: TLS 1.3 only",
-                       "TLS 1.3 has no renegotiation (RFC 9846).")
+        return None
     if r.secure_renegotiation is None:
         return None  # see unknowns()
     if r.secure_renegotiation:
@@ -205,8 +205,7 @@ def rule_compression(r: ScanResult) -> Finding | None:
     if applies is None:
         return None
     if not applies:
-        return Finding("compression", Severity.OK, "No TLS compression: TLS 1.3 only",
-                       "TLS 1.3 has no compression (RFC 9846).")
+        return None
     if r.compression is None or r.compression not in COMPRESSION_OFFERED:
         return None  # see unknowns()
     if r.compression == 0:
@@ -301,7 +300,8 @@ def rule_cbc(r: ScanResult) -> Finding | None:
     tls12 = r.ciphers.get(TLS12, [])
     if tls12 and all(c.aead for c in tls12):
         return Finding("cbc", Severity.OK, "TLS 1.2 uses AEAD cipher suites only")
-    return None  # non-AEAD suites left are insecure ones, reported elsewhere
+    return None  # not applicable (see not_applicable()), or the non-AEAD suites left
+    #              are insecure ones, reported elsewhere
 
 
 def rule_server_order(r: ScanResult) -> Finding | None:
@@ -955,6 +955,52 @@ class Unknown:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+@dataclass
+class NotApplicable:
+    """A check that has nothing to judge on this server, as the scan measured it (TLS
+    1.2 off, so no CBC suite in it): neither a pass nor a problem. Not counted in the
+    verdict; --compare takes it for green (what was wrong is gone)."""
+    id: str
+    title: str
+    detail: str
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def not_applicable(r: ScanResult) -> list[NotApplicable]:
+    """The checks that ran but have nothing to judge here, measured, never assumed."""
+    if r.recomputed is not None:
+        return list(r.recomputed.not_applicable)
+    out: list[NotApplicable] = []
+    if _legacy_hello_checked(r) is False and r.protocols.get(TLS13):
+        # TLS 1.3 only: the legacy hello that checks these was not sent, nothing to send it to
+        out.append(NotApplicable(
+            "renegotiation", "Renegotiation: not applicable",
+            "TLS 1.3 only: TLS 1.3 has no renegotiation (RFC 9846)."))
+        out.append(NotApplicable(
+            "compression", "TLS compression: not applicable",
+            "TLS 1.3 only: TLS 1.3 has no compression (RFC 9846)."))
+    if "ciphers" not in r.sections or not any(r.protocols.values()):
+        return out
+    suites = [c for cs in r.ciphers.values() for c in cs]
+    if r.protocols.get(TLS12) is False and rule_cbc(r) is None:
+        out.append(NotApplicable(
+            "cbc", "CBC suites in TLS 1.2: not applicable",
+            "TLS 1.2 is off, and TLS 1.3 defines no CBC suite."))
+    if r.dh_bits is None and suites and not any(c.dhe for c in suites):
+        out.append(NotApplicable(
+            "dh-params", "DH parameters: not applicable",
+            "No DHE suite is accepted, so there are no DH parameters to judge (TLS 1.3 "
+            "groups are mozilla-intermediate's)."))
+    if suites and all(c.strength == Strength.STRONG for c in suites) \
+            and rule_server_order(r) is None:
+        out.append(NotApplicable(
+            "server-order", "Cipher order: not applicable",
+            "Every suite accepted is strong, so no client can be steered to a weaker one."))
+    return out
 
 
 def unknowns(r: ScanResult) -> list[Unknown]:

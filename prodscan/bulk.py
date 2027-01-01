@@ -22,21 +22,24 @@ from tlsscan.kb import Selection, annotate
 from tlsscan.output import write_atomic
 from tlsscan.progress import Progress, elapsed
 from tlsscan.report import CSS, html_tag, render_html, to_json
-from tlsscan.scanner import ScanError, Scanner, ScanResult
+from tlsscan.scanner import FROM_DEFAULT, ScanError, Scanner, ScanResult
 
 from . import __version__
 from .compare import compare_checks, finding_changes
 from .completion import ATTESTED, FAILED, RISK_ACCEPTED, TO_DO, Completion
 from .findings import CONFIG, NAME, PROD_FINDING_SECTIONS, PRODSETUP
-from .inventory import DEFAULT_WORKERS, RUN_NAME, Inventory, InvTarget, System, prober_of, sections_of
+from .inventory import RUN_NAME, Inventory, InvTarget, System, prober_of, sections_of
 from .kb import ProdKB
 from .prodsetup import USER_AGENT, contacts
 from .run import (
+    DEFAULT_WORKERS,
     EXIT_ERROR,
+    INV_TARGET,
     ProbeOptions,
     config_age_days,
     expected_offset,
     outcome,
+    prod_settings,
 )
 from .run import scan as run_scan
 
@@ -205,6 +208,27 @@ def run_system(s: System, kb: ProdKB, inv: Inventory, run_dir: Path,
     return out
 
 
+def _settings(s: System, inv: Inventory, tr: TargetRun) -> list:
+    """One target's settings for its reports, each with where in the inventory it
+    came from."""
+    t = tr.target
+    compare = (tr.baseline or "none: no earlier report") if inv.compare == "previous" else "none"
+    values = {"product": s.product_arg(t), "tests": s.tests, "outside": s.outside,
+              "port_offset": s.port_offset, "try_default_credentials": s.try_credentials,
+              "config": s.config, "attest": s.attest, "deployment": s.deployment,
+              "compare": compare, "sni": t.sni, "cafile": s.cafile, "timeout": s.timeout,
+              "workers": s.workers}
+
+    def source(name: str) -> str:
+        if name == "sni":
+            return INV_TARGET if t.sni is not None else FROM_DEFAULT
+        if name == "compare":
+            return inv.compare_from
+        return s.source(name)
+    ext = tr.result.extensions.get(NAME)
+    return prod_settings(values, source, ext.prod if ext is not None else None)
+
+
 def _target_label(t: InvTarget) -> str:
     return str(t.target) + (f" ({t.component})" if t.component else "")
 
@@ -217,6 +241,7 @@ def _run_system(s: System, kb: ProdKB, inv: Inventory, run_dir: Path, runs: list
                         offset_from="the inventory", try_credentials=s.try_credentials)
     evidence = []
     config_attached = False
+    probed: set[str] = set()   # the hosts whose probes ran
     for i, t in enumerate(s.targets, 1):
         tr = TargetRun(t)
         out.targets.append(tr)
@@ -227,10 +252,16 @@ def _run_system(s: System, kb: ProdKB, inv: Inventory, run_dir: Path, runs: list
                               workers=s.workers or DEFAULT_WORKERS, cafile=s.cafile,
                               scheme=t.target.scheme.name, user_agent=USER_AGENT,
                               progress=progress)
-            # The configuration review goes with the first target that is reached
-            tr.result = run_scan(scanner, sections_of(s, t), s.prod, opts, timeout=s.timeout,
+            # The configuration review goes with the first target that is reached, and
+            # the probes with the first one reached on each host: planned with its first
+            # target, they move to the next if that one cannot be reached
+            host = t.target.host.lower()
+            sections = sections_of(s, t) | ({PRODSETUP} if host not in probed else set())
+            tr.result = run_scan(scanner, sections, s.prod, opts, timeout=s.timeout,
                                  workers=s.workers, progress=progress,
                                  with_config=not config_attached)
+            if PRODSETUP in tr.result.sections:
+                probed.add(host)
             progress.done()
         except ScanError as e:
             progress.abandon()
@@ -245,7 +276,9 @@ def _run_system(s: System, kb: ProdKB, inv: Inventory, run_dir: Path, runs: list
             annotate(tr.findings, kb.tls, tr.selection)
         if s.prod is not None:
             s.prod.accept(tr.findings)
-            evidence.append(s.prod.evidence_of(tr.result, tr.findings, tr.selection))
+            # Each target under its own URL: its report calls only its own "this scan"
+            evidence.append(s.prod.evidence_of(tr.result, tr.findings, tr.selection,
+                                               label=str(t.target)))
         tr.code = outcome(tr.result, tr.findings)
     if s.prod is not None and evidence:
         out.comp = s.prod.complete(evidence, [tr.result for tr in out.targets
@@ -286,6 +319,7 @@ def _run_system(s: System, kb: ProdKB, inv: Inventory, run_dir: Path, runs: list
     for tr in out.targets:
         if tr.result is None:
             continue
+        tr.result.options = _settings(s, inv, tr)
         for fmt in inv.formats:
             rel = f"{tr.target.report}.{fmt}"
             if fmt == "json":
@@ -505,7 +539,8 @@ def dry_run(inv: Inventory, systems: list[System], today: date | None = None) ->
                            "run starts)")
             if PRODSETUP not in sections_of(s, t):
                 out.append(f"    probes: probed once for the host, with "
-                           f"{prober_of(s, t).target}")
+                           f"{prober_of(s, t).target} (or with this target if that one "
+                           "cannot be reached)")
             elif s.prod is not None:
                 opts = ProbeOptions(outside=s.outside, port_offset=s.port_offset,
                                     offset_from="the inventory",

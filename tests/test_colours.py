@@ -97,8 +97,10 @@ class ShapeTests(unittest.TestCase):
         cards = re.findall(r"<div class='card (\w+)' id='finding-[^']*'><h3>(.{0,60})", page)
         self.assertTrue(cards)
         for colour, h3 in cards:
+            # a light card is a check with nothing to judge here: "–", as in prodscan
+            shape = "–" if colour == "none" else MARKS[colour]
             self.assertTrue(h3.startswith(f"<i class='mark {colour}' aria-hidden='true'>"
-                                          f"{MARKS[colour]}</i>"), h3)
+                                          f"{shape}</i>"), h3)
         for colour, h2 in re.findall(r"<h2 id='group-\w+' class='(\w+)'>(.{0,60})", page):
             self.assertTrue(h2.startswith(f"<i class='mark {colour}'"), h2)
         pill = page.split("<span class='pill ")[1].split("</span>")[0]

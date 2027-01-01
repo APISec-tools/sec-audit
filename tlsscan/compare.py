@@ -41,6 +41,7 @@ from .findings import (
     finding_inputs,
     finding_sections,
     judged_with_less,
+    not_applicable,
 )
 from .scanner import ScanResult
 from .text import clean_server_text
@@ -99,16 +100,44 @@ class Comparison:
         return out
 
 
+# A --json report is far smaller: a larger file is not one, and is not read
+MAX_REPORT_SIZE = 16 * 1024 * 1024
+
+
+class ReportFileError(Exception):
+    """An earlier report passed back in cannot be read as a --json report."""
+
+
+def read_json_report(path: str | Path) -> tuple[dict, bytes]:
+    """An earlier --json report (--compare, --with, --from, a fleet's previous run):
+    its JSON object and its bytes. Any file may be passed in, so every way it can be
+    unusable raises ReportFileError: too large, unreadable, not UTF-8, not JSON,
+    nested too deeply to parse, or without a 'findings' list."""
+    p = Path(path)
+    try:
+        if p.stat().st_size > MAX_REPORT_SIZE:
+            raise ReportFileError(f"{p}: larger than 16 MiB, not a --json report")
+        raw = p.read_bytes()
+    except OSError as e:
+        raise ReportFileError(f"cannot read {p}: {e.strerror}") from e
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError as e:
+        raise ReportFileError(f"{p} is not UTF-8 text (byte {e.start})") from e
+    except json.JSONDecodeError as e:
+        raise ReportFileError(f"{p} is not JSON: {e.msg} (line {e.lineno})") from e
+    except RecursionError as e:
+        raise ReportFileError(f"{p} is nested too deeply to be a --json report") from e
+    if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
+        raise ReportFileError(f"{p} is not a --json report (no 'findings' list)")
+    return data, raw
+
+
 def load_baseline(path: str | Path) -> dict:
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except OSError as e:
-        raise CompareError(f"cannot read {path}: {e.strerror}") from e
-    except json.JSONDecodeError as e:
-        raise CompareError(f"{path} is not JSON: {e.msg} (line {e.lineno})") from e
-    if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
-        raise CompareError(f"{path} is not a tlsscan --json report (no 'findings' list)")
-    return data
+        return read_json_report(path)[0]
+    except ReportFileError as e:
+        raise CompareError(str(e)) from e
 
 
 def compare(baseline: dict, path: str | Path, r: ScanResult,
@@ -129,6 +158,8 @@ def compare(baseline: dict, path: str | Path, r: ScanResult,
               if isinstance(f, dict) and isinstance(f.get("id"), str)
               and f.get("severity") in _RANK}
     now = {f.id: f for f in findings}
+    # Nothing to judge now (TLS 1.2 off, no CBC suite in it): what was wrong is gone
+    gone = {n.id: n for n in not_applicable(r)}
     reached = _reached_tls(baseline)
     if not reached:
         cmp.warnings.append(
@@ -141,10 +172,11 @@ def compare(baseline: dict, path: str | Path, r: ScanResult,
     for fid, old in before.items():
         new = now.get(fid)
         b = old["severity"]
-        a = new.severity.colour if new else None
+        a = new.severity.colour if new else ("green" if fid in gone else None)
         if fid == "no-tls" and new is None and any(r.protocols.values()):
             a = "green"  # every scan evaluates no-tls: absent now means TLS works
-        title = new.title if new else _shown(old.get("title", fid))
+        title = new.title if new else gone[fid].title if fid in gone else _shown(
+            old.get("title", fid))
         if fid == "no-tls" and a == "green":
             title = "TLS handshake possible"
         change = Change(fid, title, b, a)

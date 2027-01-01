@@ -143,6 +143,10 @@ def rule_prod_admin_exposed(r: ScanResult) -> Finding | None:
     measured: Measured = []
     for a in p.admin_paths:
         if a.error is not None:
+            # Deliberately blocked, a timeout included: a firewall or a path filter in
+            # front (WAF, proxy) may drop the request instead of refusing or answering
+            # 403. The evidence keeps the error ("no answer (timeout …)"), so a reader
+            # can tell a dropped request from a refused one.
             measured.append((Severity.OK, f"GET {a.path}: no answer ({a.error})"))
         elif a.code in (403, 404):
             measured.append((Severity.OK, f"GET {a.path}: {a.status}, blocked"))

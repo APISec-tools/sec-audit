@@ -31,8 +31,9 @@ from .kbview import render_kb_html
 from .progress import Progress
 from .recompute import RecomputeError, load_report, product_of
 from .report import render_html, render_summary, to_json
-from .scanner import SECTIONS, ScanError, Scanner
+from .scanner import FROM_COMMAND_LINE, FROM_DEFAULT, SECTIONS, RunOption, ScanError, Scanner
 from .target import SCHEMES, TargetError, host_name_error, parse_target
+from .text import clean_server_text
 
 EXIT_OK, EXIT_COULD, EXIT_MUST, EXIT_ERROR = 0, 1, 2, 3
 
@@ -94,6 +95,42 @@ def parse_tests(value: str) -> Tests:
                if unknown else "")
         raise argparse.ArgumentTypeError(f"{bad}choose from {', '.join(TESTS)} or all")
     return Tests(names)
+
+
+def tests_text(tests: set[str] | None) -> str:
+    """'all', or the tests picked, in TESTS order: how the reports name a selection."""
+    if not tests or getattr(tests, "everything", False):
+        return "all"
+    return ",".join(t for t in TESTS if t in tests)
+
+
+def setting(name: str, value: object, source: str) -> RunOption:
+    """A setting of the run for the reports. Its value may be a path or a name the
+    user typed: it is cleaned like any text a report shows."""
+    return RunOption(name, clean_server_text(str(value)), source)
+
+
+def scan_settings(values: dict, source) -> list[RunOption]:
+    """The TLS tests' settings (tests, sni, cafile, timeout, workers) as the reports
+    show them, a default in words; `source(name)` says where each came from."""
+    sni = values.get("sni")
+    shown = {"tests": tests_text(values.get("tests")),
+             "sni": "the host name" if sni is None else (sni or "none sent"),
+             "cafile": values.get("cafile") or "the system CA store",
+             "timeout": f"{values['timeout']:g} s",
+             "workers": values["workers"]}
+    return [setting(k, v, source(k)) for k, v in shown.items()]
+
+
+def command_line_source(parser: argparse.ArgumentParser, args: argparse.Namespace,
+                        dests: dict[str, str] | None = None):
+    """source(name) for settings from the command line: FROM_COMMAND_LINE when the
+    option was set, else FROM_DEFAULT. `dests` maps a setting's name to its argparse dest
+    when they differ."""
+    dests = dests or {}
+    return lambda name: (FROM_COMMAND_LINE if options_given(parser, args,
+                                                            [dests.get(name, name)])
+                         else FROM_DEFAULT)
 
 
 def sections_for(tests: set[str]) -> set[str]:
@@ -483,6 +520,12 @@ def _main(argv: list[str] | None) -> int:
         print(f"tlsscan: {e}", file=sys.stderr)
         return EXIT_ERROR
 
+    source = command_line_source(parser, args)
+    result.options = scan_settings(vars(args), source) + (
+        [setting("no_ciphers", "yes: cipher suites not enumerated", FROM_COMMAND_LINE)]
+        if args.no_ciphers else []) + [
+        setting(name, getattr(args, name) or "none", source(name))
+        for name in ("product", "attest", "compare")]
     findings = evaluate(result)
     if selection is not None:
         annotate(findings, kb, selection)
@@ -519,6 +562,18 @@ def options_given(parser: argparse.ArgumentParser, args: argparse.Namespace,
     those that do not go with another one. A tool's parser may lack some of them."""
     return [f"--{d.replace('_', '-')}" for d in dests
             if hasattr(args, d) and getattr(args, d) != parser.get_default(d)]
+
+
+# Where a recompute's own settings came from: they replace the earlier scan's
+RECOMPUTE_GIVEN, RECOMPUTE_DEFAULT = "command line of the recompute", "default of the recompute"
+
+
+def recompute_settings(earlier: list[RunOption], now: dict[str, RunOption]) -> list[RunOption]:
+    """The earlier scan's settings, with those the recompute sets itself (`now`, by
+    name) in their place, or added at the end."""
+    now = dict(now)
+    out = [now.pop(o.name, o) for o in earlier]
+    return out + list(now.values())
 
 
 def _recompute(parser, args, kb: KnowledgeBase | None, started: datetime) -> int:
@@ -579,6 +634,11 @@ def _recompute(parser, args, kb: KnowledgeBase | None, started: datetime) -> int
     if acceptances is not None:
         progress.say(f"  read {args.attest} (attest file, {len(acceptances.entries)} "
                      "accepted risks)")
+    result.options = recompute_settings(result.options, {
+        "attest": setting("attest", args.attest or "none",
+                          RECOMPUTE_GIVEN if args.attest else RECOMPUTE_DEFAULT),
+        **({"product": setting("product", args.product, RECOMPUTE_GIVEN)}
+           if args.product else {})})
     findings = evaluate(result)
     if selection is not None:
         annotate(findings, kb, selection)

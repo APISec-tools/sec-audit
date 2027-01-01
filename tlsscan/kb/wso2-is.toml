@@ -3,7 +3,7 @@ id = "wso2-is"
 name = "WSO2 Identity Server"
 versions = "7.x"
 extends = ["java-jsse"]
-reviewed = "2026-12-24"
+reviewed = "2026-12-31"
 docs = [
   "https://is.docs.wso2.com/en/latest/deploy/security/configure-transport-level-security/",
   "https://is.docs.wso2.com/en/latest/deploy/security/configure-post-quantum-tls/",
@@ -74,7 +74,7 @@ component = "https"
 findings = ["server-header"]
 title = "Replace the default \"WSO2 IS server\" Server header"
 file = "<IS_HOME>/repository/conf/deployment.toml"
-steps = "Set a generic server name on both Tomcat connectors and restart. Any value that does not name the product will do."
+steps = "Set a generic server name on both Tomcat connectors and restart. Any value that does not name the product will do. Behind a proxy or load balancer that terminates TLS, the header clients see may be the proxy's, not Identity Server's: see \"In front of Identity Server: fix the Server header on the proxy or load balancer too\", and fix both."
 snippet = '''
 [transport.https.properties]
 server = "webserver"
@@ -85,6 +85,22 @@ server = "webserver"
 lang = "toml"
 source = "https://is.docs.wso2.com/en/latest/deploy/security/configure-transport-level-security/"
 notes = "The docs say Identity Server sends \"WSO2 IS server\" by default, and their example sets the key to that same default value: use a generic value instead. If deployment.toml already has a [transport.https.properties] or [transport.http.properties] table, add the key there, because a table may appear only once."
+
+[[fixes]]
+id = "is-proxy-server-header"
+findings = ["server-header"]
+title = "In front of Identity Server: fix the Server header on the proxy or load balancer too"
+steps = "The Server header a scan sees comes from whatever answers the client. When a proxy or load balancer terminates TLS in front of Identity Server, the header may be that device's, not Identity Server's: nginx, for one, does not pass the upstream Server header by default and sends its own. Compare the header clients get with Identity Server's own (below). If they differ, change it on the proxy or load balancer: apply that product's Server-header fix (this knowledge base has nginx and Apache httpd), use http-response del-header Server on HAProxy, or a managed load balancer's own settings if it has any. Set Identity Server's own header as well (the fix that replaces its default \"WSO2 IS server\"): any request that reaches it without the proxy shows it. If the two values match, the proxy passes Identity Server's header through, and Identity Server's setting alone fixes it. With TLS passthrough the load balancer never sees the HTTP headers: only Identity Server's setting applies. Rescan through the public URL afterwards."
+snippet = '''
+# Which one answers? The header clients get, then Identity Server's own, from a host
+# that reaches it without the proxy: its port plus any offset (-k: an internal
+# certificate may not verify)
+curl -sI https://<public host>/ | grep -i '^server'
+curl -skI https://<Identity Server host>:9443/ | grep -i '^server'
+'''
+lang = "sh"
+source = "https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_hide_header"
+notes = "Not from the Identity Server docs: the source is nginx's, for its default (it does not pass the proxied server's Server and Date headers, and sends its own). Load balancers differ: some pass the backend's headers through and use their own only on responses they generate themselves (a 502 or 503 when no backend answers, a redirect), others replace them on every response. DigitalOcean's load balancer documentation does not say what it does with the Server header (checked 2026-12-31); the curl comparison above tells, for any proxy. HAProxy documents http-response del-header: https://www.haproxy.com/documentation/haproxy-configuration-tutorials/proxying-essentials/http-rewrites/"
 
 [[fixes]]
 id = "is-tls-keystore"

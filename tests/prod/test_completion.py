@@ -13,6 +13,7 @@ from prodscan.completion import (
     ATTESTED,
     FAILED,
     NOT_APPLICABLE,
+    NOT_APPLICABLE_SETUP,
     RISK_ACCEPTED,
     SECTION_HOW,
     THIS_SCAN,
@@ -30,13 +31,14 @@ from prodscan.completion import (
     evidence_from_report,
     evidence_from_scan,
     how_to_evaluate,
+    how_to_measure,
     load_attestations,
 )
 from prodscan.compare import compare_checks, finding_changes
 from prodscan.kb import BUILTIN_DIR, ProdCheck, ProdKB, Product
 from tlsscan.accept import Acceptance
 from tlsscan.compare import Change, Comparison
-from tlsscan.findings import Finding, Severity
+from tlsscan.findings import Finding, NotApplicable, Severity
 from tlsscan.kb import Component
 from tlsscan.kb import Product as TlsProduct
 
@@ -68,7 +70,9 @@ PRODUCT = Product("p", "Product P", Path("p.toml"), reviewed="2026-12-01",
 
 def ev(findings=None, component=None, sections=("versions", "ciphers", "http", "certs"),
        outside=False, label="this scan"):
-    return Evidence(label, component, dict(findings or {}), set(sections), outside)
+    # A label other than "this scan" stands for an earlier report (--with)
+    return Evidence(label, component, dict(findings or {}), set(sections), outside,
+                    scanned=label == "this scan")
 
 
 def done(cid, by="ops", when=date(2026, 12, 20), status="done", note=""):
@@ -126,6 +130,46 @@ class StatusTests(unittest.TestCase):
         orange = [ev({"prod-userstore-read-only": Severity.COULD}, sections=["config"])]
         self.assertEqual(self.status("userstore", orange, na).status, FAILED)
 
+    def test_measured_not_applicable_is_kept_apart_from_attested(self):
+        """A scan that found nothing to judge (TLS 1.2 off: no CBC suite in it) makes
+        a check not applicable on this setup: measured, never green, never to do, and
+        beating an attestation. A manual part still needs its answer."""
+        na = ev({"tls12": Severity.OK})
+        na.not_applicable = {"dh-params": "No DHE suite is accepted.",
+                             "cbc": "TLS 1.2 is off."}
+        only = check("only", verified_by=["cbc"])
+        s = check_status(only, [na], None)
+        self.assertEqual((s.status, s.reason), (NOT_APPLICABLE_SETUP,
+                         "not applicable on this setup: cbc (this scan): TLS 1.2 is off."))
+        self.assertEqual(check_status(only, [na], done("only", status="not-applicable")).status,
+                         NOT_APPLICABLE_SETUP)
+        self.assertEqual(s.measured[0].not_applicable, "TLS 1.2 is off.")
+        self.assertIsNone(s.measured[0].severity)
+        # Some green, the rest not applicable: verified, and the reason says so
+        s = check_status(check("both", verified_by=["tls12", "cbc"]), [na], None)
+        self.assertEqual(s.status, VERIFIED)
+        self.assertEqual(s.reason, "measured green (this scan); not applicable on this "
+                                   "setup: cbc (this scan): TLS 1.2 is off.")
+        # A manual part: to do until attested, then attested (nothing was verified)
+        s = self.status("mixed", [na])
+        self.assertEqual((s.status, s.reason), (TO_DO,
+                         "not applicable on this setup: dh-params (this scan): No DHE suite "
+                         "is accepted.; the manual part is not attested yet (--attest-template)"))
+        self.assertEqual(self.status("mixed", [na], done("mixed")).status, ATTESTED)
+        # A red finding of another scan still fails it; one not measured stays to do
+        bad = ev({"cbc": Severity.MUST}, label="gw.json")
+        self.assertEqual(check_status(only, [na, bad], None).status, FAILED)
+        s = check_status(check("two", verified_by=["cbc", "hsts"]), [ev(sections=["ciphers"]), na],
+                         None)
+        self.assertEqual(s.status, TO_DO)
+        self.assertIn("not applicable on this setup: cbc", s.reason)
+        # Counted apart, and not in the total
+        c = completion(PRODUCT, [only, check("optional", applies_if="x", manual="m")], [SRC],
+                       [na], Attestations("a.toml", {"optional": done(
+                           "optional", status="not-applicable")}))
+        t = c.summary()["total"]
+        self.assertEqual((t[NOT_APPLICABLE_SETUP], t[NOT_APPLICABLE], t["total"]), (1, 1, 0))
+
     def test_component_checks_need_that_component(self):
         mgmt = ev({"cbc": Severity.MUST}, component="management")
         s = check_status(CHECKS[4], [mgmt], None)
@@ -157,6 +201,18 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(how_to_evaluate("prod-default-credentials", {"prodsetup", "config"}),
                          "with --try-default-credentials")
         self.assertEqual(how_to_evaluate("cert-key"), "with --tests certs")
+        # One --tests option for all the findings, with the fewest tests: ciphers runs
+        # the versions section too, so it covers legacy-protocols as well
+        strong = ["legacy-protocols", "tls12", "insecure-ciphers", "3des", "forward-secrecy",
+                  "cbc", "mozilla-intermediate"]
+        self.assertEqual(how_to_measure(strong, {"certs", "prodsetup", "config"}),
+                         ["with --tests ciphers"])
+        self.assertEqual(how_to_measure(["legacy-protocols"]), ["with --tests versions"])
+        self.assertEqual(how_to_measure(["cbc", "pqc", "hsts", "cert-key"], {"certs"}),
+                         ["with --tests ciphers,pqc,http"])
+        self.assertEqual(how_to_measure(["cbc", "prod-admin-exposed"], {"prodsetup"}),
+                         ["with --tests ciphers", "from a host outside the DMZ, with --outside"])
+        self.assertEqual(how_to_measure(["cbc"], {"versions", "ciphers"}), [])
         self.assertIsNone(how_to_evaluate("cert-key", {"certs"}))
 
     def test_section_advice_names_real_tests(self):
@@ -404,9 +460,22 @@ class EvidenceTests(unittest.TestCase):
 
     def test_from_scan(self):
         e = evidence_from_scan([Finding("hsts", Severity.OK, "t")], None, ["http"],
-                               outside=True)
+                               outside=True,
+                               not_applicable=[NotApplicable("cbc", "t", "TLS 1.2 is off."),
+                                               NotApplicable("hsts", "t", "never both")])
         self.assertEqual((e.findings, e.sections, e.outside),
                          ({"hsts": Severity.OK}, {"http"}, True))
+        self.assertEqual(e.not_applicable, {"cbc": "TLS 1.2 is off."})
+
+    def test_not_applicable_from_a_report_is_cleaned(self):
+        data = {**self.REPORT, "not_applicable": [
+            {"id": "dh-params", "title": "t", "detail": "No DHE\x1b[2J"},
+            {"id": "cbc", "detail": "a finding as well: ignored"}, "junk", {"detail": "x"}]}
+        e = evidence_from_report(data, "gw.json", "apim.example.com", "p")
+        self.assertEqual(e.not_applicable, {"dh-params": "No DHE\\x1b[2J"})
+        # Reports from before the field: none
+        self.assertEqual(evidence_from_report(self.REPORT, "gw.json", "apim.example.com",
+                                              "p").not_applicable, {})
 
 
 
@@ -424,7 +493,7 @@ class CheckChangeTests(unittest.TestCase):
 
     @staticmethod
     def evidence(severity, label=THIS_SCAN):
-        return Evidence(label, None, {"hsts": severity})
+        return Evidence(label, None, {"hsts": severity}, scanned=label == THIS_SCAN)
 
     def test_failed_through_a_new_check_is_new_evidence(self):
         self.assertEqual(self.kind([self.evidence(Severity.MUST)]), "new-evidence")

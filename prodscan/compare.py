@@ -92,7 +92,8 @@ class CheckChanges:
 # Production-setup check statuses, from least to most done. A check that went up
 # made progress; down, it regressed. An accepted risk is not done, but handled.
 _DONE_RANK = {"failed": 0, "to-do": 1, "accepted-risk": 2, "attested": 3,
-              "verified-attested": 4, "verified": 4, "not-applicable": 4}
+              "verified-attested": 4, "verified": 4, "not-applicable-setup": 4,
+              "not-applicable": 4}
 
 
 def finding_changes(cmps: Iterable[Comparison]) -> tuple[set[str], set[str]]:
@@ -142,7 +143,8 @@ def compare_checks(baseline: dict, comp: Completion, warnings: list[str],
             kind = "acceptance-ended"
         elif _DONE_RANK[now] < _DONE_RANK[then]:
             kind = "new-evidence" if _failed_on_new_evidence(
-                cs, new_checks, worse | elsewhere.get(cs.check.id, set())) else "regress"
+                cs, new_checks, worse | elsewhere.get(cs.check.id, set()),
+                comp.scanned) else "regress"
         else:
             kind = "changed"
         note = cs.acceptance_ended if kind == "acceptance-ended" else ""
@@ -155,15 +157,19 @@ def compare_checks(baseline: dict, comp: Completion, warnings: list[str],
 def _measured_elsewhere(check: dict) -> set[str]:
     """The ids of the findings that the baseline's `check` took from a report other
     than its own scan (`from` neither "this scan" nor absent). The baseline is a file
-    the user passes in: any other shape counts as nothing measured."""
+    the user passes in: any other shape counts as nothing measured. Another target of
+    the same fleet system (`this_run` true) was scanned in the same run: its findings
+    were compared too."""
     rows = check.get("verified_by")
     if not isinstance(rows, list):
         return set()
     return {m["id"] for m in rows if isinstance(m, dict) and isinstance(m.get("id"), str)
-            and m.get("severity") is not None and m.get("from") not in (None, THIS_SCAN)}
+            and m.get("severity") is not None and m.get("from") not in (None, THIS_SCAN)
+            and m.get("this_run") is not True}
 
 
-def _failed_on_new_evidence(cs: CheckStatus, new_checks: set[str], worse: set[str]) -> bool:
+def _failed_on_new_evidence(cs: CheckStatus, new_checks: set[str], worse: set[str],
+                            scanned: frozenset[str] = frozenset({THIS_SCAN})) -> bool:
     """Whether `cs` failed only through this scan's findings that are new checks in
     the comparison. A finding that a report passed with --with also has at its worst,
     or that the baseline measured through such a report (in `worse` here), was not
@@ -171,5 +177,5 @@ def _failed_on_new_evidence(cs: CheckStatus, new_checks: set[str], worse: set[st
     failing."""
     bad = [m for m in cs.measured if m.severity is not None and m.severity > Severity.OK]
     return cs.status == FAILED and bool(bad) and all(
-        set(m.sources) == {THIS_SCAN} and m.finding in new_checks and m.finding not in worse
+        set(m.sources) <= scanned and m.finding in new_checks and m.finding not in worse
         for m in bad)

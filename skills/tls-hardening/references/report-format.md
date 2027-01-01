@@ -5,11 +5,12 @@ A tlsscan JSON report (written by every run, under the name `--json FILE` gives 
 ## Verdict
 
 - `verdict`: `red`, `orange`, `green`, or `unknown` when no selected test reached a result. Accepted risks (the `--attest` file) are left out of it.
-- `counts`: `{"green": n, "orange": n, "red": n, "accepted": n, "unknown": n}`. `red` and `orange` count the findings that are not accepted; `accepted` counts the accepted risks, whatever their severity.
+- `counts`: `{"green": n, "orange": n, "red": n, "accepted": n, "unknown": n, "not_applicable": n}`. `red` and `orange` count the findings that are not accepted; `accepted` counts the accepted risks, whatever their severity.
 - `target`: `scheme` (from the target URL, e.g. `https`, `ldaps`, `tls`), `host`, `port`, `ip`, `sni`, and `product`. `product` is null without `--product`; otherwise it has `id`, `name`, `versions`, `components`, `reviewed` and `note`. `note` is set when the port did not identify one component, so the fixes for all components are listed.
 - `sections`: the tests that ran (`versions`, `ciphers`, `groups`, `http`, `certs`). `http` is never there for a scheme other than `https` or `wss`, so `server-header` and `hsts` are absent too: that is expected, not a fix.
 - `checks`: every finding id this tlsscan version can evaluate. `--compare` uses it to tell a check the baseline's tlsscan did not have from a new problem.
 - `notes`: free-text remarks from the scanner, for example why no TLS handshake was possible.
+- `options`: the settings of the run, in order, each `name` (`tests`, `sni`, `cafile`, `timeout`, `workers`, `no_ciphers` when given, `product`, `attest`, `compare`), `value` in words (`all`, `the system CA store`, `5 s`, `none`…) and `source`: `command line` or `default`. Check it first when a finding you expected is missing: `tests` says which tests were picked. A recomputed report keeps the scan's settings; those the recompute set itself (`attest`, and `product` if given) say `command line of the recompute` or `default of the recompute`. Reports made before this field existed have none, and an edited report's values are cleaned.
 - `recomputed`: null for a report of a scan. Set when the report was recomputed from an earlier one (`--from`), without testing: `from` (the earlier report), `sha256` (of its bytes), `tool` (what scanned), `at` (when it was recomputed), `html` (the earlier HTML report, or null). The findings are those of that scan, whose time `started` and `finished` still give; only the accepted risks and the fixes were applied again. The measurement fields (`ciphers`, `groups`, `certificate`, `http`…) are empty: read them in the earlier report. A recomputed report proves nothing about the server's state now: to check a fix, scan again.
 
 ## findings
@@ -52,13 +53,17 @@ Each knowledge-base fix referenced by any finding, listed once. Match a finding'
 
 Checks that ran but reached no verdict. They do not count in `verdict` or the exit code. Each entry has `id`, `title` and `detail`. Example: `"Server header: unknown (HTTP 503 Service Unavailable)"`, because a proxy answered instead of the application. Other ids here: `certificate` (the certificate could not be fetched or read, so no certificate check ran), `cert-trust` (the chain could not be verified, for example because Python has no CA store: rescan with `--cafile`), `hsts` (the HTTPS request failed, or the response was cut off or a gateway error, and came without the header), and `renegotiation` or `compression` (the server did not answer or accept the hello that checks them, or, for `compression`, chose a method tlsscan did not offer). Report these; do not edit code for them.
 
+## not_applicable
+
+Checks that ran but had nothing to judge on this server, as the scan measured it: neither a pass nor a problem. Each entry has `id`, `title` and `detail`. They do not count in `verdict` or the exit code, and an id here is never also in `findings`. Ids here: `cbc` (TLS 1.2 is off, and TLS 1.3 defines no CBC suite), `renegotiation` and `compression` (TLS 1.3 only: TLS 1.3 has neither), `dh-params` (no DHE suite is accepted) and `server-order` (every suite accepted is strong, so no client can be steered to a weaker one). Nothing is assumed: the suite checks need the `ciphers` test, and when no protocol version was accepted the list is empty. Reports from before this field existed have none.
+
 ## comparison (only with --compare BASELINE.json)
 
 Findings are matched by `id` against the baseline report.
 
 | List | Meaning |
 |---|---|
-| `fixed` | Was red or orange, now green |
+| `fixed` | Was red or orange, now green, or now not applicable (what was wrong is gone: `after` is `green`) |
 | `improved` | Was red, now orange |
 | `worse` | Severity went up, or a new red or orange finding appeared |
 | `unchanged` | Same red or orange severity as before |

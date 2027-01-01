@@ -115,7 +115,23 @@ class FleetTests(unittest.TestCase):
         self.assertEqual([s.port for s in FakeScanner.made], [9443, 8243])
         mgmt = json.loads((fleet.run_dir / "apim-management.json").read_text())
         gw = json.loads((fleet.run_dir / "apim-gateway.json").read_text())
-        self.assertEqual(mgmt["prod_setup"]["checks"], gw["prod_setup"]["checks"])
+        # One completion: the same statuses and reasons in both reports
+        self.assertEqual([(c["id"], c["status"], c["reason"]) for c in mgmt["prod_setup"]["checks"]],
+                         [(c["id"], c["status"], c["reason"]) for c in gw["prod_setup"]["checks"]])
+        # but each report calls only its own target's findings "this scan": the probes
+        # ran with the management target, so the gateway's report names it
+        def row(report):
+            return next(m for c in report["prod_setup"]["checks"] for m in c["verified_by"]
+                        if m["id"] == "prod-plain-http" and m["severity"] is not None)
+        self.assertEqual((row(mgmt)["from"], row(mgmt)["this_run"]), ("this scan", True))
+        self.assertEqual((row(gw)["from"], row(gw)["this_run"]),
+                         ("https://apim.test:9443", True))
+        page = (fleet.run_dir / "apim-gateway.html").read_text()
+        self.assertNotIn("href='#finding-prod-plain-http'", page)
+        self.assertIn("<code>prod-plain-http</code> <small>from https://apim.test:9443</small>",
+                      page)
+        self.assertIn("href='#finding-prod-plain-http'",
+                      (fleet.run_dir / "apim-management.html").read_text())
         # The configuration review is reported once, with the first target
         self.assertIn("config", mgmt["sections"])
         self.assertNotIn("config", gw["sections"])
@@ -124,6 +140,43 @@ class FleetTests(unittest.TestCase):
         kw = prober.return_value.run.call_args.kwargs
         # the copy sets no [server] offset: the product's default, 0
         self.assertEqual((kw["offset"], kw["offset_from"]), (0, "deployment.toml"))
+
+    def test_the_probes_move_to_the_next_target_of_a_host_that_answers(self):
+        """The probes are planned with a host's first target; when it cannot be
+        reached, the next target of the host runs them, as the configuration review
+        does, rather than every probe finding staying "not measured"."""
+        class Scanner(FakeScanner):
+            def __init__(self, host, port, **kw):
+                if port == 9443:
+                    raise ScanError(f"{host}:{port}: connect: timed out")
+                super().__init__(host, port, **kw)
+        prober = mock.Mock()
+        prober.return_value.run.side_effect = lambda *a, **kw: probes()
+        with mock.patch.object(bulk, "Scanner", Scanner), \
+                mock.patch("prodscan.run.ProdProber", prober):
+            fleet = bulk.run_fleet(self.inv, self.inv.systems[:1], KB, now=T0)
+        self.assertEqual(prober.return_value.run.call_count, 1)
+        gw = json.loads((fleet.run_dir / "apim-gateway.json").read_text())
+        self.assertIn("prodsetup", gw["sections"])
+        self.assertIn("config", gw["sections"])
+        self.assertIsNotNone(gw["prod_setup"]["probes"])
+
+    def test_a_corrupted_previous_report_does_not_lose_the_run(self):
+        """The previous run's report is read back for the comparison: one that is not
+        UTF-8 is an error of the comparison, and this run's reports are still written."""
+        first, _ = self.run_fleet(T0, self.inv.systems[:1])
+        (first.run_dir / "apim-management.json").write_bytes(b'{"findings": [], "x": "\xff"}')
+        second, _ = self.run_fleet(T0 + timedelta(hours=1), self.inv.systems[:1])
+        apim = second.systems[0]
+        # The comparison failed, so the system is not concluded (exit 3), but its scans
+        # are kept: each target has its verdict and its reports
+        self.assertEqual(apim.verdict, "error")
+        self.assertEqual(apim.targets[0].verdict, "red")
+        self.assertTrue(any("previous report" in e and "not UTF-8" in e for e in apim.errors),
+                        apim.errors)
+        self.assertFalse(any("internal error" in e for e in apim.errors))
+        self.assertTrue((second.run_dir / "apim-management.json").is_file())
+        self.assertTrue((second.run_dir / "apim-gateway.json").is_file())
 
     def test_second_run_compares_with_the_first_and_keeps_it(self):
         first, _ = self.run_fleet(T0, self.inv.systems[:1])
@@ -331,9 +384,13 @@ class CliTests(unittest.TestCase):
     def test_single_run_options_are_refused(self):
         for extra in (["https://a.test"], ["--tests", "pqc"], ["--product", "wso2-is"],
                       ["--timeout", "2"], ["--json"], ["--json", "-"], ["--html", "r.html"],
-                      ["--compare", "r.json"]):
+                      ["--compare", "r.json"], ["--kb-html", "kb.html"],
+                      ["--attest-html", "a.html"], ["--attest-template"], ["--check-kb"],
+                      ["--list-products"], ["--from", "r.json"], ["--with", "r.json"]):
             with self.subTest(extra):
-                code, _, err = self.cli("--inventory", self.path, *extra)
+                with mock.patch.object(bulk, "run_fleet",
+                                       side_effect=AssertionError("the fleet ran")):
+                    code, _, err = self.cli("--inventory", self.path, *extra)
                 self.assertEqual(code, EXIT_ERROR)
                 self.assertIn("cannot be given here", err)
 

@@ -16,6 +16,7 @@ from prodscan.completion import AttestationError, load_attestations
 from prodscan.kb import ProdKB
 from prodscan.kbview import render_prod_kb_html
 from tests.prod.test_configreview import IS_SHIPPED
+from tlsscan.findings import Severity
 from tests.prod.test_inventory import no_network
 from tests.prod.test_prod_cli import Files, Run
 
@@ -78,7 +79,7 @@ class WebLinkTests(unittest.TestCase):
         from prodscan.report import prod_html, prod_overview
         from tlsscan.extension import HtmlContext
         comp = completion(KB.products["wso2-is"], evil_checks(), [EVIL],
-                          [Evidence("this scan", None, {}, {"config"})])
+                          [Evidence("this scan", None, {}, {"config"}, scanned=True)])
         parts = []
         for render in (prod_overview, prod_html):
             render(None, comp, HtmlContext(parts.append, {}, {}))
@@ -86,6 +87,93 @@ class WebLinkTests(unittest.TestCase):
         self.assertIn(f"Guidelines: {EVIL}", page)
         self.assertIn(f"Guideline: {EVIL}", page)
         self.assertNotIn("href='javascript", page)
+
+
+class NotApplicableTests(unittest.TestCase):
+    """Not applicable is one list of two kinds, kept apart: measured on this setup
+    (the scan found nothing to judge) and attested."""
+
+    def test_both_kinds_in_one_list_each_with_its_count(self):
+        from prodscan.completion import (
+            NOT_APPLICABLE,
+            NOT_APPLICABLE_SETUP,
+            Attestation,
+            Attestations,
+            Evidence,
+            ProdCheck,
+            completion,
+        )
+        from prodscan.report import _check_json, _table_summary, prod_html, prod_overview
+        from tlsscan.extension import HtmlContext, SummaryContext
+        from tlsscan.report import Style
+        src = "https://example.test/g"
+        checks = [ProdCheck("no-cbc", "runtime", "No CBC", src, "p", ("cbc",)),
+                  ProdCheck("ldap", "runtime", "LDAP", src, "p", (), None, "Ask.",
+                            applies_if="LDAP is used")]
+        ev = Evidence("this scan", None, {}, {"ciphers"}, scanned=True,
+                      not_applicable={"cbc": "TLS 1.2 is off <b>."})
+        att = Attestations("a.toml", {"ldap": Attestation("ldap", "not-applicable", "ops",
+                                                          date(2026, 12, 20))})
+        comp = completion(KB.products["wso2-is"], checks, [src], [ev], att)
+        self.assertEqual([c.status for c in comp.checks], [NOT_APPLICABLE_SETUP, NOT_APPLICABLE])
+        parts = []
+        for render in (prod_overview, prod_html):
+            render(None, comp, HtmlContext(parts.append, {}, {}))
+        page = "".join(parts)
+        self.assertIn("<th title='measured: nothing to judge on this setup'>N/A setup</th>", page)
+        self.assertIn("N/A attested</th>", page)
+        [group] = re.findall(r"<h3 class='group' id='prod-na'>.*?(?=<h3 |$)", page, re.S)
+        self.assertLess(group.index("not applicable (setup)"),
+                        group.index("not applicable (attested)"))
+        self.assertIn("<a href='#finding-cbc'><code>cbc</code></a> not applicable: "
+                      "TLS 1.2 is off &lt;b&gt;.", group)
+        row = _check_json(comp.checks[0])["verified_by"][0]
+        self.assertEqual((row["severity"], row["from"], row["not_applicable"]),
+                         (None, "this scan", "TLS 1.2 is off <b>."))
+        lines = []
+        _table_summary(comp, SummaryContext(Style(False), lines.append,
+                                                lambda t, i: lines.append(t), {}))
+        head = next(x for x in lines if "n/a setup" in x)
+        total = next(x for x in lines if x.strip().startswith("total"))
+        self.assertIn("n/a attested", head)
+        self.assertEqual(total.split()[-3:], ["1", "1", "0"])  # setup, attested, total (no %)
+
+
+class NotApplicableFindingsNoteTests(unittest.TestCase):
+    """The summary table counts checks; the findings measured not applicable are
+    accounted for under it, each with the checks it is behind (or none)."""
+
+    def test_every_not_applicable_finding_is_accounted_for(self):
+        from prodscan.completion import Evidence, ProdCheck, completion
+        from prodscan.report import _table_summary, prod_overview
+        from tlsscan.extension import HtmlContext, SummaryContext
+        from tlsscan.report import Style
+        src = "https://example.test/g"
+        checks = [ProdCheck("strong-tls", "runtime", "Strong <TLS>", src, "p", ("tls12", "cbc")),
+                  ProdCheck("hsts", "runtime", "HSTS", src, "p", ("hsts",))]
+        ev = Evidence("this scan", None, {"tls12": Severity.OK, "hsts": Severity.OK},
+                      {"ciphers"}, scanned=True,
+                      not_applicable={"cbc": "TLS 1.2 is off.", "renegotiation": "TLS 1.3 only.",
+                                      "compression": "TLS 1.3 only."})
+        comp = completion(KB.products["wso2-is"], checks, [src], [ev])
+        parts = []
+        prod_overview(None, comp, HtmlContext(parts.append, {}, {}))
+        page = "".join(parts)
+        self.assertIn("3 findings had nothing to judge on this setup", page)
+        self.assertIn("cbc: behind <a href='#check-strong-tls'>Strong &lt;TLS&gt;</a> "
+                      "<code class='fid'>strong-tls</code> (verified)", page)
+        self.assertIn("renegotiation, compression: behind no check of WSO2 Identity Server",
+                      page)
+        lines = []
+        ctx = SummaryContext(Style(False), lines.append, lambda t, i: lines.append(t), {})
+        from prodscan.report import _na_note_text
+        self.assertIn("cbc: behind strong-tls (verified)",
+                      _na_note_text(comp, lambda cs: cs.check.id))
+        _table_summary(comp, ctx)  # the table itself is unchanged
+        # None measured: no note
+        comp = completion(KB.products["wso2-is"], checks, [src],
+                          [Evidence("this scan", None, {}, set(), scanned=True)])
+        self.assertIsNone(_na_note_text(comp, lambda cs: cs.check.id))
 
 
 class AttestationPageTests(unittest.TestCase):

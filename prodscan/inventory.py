@@ -12,6 +12,7 @@ import argparse
 import os
 import re
 import tomllib
+from urllib.parse import urlsplit
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -19,13 +20,17 @@ from pathlib import Path
 
 from tlsscan.cli import TESTS, Tests, check_cafile, close_match, parse_tests, sections_for
 from tlsscan.kb import KBError
+from tlsscan.scanner import FROM_DEFAULT
 from tlsscan.target import Target, TargetError, host_name_error, parse_target
 
 from .findings import PRODSETUP
 from .kb import ProdKB
 from .run import (
     ALWAYS_SECTIONS,
+    DEFAULT_TIMEOUT,
     DEPLOYMENTS,
+    INV_DEFAULTS,
+    INV_SYSTEM,
     ProdSetup,
     RunError,
     config_age_days,
@@ -44,7 +49,6 @@ REPORT_PATH = re.compile(r"[A-Za-z0-9._/-]+")
 # Files every run directory holds besides the reports
 RESERVED = {"summary.json", "index.html"}
 
-DEFAULT_TIMEOUT, DEFAULT_WORKERS = 5.0, 4
 
 # Settings of a system that [defaults] may give for all of them
 SHARED = {"tests", "cafile", "timeout", "workers", "deployment", "outside",
@@ -98,6 +102,11 @@ class System:
     max_config_age_days: int | None = None
     prod: ProdSetup | None = None   # the production-setup inputs, read and checked
     warnings: list[str] = field(default_factory=list)
+    # Where each setting came from: the system's table, [defaults], or neither
+    sources: dict[str, str] = field(default_factory=dict)
+
+    def source(self, name: str) -> str:
+        return self.sources.get(name, FROM_DEFAULT)
 
     def product_arg(self, target: InvTarget) -> str | None:
         """The --product value for one target."""
@@ -115,6 +124,7 @@ class Inventory:
     parallel: int
     systems: list[System]       # every system; only the chosen ones have their files read
     chosen: list[System] = field(default_factory=list)   # --select and --tag's
+    compare_from: str = FROM_DEFAULT  # where 'compare' came from
 
     @property
     def runs_dir(self) -> Path:
@@ -266,6 +276,8 @@ def load_inventory(path: str | Path, kb: ProdKB, *, names: list[str] | None = No
     inv = Inventory(str(p), Path(os.path.normpath(base / report_dir)), formats, compare,
                     parallel, systems)
     inv.chosen = inv.select(names, tags)
+    if "compare" in raw_defaults:
+        inv.compare_from = INV_DEFAULTS
     return inv
 
 
@@ -282,6 +294,8 @@ def _system(i: int, raw: dict, defaults: dict, base: Path, kb: ProdKB,
     m.errors = errors
 
     s = System(name=name)
+    s.sources = {k: INV_SYSTEM if k in raw else INV_DEFAULTS
+                 for k in SYSTEM_KEYS | SHARED if k in raw or k in defaults}
     if not name:
         r.error("'name' is required")
     elif not SYSTEM_NAME.fullmatch(name):
@@ -400,6 +414,11 @@ def _target(j: int, raw, where: str, s: System, kb: ProdKB, product,
     if not url:
         r.error("'url' is required")
         return None
+    if "@" in urlsplit(url).netloc:
+        # Never quoted: the URL may hold a password, and the URL is shown in reports
+        r.error("'url': an inventory holds no secrets: give the URL without a user name "
+                "or password (prodscan needs none)")
+        return None
     try:
         target = parse_target(url)
     except TargetError as e:
@@ -430,9 +449,10 @@ def prober_of(s: System, t: InvTarget) -> InvTarget:
 
 
 def sections_of(s: System, t: InvTarget) -> set[str]:
-    """The scanner sections for one target: no http section where the protocol does
-    not carry HTTP (as on the command line), and the production-setup probes only
-    on the first target of each host."""
+    """The scanner sections planned for one target: no http section where the protocol
+    does not carry HTTP (as on the command line), and the production-setup probes only
+    on the first target of each host (a fleet run gives them to the next target of
+    the host when that one cannot be reached)."""
     sections = set(s.sections)
     if not t.target.scheme.http:
         sections.discard("http")

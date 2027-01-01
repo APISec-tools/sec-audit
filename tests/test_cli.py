@@ -352,6 +352,13 @@ class OutputTests(unittest.TestCase):
         self.scanner = cls
         return code, out.getvalue(), err.getvalue()
 
+    def test_a_bare_html_or_json_writes_only_that_report_under_its_default_name(self):
+        for option, suffix in (("--html", ".html"), ("--json", ".json")):
+            code, _, err = self.run_cli(option)
+            self.assertEqual(len(self.files), 1, err)
+            self.assertRegex(self.files[0],
+                             rf"^tlsscan-example\.test-443-\d{{8}}T\d{{6}}Z\{suffix}$")
+
     def test_both_reports_and_a_summary_by_default(self):
         from tlsscan.cli import EXIT_COULD
         code, out, err = self.run_cli()

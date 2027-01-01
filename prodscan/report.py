@@ -15,6 +15,7 @@ from .completion import (
     ATTESTED,
     FAILED,
     NOT_APPLICABLE,
+    NOT_APPLICABLE_SETUP,
     RISK_ACCEPTED,
     THIS_SCAN,
     TO_DO,
@@ -47,10 +48,11 @@ table.prod-summary a.count{font-weight:600}
 STATUS_LABEL = {FAILED: "failed", TO_DO: "to do", RISK_ACCEPTED: "accepted risk",
                 ATTESTED: "attested",
                 VERIFIED_ATTESTED: "verified + attested", VERIFIED: "verified",
-                NOT_APPLICABLE: "not applicable"}
+                NOT_APPLICABLE_SETUP: "not applicable (setup)",
+                NOT_APPLICABLE: "not applicable (attested)"}
 _STATUS_COLOUR = {FAILED: "red", TO_DO: "none", RISK_ACCEPTED: "orange", ATTESTED: "green",
                   VERIFIED_ATTESTED: "green",
-                  VERIFIED: "green", NOT_APPLICABLE: "none"}
+                  VERIFIED: "green", NOT_APPLICABLE_SETUP: "none", NOT_APPLICABLE: "none"}
 
 
 def _iso(d) -> str | None:
@@ -94,14 +96,29 @@ def _probes_json(ext) -> dict | None:
     }
 
 
-def _check_json(cs: CheckStatus) -> dict:
+def _own(m, this: str) -> bool:
+    """Whether the report of the scan labelled `this` measured `m` at its worst."""
+    return this in m.sources or m.source == this
+
+
+def _source(m, this: str) -> str | None:
+    """Where `m` was measured, as the report of the scan labelled `this` says it: "this
+    scan" for its own, else the other scan's or report's label."""
+    return THIS_SCAN if _own(m, this) else m.source
+
+
+def _check_json(cs: CheckStatus, this: str = THIS_SCAN,
+                scanned: frozenset[str] = frozenset({THIS_SCAN})) -> dict:
     c, a = cs.check, cs.attestation
     return {
         "id": c.id, "section": c.section, "title": c.title, "status": cs.status,
         "reason": cs.reason, "conflict": cs.conflict or None, "component": c.component,
         "verified_by": [{"id": m.finding,
                          "severity": m.severity.colour if m.severity is not None else None,
-                         "from": m.source} for m in cs.measured],
+                         "from": _source(m, this),
+                         "this_run": m.source is not None and m.source in scanned,
+                         "not_applicable": m.not_applicable or None}
+                        for m in cs.measured],
         "attestation": {"status": a.status, "by": a.by or None, "date": _iso(a.date),
                         "note": a.note or None, "expires": _iso(a.expires),
                         "reason": a.reason or None, "ticket": a.ticket or None}
@@ -124,7 +141,7 @@ def prod_json(ext, comp: Completion) -> dict:
                    "offset": cfg.offset, "error": cfg.error, "notes": cfg.notes}
         if cfg is not None else None,
         "summary": comp.summary(),
-        "checks": [_check_json(cs) for cs in comp.checks],
+        "checks": [_check_json(cs, ext.this_scan, comp.scanned) for cs in comp.checks],
         "notes": comp.notes,
         # A recomputed report's notes from the scan it was recomputed from (--from)
         "earlier_notes": ext.earlier_notes,
@@ -145,20 +162,58 @@ def _prod_notes(ext, comp: Completion) -> list[str]:
 
 
 def _table_summary(comp: Completion, ctx: SummaryContext) -> None:
-    """The completion per section: measured, attested, failed, to do, accepted, n/a,
-    total, and the share done (measured or attested)."""
+    """The completion per section: measured, attested, failed, to do, accepted, not
+    applicable (measured on this setup, then attested), total, and the share done
+    (measured or attested)."""
     w, st = ctx.write, ctx.style
     summary = comp.summary()
     w(st.dim(f"  {'section':<10}{'measured':>9}{'attested':>10}{'failed':>8}{'to do':>7}"
-             f"{'accepted':>10}{'n/a':>5}{'total':>7}  done"))
+             f"{'accepted':>10}{'n/a setup':>11}{'n/a attested':>14}{'total':>7}  done"))
     for section in (*PROD_SECTIONS, "total"):
         c = summary[section]
-        if not c["total"] and not c[NOT_APPLICABLE]:
+        if not c["total"] and not c[NOT_APPLICABLE] and not c[NOT_APPLICABLE_SETUP]:
             continue
         pct = f"  {round(100 * c['done'] / c['total'])}%" if c["total"] else ""
         row = (f"  {section:<10}{c['measured']:>9}{c[ATTESTED]:>10}{c[FAILED]:>8}"
-               f"{c[TO_DO]:>7}{c[RISK_ACCEPTED]:>10}{c[NOT_APPLICABLE]:>5}{c['total']:>7}")
+               f"{c[TO_DO]:>7}{c[RISK_ACCEPTED]:>10}{c[NOT_APPLICABLE_SETUP]:>11}"
+               f"{c[NOT_APPLICABLE]:>14}{c['total']:>7}")
         w((st.bold(row) if section == "total" else row) + st.dim(pct))
+
+
+def na_findings_note(comp: Completion) -> list[tuple[str, list[CheckStatus]]] | None:
+    """What the summary says of the findings measured not applicable, which the table
+    (of checks) counts only when every finding of a check is: (text, checks) parts,
+    each text naming findings and the checks behind them. None when there are none."""
+    by_check = comp.not_applicable_by_check()
+    if not by_check:
+        return None
+    parts: list[tuple[str, list[CheckStatus]]] = []
+    behind: dict[tuple[str, ...], list[str]] = {}
+    for fid, checks in by_check:
+        behind.setdefault(tuple(cs.check.id for cs in checks), []).append(fid)
+    for ids, fids in behind.items():
+        checks = [cs for cs in comp.checks if cs.check.id in ids]
+        parts.append((", ".join(fids), checks))
+    return parts
+
+
+def _na_note_text(comp: Completion, link, esc=str) -> str | None:
+    """The note under the summary table. `link(cs)` shows a check and `esc` the rest
+    (text, or HTML-escaped)."""
+    parts = na_findings_note(comp)
+    if parts is None:
+        return None
+    n = len(comp.not_applicable)
+    said = []
+    for fids, checks in parts:
+        if not checks:
+            said.append(esc(f"{fids}: behind no check of {comp.product_name}"))
+        else:
+            said.append(esc(f"{fids}: behind ") + ", ".join(
+                f"{link(cs)} ({STATUS_LABEL[cs.status]})" for cs in checks))
+    return (f"{n} finding{'s' if n != 1 else ''} had nothing to judge on this setup "
+            f"(not applicable, measured): " + "; ".join(said) + ". The table counts "
+            "checks: N/A setup is a check none of whose findings applies.")
 
 
 def _accepted_until(cs: CheckStatus) -> str:
@@ -185,18 +240,22 @@ def prod_summary(ext, comp: Completion, ctx: SummaryContext) -> None:
     todo = len(comp.with_status(TO_DO))
     if todo:
         w(f"  {todo} check{'s' if todo != 1 else ''} to do: the report lists what each needs")
+    na = _na_note_text(comp, lambda cs: cs.check.id)
+    if na:
+        ctx.wrap(na, "  ")
     for note in _prod_notes(ext, comp):
         ctx.wrap(note, "  ")
 
 
 # The report's groups of checks, each with an anchor per section: prod-<group>-<section>.
 # Done is split by evidence: measured by a scan (attested too, or not), or attested only. Accepted risks are
-# neither: not fixed, and someone signed off.
+# neither: not fixed, and someone signed off. Not applicable is one list of two kinds:
+# measured (the scan found nothing to judge on this setup) first, then attested.
 _HTML_GROUPS = (("failed", "Failed", (FAILED,)), ("todo", "To do", (TO_DO,)),
                 ("accepted", "Accepted risk", (RISK_ACCEPTED,)),
                 ("measured", "Measured", (VERIFIED, VERIFIED_ATTESTED)),
                 ("attested", "Attested", (ATTESTED,)),
-                ("na", "Not applicable", (NOT_APPLICABLE,)))
+                ("na", "Not applicable", (NOT_APPLICABLE_SETUP, NOT_APPLICABLE)))
 
 
 def prod_nav(comp: Completion) -> list[tuple[str, str]]:
@@ -227,11 +286,12 @@ def prod_overview(ext, comp: Completion, ctx: HtmlContext) -> None:
 
     summary = comp.summary()
     p("<table class='prod-summary'><tr><th>Section</th><th>Progress</th><th>Measured</th>"
-      "<th>Attested</th><th>Failed</th><th>To do</th><th>Accepted</th><th>N/A</th>"
-      "<th>Total</th></tr>")
+      "<th>Attested</th><th>Failed</th><th>To do</th><th>Accepted</th>"
+      "<th title='measured: nothing to judge on this setup'>N/A setup</th>"
+      "<th title='on the word of whoever attested it'>N/A attested</th><th>Total</th></tr>")
     for section in (*PROD_SECTIONS, "total"):
         c = summary[section]
-        if not c["total"] and not c[NOT_APPLICABLE]:
+        if not c["total"] and not c[NOT_APPLICABLE] and not c[NOT_APPLICABLE_SETUP]:
             continue
 
         def width(n: int) -> str:
@@ -248,16 +308,23 @@ def prod_overview(ext, comp: Completion, ctx: HtmlContext) -> None:
           f"{cell(c[ATTESTED], 'attested', section)}"
           f"{cell(c[FAILED], 'failed', section)}{cell(c[TO_DO], 'todo', section)}"
           f"{cell(c[RISK_ACCEPTED], 'accepted', section)}"
+          f"{cell(c[NOT_APPLICABLE_SETUP], 'na', section)}"
           f"{cell(c[NOT_APPLICABLE], 'na', section)}<td>{c['total']}</td></tr>")
     p("</table><p class='legend'><i class='done'></i>measured by a scan "
       "<i class='attested'></i>attested only <i class='failed'></i>failed "
       "<i class='accepted'></i>accepted risk</p>")
+    na = _na_note_text(comp, lambda cs: (
+        f"<a href='#check-{e(cs.check.id, quote=True)}'>{e(cs.check.title)}</a> "
+        f"<code class='fid'>{e(cs.check.id)}</code>"), e)
+    if na:
+        p(f"<p class='note'>{mark('none', '–')}{na}</p>")
 
 
 def prod_html(ext, comp: Completion, ctx: HtmlContext) -> None:
     """The production setup's checks, by status then section: what the overview's
     counts link to."""
     p, by_id, number = ctx.write, ctx.findings, ctx.fix_numbers
+    this = ext.this_scan if ext is not None else THIS_SCAN
     e = html.escape
     p(f"<h2 id='prod-setup'>Production setup checks <small>{e(comp.product_name)}</small></h2>")
     for url in comp.guidelines:
@@ -280,7 +347,7 @@ def prod_html(ext, comp: Completion, ctx: HtmlContext) -> None:
         p(f"<h4 id='prod-failed-{section}'>{e(section)} <small>{len(mine)}</small></h4>")
         for cs in mine:
             p(head(cs, "red", "red"))
-            items = _failed_items_html(cs, by_id, number)
+            items = _failed_items_html(cs, by_id, number, this)
             if items:
                 p("<ul>" + "".join(f"<li>{x}</li>" for x in items) + "</ul>")
             if cs.conflict:
@@ -325,7 +392,7 @@ def prod_html(ext, comp: Completion, ctx: HtmlContext) -> None:
         for cs in mine:
             # Accepted through its findings: each linked to its card, with the
             # acceptance and the fixes; else the check itself was accepted
-            items = _failed_items_html(cs, by_id, number)
+            items = _failed_items_html(cs, by_id, number, this)
             body = ("<ul>" + "".join(f"<li>{x}</li>" for x in items) + "</ul>" if items
                     else f"<p>{e(cs.reason)}</p>")
             p(head(cs, "grey", "grey") + body + source(cs) + "</div>")
@@ -340,8 +407,14 @@ def prod_html(ext, comp: Completion, ctx: HtmlContext) -> None:
         if key == "attested":
             p("<p class='note'>Done on the word of whoever attested them: no scan measures "
               "these.</p>")
+        if key == "na":
+            p("<p class='note'>Two kinds, each with its own count in the summary: "
+              "<b>setup</b>, measured (the scan found nothing to judge here, such as CBC "
+              "suites when TLS 1.2 is off), then <b>attested</b>, on the word of whoever "
+              "attested it.</p>")
         for section in PROD_SECTIONS:
             mine = [cs for cs in rows if cs.check.section == section]
+            mine.sort(key=lambda cs: statuses.index(cs.status))
             if not mine:
                 continue
             p(f"<h4 id='prod-{key}-{section}'>{e(section)} <small>{len(mine)}</small></h4>"
@@ -351,7 +424,11 @@ def prod_html(ext, comp: Completion, ctx: HtmlContext) -> None:
                 evidence = []
                 for m in cs.measured:
                     if m.severity is not None:
-                        evidence.append(_finding_ref(m.finding, by_id, m.source))
+                        evidence.append(_finding_ref(m.finding, by_id, _source(m, this)))
+                    elif m.not_applicable:  # tlsscan's card, when this scan measured it
+                        ref = _finding_ref(m.finding, {m.finding: None} if _own(m, this)
+                                           else {}, _source(m, this))
+                        evidence.append(f"{ref} not applicable: {e(m.not_applicable)}")
                 if a is not None:
                     who = ", ".join(x for x in (a.by, _iso(a.date)) if x)
                     evidence.append(f"attested by {e(who)}"
@@ -363,12 +440,12 @@ def prod_html(ext, comp: Completion, ctx: HtmlContext) -> None:
             p("</table>")
 
 
-def prod_finding_html(comp: Completion, fid: str) -> str:
-    """For a finding's card: the guideline checks it measures, linked to their cards,
-    with their status."""
+def prod_finding_html(comp: Completion, fid: str, this: str = THIS_SCAN) -> str:
+    """For a finding's card in the report of the scan labelled `this`: the guideline
+    checks it measures, linked to their cards, with their status."""
     e = html.escape
     checks = [cs for cs in comp.checks
-              if any(m.finding == fid and m.source == THIS_SCAN for m in cs.measured)]
+              if any(m.finding == fid and _own(m, this) for m in cs.measured)]
     if not checks:
         return ""
     label = "Guideline check" if len(checks) == 1 else "Guideline checks"
@@ -402,19 +479,21 @@ def _finding_ref(fid: str, by_id, source: str | None) -> str:
     return ref + (f" <small>from {e(source)}</small>" if source and source != THIS_SCAN else "")
 
 
-def _failed_items_html(cs: CheckStatus, by_id, number: dict) -> list[str]:
+def _failed_items_html(cs: CheckStatus, by_id, number: dict, this: str = THIS_SCAN) -> list[str]:
     """One item per red or orange finding behind a failed check: the finding (linked
-    to its card), its colour, an acceptance, and its fixes (linked)."""
+    to its card when this report's scan measured it), its colour, an acceptance, and
+    its fixes (linked)."""
     e = html.escape
     out = []
     for m in cs.measured:
         if m.severity is None or m.severity == Severity.OK:
             continue
-        item = f"{_finding_ref(m.finding, by_id, m.source)} {html_tag(m.severity.colour, m.severity.colour)}"
+        item = (f"{_finding_ref(m.finding, by_id, _source(m, this))} "
+                f"{html_tag(m.severity.colour, m.severity.colour)}")
         acc = cs.acceptances.get(m.finding)
         if acc is not None:
             item += f"; {e(acc.describe())}"
-        f = by_id.get(m.finding) if m.source == THIS_SCAN else None
+        f = by_id.get(m.finding) if _own(m, this) else None
         nums = sorted({number[fx.key()] for fx in f.product_fixes}) if f else []
         if nums:
             item += "; how to fix: " + ", ".join(f"<a href='#fix-{n}'>#{n}</a>" for n in nums)

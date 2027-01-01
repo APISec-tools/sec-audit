@@ -14,7 +14,7 @@ from tlsscan.scanner import ScanResult
 
 from . import __version__
 from .compare import CheckChanges, compare_checks, finding_changes
-from .completion import Completion
+from .completion import THIS_SCAN, Completion
 from .configreview import ConfigReview
 from .findings import (
     NAME,
@@ -49,6 +49,9 @@ class ProdSetupExtension:
     # notes on the probes and the review (cleaned)
     outside: bool = False
     earlier_notes: list[str] = field(default_factory=list)
+    # The label of this result's own scan in the completion: "this scan", or in a fleet
+    # run the target's URL (its targets share one completion)
+    this_scan: str = THIS_SCAN
 
     name: str = NAME
     tool: tuple[str, str] = ("prodscan", __version__)
@@ -79,7 +82,8 @@ class ProdSetupExtension:
         return prod_nav(self.completion) if self.completion is not None else []
 
     def finding_html(self, r: ScanResult, f: Finding, ctx: HtmlContext) -> str:
-        return prod_finding_html(self.completion, f.id) if self.completion is not None else ""
+        return (prod_finding_html(self.completion, f.id, self.this_scan)
+                if self.completion is not None else "")
 
     def render_summary(self, r: ScanResult, ctx: SummaryContext) -> None:
         if self.completion is not None:

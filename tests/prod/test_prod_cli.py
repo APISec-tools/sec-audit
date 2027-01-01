@@ -181,6 +181,15 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(code, EXIT_ERROR)
         self.assertIn("other.test", err)
 
+    def test_a_with_report_that_is_not_utf8_exits_3_with_a_message(self):
+        bad = self.files.dir / "bad.json"
+        bad.write_bytes(b'{"findings": [], "x": "\xff"}')
+        code, _, err = Run("https://h.test", "--product", "wso2-apim", "--with", str(bad))()
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("--with:", err)
+        self.assertIn("not UTF-8", err)
+        self.assertNotIn("Traceback", err)
+
     def test_hand_edited_report_cannot_reach_the_terminal(self):
         """Text from a --with report is cleaned before it is printed, in errors (stderr)
         and in the report's "(from ...)" labels (stdout)."""

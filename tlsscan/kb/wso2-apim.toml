@@ -3,7 +3,7 @@ id = "wso2-apim"
 name = "WSO2 API Manager"
 versions = "4.x"
 extends = ["java-jsse"]
-reviewed = "2026-12-24"
+reviewed = "2026-12-31"
 docs = [
   "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-transport-level-security/",
   "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/deployment-best-practices/security-guidelines-for-production-deployment/",
@@ -80,7 +80,7 @@ component = "management"
 findings = ["server-header"]
 title = "Replace the default \"WSO2 Carbon Server\" Server header on the Tomcat transport"
 file = "<APIM_HOME>/repository/conf/deployment.toml"
-steps = "Set a generic server name on both Tomcat connectors and restart. Any value that does not name the product will do."
+steps = "Set a generic server name on both Tomcat connectors and restart. Any value that does not name the product will do. Behind a proxy or load balancer that terminates TLS, the header clients see may be the proxy's, not API Manager's: see \"In front of API Manager: fix the Server header on the proxy or load balancer too\", and fix both."
 snippet = '''
 [transport.https.properties]
 server = "webserver"
@@ -97,7 +97,7 @@ id = "apim-gateway-server-header"
 component = "gateway"
 findings = ["server-header"]
 title = "API Gateway: remove the Server header at the load balancer"
-steps = "The API Manager docs describe a Server-header setting only for the Tomcat connectors, not for the Gateway's PassThrough transport (checked 2026-12-23). Remove or replace the header on the load balancer or ingress in front of the Gateway, then rescan."
+steps = "The API Manager docs describe a Server-header setting only for the Tomcat connectors, not for the Gateway's PassThrough transport (checked 2026-12-23). Remove or replace the header on the load balancer or ingress in front of the Gateway, then rescan. It must terminate TLS: with TLS passthrough, a load balancer never sees the HTTP headers and cannot change them."
 snippet = '''
 # HAProxy, in the frontend or backend that serves the Gateway
 http-response del-header Server
@@ -106,6 +106,23 @@ http-response del-header X-Powered-By
 lang = "haproxy"
 source = "https://apim.docs.wso2.com/en/latest/install-and-setup/setup/security/configuring-transport-level-security/"
 notes = "Not from the API Manager docs. HAProxy documents http-response del-header for removing response headers: https://www.haproxy.com/documentation/haproxy-configuration-tutorials/proxying-essentials/http-rewrites/ . With nginx in front: nginx does not pass the upstream Server header by default (https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_hide_header) but sends its own, so apply the nginx entry's Server-header fix."
+
+[[fixes]]
+id = "apim-proxy-server-header"
+component = "management"
+findings = ["server-header"]
+title = "In front of API Manager: fix the Server header on the proxy or load balancer too"
+steps = "The Server header a scan sees comes from whatever answers the client. When a proxy or load balancer terminates TLS in front of API Manager, the header may be that device's, not API Manager's: nginx, for one, does not pass the upstream Server header by default and sends its own. Compare the header clients get with API Manager's own (below). If they differ, change it on the proxy or load balancer: apply that product's Server-header fix (this knowledge base has nginx and Apache httpd), use http-response del-header Server on HAProxy, or a managed load balancer's own settings if it has any. Set API Manager's own header as well (the fix that replaces its default \"WSO2 Carbon Server\"): any request that reaches it without the proxy shows it. If the two values match, the proxy passes API Manager's header through, and API Manager's setting alone fixes it. With TLS passthrough the load balancer never sees the HTTP headers: only API Manager's setting applies. Rescan through the public URL afterwards."
+snippet = '''
+# Which one answers? The header clients get, then API Manager's own, from a host
+# that reaches it without the proxy: its port plus any offset (-k: an internal
+# certificate may not verify)
+curl -sI https://<public host>/ | grep -i '^server'
+curl -skI https://<API Manager host>:9443/ | grep -i '^server'
+'''
+lang = "sh"
+source = "https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_hide_header"
+notes = "Not from the API Manager docs: the source is nginx's, for its default (it does not pass the proxied server's Server and Date headers, and sends its own). Load balancers differ: some pass the backend's headers through and use their own only on responses they generate themselves (a 502 or 503 when no backend answers, a redirect), others replace them on every response. DigitalOcean's load balancer documentation does not say what it does with the Server header (checked 2026-12-31); the curl comparison above tells, for any proxy. HAProxy documents http-response del-header: https://www.haproxy.com/documentation/haproxy-configuration-tutorials/proxying-essentials/http-rewrites/"
 
 [[fixes]]
 id = "apim-tls-keystore"

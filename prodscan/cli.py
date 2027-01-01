@@ -11,11 +11,16 @@ from datetime import UTC, date, datetime
 
 from tlsscan import __version__ as tlsscan_version
 from tlsscan.cli import (
+    RECOMPUTE_DEFAULT,
+    RECOMPUTE_GIVEN,
     SCAN_OPTIONS,
     TESTS,
     Parser,
     check_cafile,
+    command_line_source,
     options_given,
+    recompute_settings,
+    setting,
     parse_tests,
     sections_for,
     write_standalone_page,
@@ -44,8 +49,8 @@ from . import __version__
 from .attestview import render_attestations_html
 from .completion import attestation_template
 from .extension import attach
-from .findings import CONFIG, PROD_FINDING_IDS
-from .inventory import DEFAULT_WORKERS
+from .findings import CONFIG, NAME, PROD_FINDING_IDS
+from .run import DEFAULT_WORKERS
 from .kb import ProdKB
 from .kbview import render_prod_kb_html
 from .prodsetup import USER_AGENT
@@ -62,6 +67,7 @@ from .run import (
     load_prod_setup,
     offline_result,
     outcome,
+    prod_settings,
 )
 from .run import scan as run_scan
 
@@ -380,7 +386,7 @@ def _main(argv: list[str] | None) -> int:
         if not (args.config or args.with_reports or args.attest):
             parser.error("give a target to scan, or --config, --with or --attest for an "
                          "offline review (see --help)")
-        return _offline(args, kb, prod, started)
+        return _offline(args, kb, prod, started, _source(parser, args))
     if not any(c in args.target for c in ":/."):
         # A bare word: an option typed without its dashes ("list-products", "help")?
         hint = parser.option_hint(args.target)
@@ -442,12 +448,24 @@ def _main(argv: list[str] | None) -> int:
     except ScanError as e:
         return _fail(str(e))
 
+    ext = result.extensions.get(NAME)
+    result.options = prod_settings(_values(args), _source(parser, args),
+                                   ext.prod if ext is not None else None)
     findings = evaluate(result)
     annotate(findings, kb.tls, selection)
     prod.accept(findings)
     prod.complete([prod.evidence_of(result, findings, selection)], [result])
     code = _output(args, reports, out, colour, result, findings, selection, baseline, started)
     return code if code is not None else outcome(result, findings)
+
+
+def _values(args) -> dict:
+    """The settings of a run, by name, for prod_settings."""
+    return {**vars(args), "with": args.with_reports}
+
+
+def _source(parser: argparse.ArgumentParser, args):
+    return command_line_source(parser, args, {"with": "with_reports"})
 
 
 def _colour(args, stream) -> bool:
@@ -494,7 +512,7 @@ def _output(args, reports, out, colour, result, findings, selection, baseline,
     return None
 
 
-def _offline(args, kb: ProdKB, prod: ProdSetup, started: datetime) -> int:
+def _offline(args, kb: ProdKB, prod: ProdSetup, started: datetime, source) -> int:
     """No target: the configuration review, attestations and earlier reports only."""
     baseline = None
     if args.compare is not None:
@@ -522,6 +540,7 @@ def _offline(args, kb: ProdKB, prod: ProdSetup, started: datetime) -> int:
     if prod.config is not None:
         ext.config = prod.config
         result.sections.add(CONFIG)
+    result.options = prod_settings(_values(args), source, scanned=False)
     findings = evaluate(result)
     annotate(findings, kb.tls, selection)
     prod.accept(findings)
@@ -582,6 +601,15 @@ def _recompute(parser: argparse.ArgumentParser, args) -> int:
     then_prod = data.get("prod_setup") if isinstance(data.get("prod_setup"), dict) else {}
     ext.outside = then_prod.get("outside") is True
     ext.earlier_notes = _earlier_notes(then_prod)
+
+    def now(name: str, value) -> object:
+        given = options_given(parser, args, [{"with": "with_reports"}.get(name, name)])
+        return setting(name, value or "none", RECOMPUTE_GIVEN if given else RECOMPUTE_DEFAULT)
+    result.options = recompute_settings(result.options, {
+        "attest": now("attest", args.attest),
+        "with": now("with", ", ".join(args.with_reports)),
+        "deployment": now("deployment", args.deployment or "vm and k8s"),
+        **({"product": now("product", args.product)} if args.product else {})})
     out = console(reports)
     colour = _colour(args, out)
     progress = Progress(out, quiet=args.quiet, colour=colour)
@@ -617,11 +645,12 @@ def _earlier_notes(then: dict) -> list[str]:
     return out
 
 
-# Options of a single run, which an inventory gives per system instead
-_SINGLE_RUN = ("target", "tests", "port", "sni", "cafile", "html", "json", "compare",
-               "product", "list_products", "check_kb", "config", "attest", "attest_template",
-               "with_reports", "outside", "port_offset", "deployment",
-               "try_default_credentials", "recompute")
+# What a fleet run takes from the command line. Every other option is a single run's
+# (or writes a page and exits), which an inventory gives per system instead: refused
+# with --inventory, so that none is silently ignored, an option added later included.
+# --timeout and --workers have their own message.
+_FLEET_OPTIONS = {"inventory", "inventory_template", "dry_run", "select", "tag", "parallel",
+                  "quiet", "no_color", "kb", "tls_kb", "timeout", "workers"}
 
 
 def _fleet(parser: argparse.ArgumentParser, args) -> int:
@@ -631,7 +660,7 @@ def _fleet(parser: argparse.ArgumentParser, args) -> int:
         parser.error("--dry-run, --select, --tag and --parallel: only with --inventory FILE")
     defaults = vars(parser.parse_args([]))
     given = [f"--{d.replace('_', '-')}" if d != "target" else "a target"
-             for d in _SINGLE_RUN if getattr(args, d) != defaults[d]]
+             for d in defaults if d not in _FLEET_OPTIONS and getattr(args, d) != defaults[d]]
     if args.timeout != defaults["timeout"] or args.workers != defaults["workers"]:
         given.append("--timeout/--workers (set them in the inventory)")
     if given:

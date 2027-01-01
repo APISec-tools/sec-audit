@@ -200,6 +200,23 @@ class ValidationTests(unittest.TestCase):
         self.assertIn("'tags' must be a list of strings", errors)
         self.assertIn("'targets' must list at least one target", errors)
 
+    def test_a_url_with_a_user_name_or_password_is_refused_unquoted(self):
+        """The URL is shown in reports and errors: one carrying credentials is refused,
+        never quoted, even when it is also invalid (a port out of range)."""
+        for url in ("https://admin:S3cretPw@a.test:9443", "https://admin@a.test",
+                    "https://admin:S3cretPw@a.test:99999"):
+            with self.subTest(url):
+                errors = problems(Dir(self), textwrap.dedent(f"""
+                    [[systems]]
+                    name = "a"
+                    product = "wso2-is"
+                    targets = ["{url}"]
+                    """))
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn("'url': an inventory holds no secrets", errors[0])
+                self.assertNotIn("S3cretPw", errors[0])
+                self.assertNotIn("admin", errors[0])
+
     def test_unreadable_file(self):
         d = Dir(self)
         for text, expected in (("[[systems]\n", "not valid TOML"), ("", "no [[systems]]")):

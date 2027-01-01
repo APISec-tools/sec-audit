@@ -15,18 +15,17 @@ anything malformed is refused (RecomputeError: exit 3)."""
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .compare import ReportFileError, read_json_report
 from .constants import VERSION_NAMES
-from .findings import Finding, Severity, Unknown
-from .scanner import ScanResult
+from .findings import Finding, NotApplicable, Severity, Unknown
+from .scanner import RunOption, ScanResult
 from .text import clean_server_text
 
-MAX_REPORT_SIZE = 16 * 1024 * 1024
 # How much of a finding's text is kept (the rules write well under these)
 MAX_TITLE, MAX_DETAIL, MAX_LINE = 300, 4000, 1000
 _SEVERITY = {s.colour: s for s in Severity}
@@ -46,6 +45,7 @@ class Recomputed:
     at: datetime                    # when it was recomputed
     findings: list[Finding] = field(default_factory=list)   # as measured then
     unknowns: list[Unknown] = field(default_factory=list)
+    not_applicable: list[NotApplicable] = field(default_factory=list)
     checks: frozenset[str] = frozenset()                     # ids the scan could raise
     html: Path | None = None        # the earlier HTML report beside it, if there is one
     data: dict = field(default_factory=dict)                 # the report, for extensions
@@ -74,21 +74,10 @@ def _when(value: object, what: str) -> datetime:
 
 def read_report(path: str | Path) -> tuple[dict, str]:
     """The earlier report's JSON and the SHA-256 of its bytes."""
-    p = Path(path)
     try:
-        if p.stat().st_size > MAX_REPORT_SIZE:
-            raise RecomputeError(f"{p}: larger than 16 MiB, not a --json report")
-        raw = p.read_bytes()
-    except OSError as e:
-        raise RecomputeError(f"cannot read {p}: {e.strerror}") from e
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except UnicodeDecodeError as e:
-        raise RecomputeError(f"{p} is not UTF-8 text (byte {e.start})") from e
-    except json.JSONDecodeError as e:
-        raise RecomputeError(f"{p} is not JSON: {e.msg} (line {e.lineno})") from e
-    if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
-        raise RecomputeError(f"{p} is not a --json report (no 'findings' list)")
+        data, raw = read_json_report(path)
+    except ReportFileError as e:
+        raise RecomputeError(str(e)) from e
     return data, hashlib.sha256(raw).hexdigest()
 
 
@@ -126,6 +115,12 @@ def _rebuild(data: dict, digest: str, shown: str, path: Path, tool: str,
                    ip=_text(target.get("ip"), 64), sni=_text(target.get("sni"), 255) or None,
                    sections={clean_server_text(s, 40) for s in sections}, started=started,
                    finished=finished, scheme=_text(target.get("scheme"), 20))
+    options = data.get("options")
+    if isinstance(options, list):  # absent from reports made before it was recorded
+        r.options = [RunOption(*(clean_server_text(o[k], MAX_TITLE)
+                                 for k in ("name", "value", "source")))
+                     for o in options if isinstance(o, dict)
+                     and all(isinstance(o.get(k), str) for k in ("name", "value", "source"))]
     notes = data.get("notes")
     if isinstance(notes, list):
         r.notes = [clean_server_text(n, MAX_LINE) for n in notes if isinstance(n, str)]
@@ -156,12 +151,19 @@ def _rebuild(data: dict, digest: str, shown: str, path: Path, tool: str,
     unknowns = [Unknown(_text(u.get("id"), 80), _text(u.get("title"), MAX_TITLE),
                         _text(u.get("detail"), MAX_DETAIL))
                 for u in data.get("unknown") or [] if isinstance(u, dict)]
+    raw_na = data.get("not_applicable")  # absent from reports made before it existed
+    not_applicable = [NotApplicable(_text(n["id"], 80), _text(n.get("title"), MAX_TITLE),
+                                    _text(n.get("detail"), MAX_DETAIL))
+                      for n in (raw_na if isinstance(raw_na, list) else [])
+                      if isinstance(n, dict) and n.get("id") in known
+                      and n.get("id") not in {f.id for f in findings}]
     checks = data.get("checks")
     html = path.with_suffix(".html")
     r.recomputed = Recomputed(
         path=shown, sha256=digest,
         tool=" ".join(_text(made_by.get(k), 40) for k in ("name", "version") if made_by.get(k)),
         at=datetime.now(UTC), findings=findings, unknowns=unknowns,
+        not_applicable=not_applicable,
         checks=frozenset(c for c in checks if isinstance(c, str) and c in known)
         if isinstance(checks, list) else known,
         html=html.resolve() if html.is_file() else None, data=data)

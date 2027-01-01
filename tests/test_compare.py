@@ -24,6 +24,26 @@ class CompareTests(unittest.TestCase):
     def changes(self, after, baseline=None):
         return compare(baseline or report(self.before), "base.json", after, evaluate(after))
 
+    def test_an_unusable_baseline_is_a_compare_error(self):
+        """Any file may be passed in: every way it can be unusable is a CompareError
+        (exit 3 with a message), never an exception that loses the run."""
+        from unittest import mock
+
+        import tlsscan.compare as compare_module
+        with tempfile.TemporaryDirectory() as d:
+            cases = {"latin1.json": (b'{"findings": [], "x": "\xe9"}', "not UTF-8"),
+                     "deep.json": (b"[" * 100_000 + b"]" * 100_000, "nested too deeply"),
+                     "list.json": (b"[]", "no 'findings' list"),
+                     "big.json": (b'{"findings": []}', "larger than 16 MiB")}
+            for name, (data, says) in cases.items():
+                with self.subTest(name), mock.patch.object(
+                        compare_module, "MAX_REPORT_SIZE", 10 if name == "big.json" else 1 << 24):
+                    path = Path(d) / name
+                    path.write_bytes(data)
+                    with self.assertRaises(CompareError) as cm:
+                        load_baseline(path)
+                    self.assertIn(says, str(cm.exception))
+
     def test_fixed_improved_unchanged(self):
         after = make({TLS12, TLS13}, {TLS13: TLS13_SUITES, TLS12: STRONG12},
                      groups={0x11EC: False, 0x001D: True},
@@ -43,6 +63,16 @@ class CompareTests(unittest.TestCase):
         c = self.changes(after)
         self.assertIn(("legacy-protocols", "green", "red"),
                       [(x.id, x.before, x.after) for x in c.worse])
+
+    def test_now_not_applicable_is_fixed(self):
+        """Red or orange then, nothing to judge now (TLS 1.2 turned off): what was wrong
+        is gone, so it is fixed, never "not re-checked"."""
+        after = make({TLS13}, {TLS13: TLS13_SUITES}, groups={0x11EC: True})
+        c = self.changes(after)
+        fixed = {x.id: x for x in c.fixed}
+        self.assertEqual((fixed["cbc"].before, fixed["cbc"].after), ("orange", "green"))
+        self.assertIn("not applicable", fixed["cbc"].title)
+        self.assertNotIn("cbc", [x.id for x in c.not_rechecked])
 
     def test_not_evaluated_is_not_fixed(self):
         after = make({TLS12, TLS13}, {TLS13: TLS13_SUITES, TLS12: STRONG12})

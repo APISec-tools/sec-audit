@@ -13,9 +13,9 @@ from . import __version__
 from .compare import Change, Comparison
 from .constants import GROUPS_BY_CODE, Strength, version_name
 from .extension import HtmlContext, SummaryContext
-from .findings import Finding, Severity, finding_ids, unknowns, verdict
+from .findings import Finding, Severity, finding_ids, not_applicable, unknowns, verdict
 from .kb import Selection, unique_fixes
-from .scanner import ScanResult
+from .scanner import FROM_DEFAULT, ScanResult
 from .x509 import CertInfo, matches_hostname
 
 # --- shared helpers ------------------------------------------------------------
@@ -93,6 +93,13 @@ def _group(findings: list[Finding], name: str) -> list[Finding]:
     if name == "accepted":
         return _accepted(findings)
     return [f for f in findings if f.severity.colour == name and f.accepted is None]
+
+
+def options_line(r: ScanResult) -> str:
+    """The settings worth a glance, on one line: the tests that ran, and every setting
+    not left at its default, each with where it came from."""
+    return " · ".join(f"{o.name} {o.value} ({o.source})" for o in r.options
+                      if o.name == "tests" or o.source != FROM_DEFAULT)
 
 
 def _order_note(r: ScanResult, v: int) -> str:
@@ -245,14 +252,20 @@ def to_json(r: ScanResult, findings: list[Finding], sel: Selection | None = None
         "started": r.started.isoformat(),
         "finished": r.finished.isoformat() if r.finished else None,
         "sections": sorted(r.sections),
+        # The settings of the run and where each came from (a recompute keeps the
+        # earlier scan's, and says which it set itself)
+        "options": [o.to_dict() for o in r.options],
         # Finding ids this tlsscan can evaluate, so that a later --compare tells a
         # check this version did not have from a new problem.
         "checks": sorted(finding_ids(r)),
         "verdict": verdict(findings).colour if _has_verdict(r, findings) else "unknown",
         "counts": {**{s.colour: counts[s] for s in Severity}, "accepted": len(_accepted(findings)),
-                   "unknown": len(unknowns(r))},
+                   "unknown": len(unknowns(r)), "not_applicable": len(not_applicable(r))},
         "findings": findings_json,
         "unknown": [u.to_dict() for u in unknowns(r)],
+        # Checks with nothing to judge on this server (TLS 1.2 off: no CBC suite in it):
+        # measured, not counted in the verdict
+        "not_applicable": [n.to_dict() for n in not_applicable(r)],
         "product_fixes": [fx.to_dict() for _, fx, _ in entries],
         "comparison": cmp.to_dict() if cmp is not None else None,
         # Set when this report was recomputed from an earlier one (--from): no test
@@ -366,7 +379,8 @@ def _overall(r: ScanResult, findings: list[Finding], st: Style) -> str:
     n_accepted = len(_accepted(findings))
     summary = (f"{c[Severity.MUST]} must change · {c[Severity.COULD]} could change · "
                + (f"{n_accepted} accepted · " if n_accepted else "")
-               + f"{c[Severity.OK]} OK" + (f" · {len(unk)} unknown" if unk else ""))
+               + f"{c[Severity.OK]} OK" + (f" · {len(unk)} unknown" if unk else "")
+               + (f" · {len(na)} not applicable" if (na := not_applicable(r)) else ""))
     headline = (st.sev(v, st.bold(v.label.upper())) if _has_verdict(r, findings)
                 else st.bold("UNKNOWN"))
     return st.bold("Overall: ") + headline + "   " + summary
@@ -382,8 +396,12 @@ def render_summary(r: ScanResult, findings: list[Finding], colour: bool,
     out: list[str] = []
     w = out.append
 
+    # Ids, paths and URLs are never cut (at a hyphen, or when longer than a line), so
+    # that they can be copied from the terminal
+    keep = {"break_on_hyphens": False, "break_long_words": False}
+
     def wrap(text: str, indent: str) -> None:
-        for line in textwrap.wrap(text, width=width - len(indent)):
+        for line in textwrap.wrap(text, width=width - len(indent), **keep):
             w(indent + line)
 
     w(st.bold(f"{_tool_line(r)}  {_where(r)}") + (st.dim(f"  ({r.ip})") if r.ip else ""))
@@ -391,6 +409,9 @@ def render_summary(r: ScanResult, findings: list[Finding], colour: bool,
         wrap(recompute_line(r), "")
     if sel is not None:
         w(st.dim("Product: ") + sel.label)
+    if r.options:
+        out.extend(textwrap.wrap("Options: " + options_line(r), width=width,
+                                 subsequent_indent="  ", **keep))
     w(_overall(r, findings, st))
     for name in ("red", "orange"):
         for f in _group(findings, name):
@@ -445,7 +466,7 @@ h2.red{color:var(--red)}h2.orange{color:var(--orange)}h2.green{color:var(--green
 padding:14px 18px;margin:10px 0;break-inside:avoid}
 .card.red{border-left-color:var(--red)}.card.orange{border-left-color:var(--orange)}
 .card.green{border-left-color:var(--green);padding:10px 18px}
-.card.grey{border-left-color:#8e8e93}.pill.grey{background:var(--grey)}h2.grey{color:#636366}
+.card.grey{border-left-color:#8e8e93}.card.none{border-left-color:#c7c7cc}.pill.grey{background:var(--grey)}h2.grey{color:#636366}
 .pill .mark{background:#fff;font-size:.7em}.pill.red .mark{color:var(--red)}.pill.orange .mark{color:var(--orange)}
 .pill.green .mark{color:var(--green)}.pill.grey .mark{color:var(--grey)}
 nav.jump{position:sticky;top:0;z-index:10;display:flex;flex-wrap:wrap;gap:4px 6px;margin:16px -8px 0;
@@ -572,6 +593,9 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
         p(f"<div class='meta'>Product: <b>{e(sel.label)}</b>{reviewed}</div>")
         if sel.note:
             p(f"<div class='meta'>{e(sel.note)}</div>")
+    if r.options:
+        p(f"<div class='meta'>Options: {e(options_line(r))} · "
+          "<a href='#options'>every option</a></div>")
     p("</header>")
 
     # The navigation bar: every part of the report, with its count, always in view
@@ -579,6 +603,8 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
            for name in _GROUPS if _group(findings, name)]
     if unknowns(r):
         nav.append(("unknown", f"Unknown {len(unknowns(r))}"))
+    if not_applicable(r):
+        nav.append(("not-applicable", f"Not applicable {len(not_applicable(r))}"))
     if cmp is not None:
         nav.append(("changes", "Changes"))
     # Each extension's entries are set apart: they count its own items (a finding
@@ -590,6 +616,8 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
             nav += [SEP, *entries_of, SEP]
     if entries and sel is not None:
         nav.append(("howto", "How to fix"))
+    if r.options:
+        nav.append(("options", "Options"))
     nav.append(("details", "Earlier report" if r.recomputed is not None else "Details"))
     shown: list[tuple[str, str]] = []   # no separator first, last or twice
     for x in nav:
@@ -616,6 +644,8 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
          if _accepted(findings) else "")
       + count(c[Severity.OK], "green", "OK", "group-green")
       + (count(len(unknowns(r)), "grey", "unknown", "unknown", "?") if unknowns(r) else "")
+      + (count(len(not_applicable(r)), "none", "not applicable", "not-applicable", "–")
+         if not_applicable(r) else "")
       + "</div></section>")
     for ext in r.extensions.values():
         ext.render_overview(r, HtmlContext(p, number, by_id))
@@ -688,6 +718,13 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
         p(f"<h2 id='unknown' class='grey'>{mark('grey', '?')}Unknown</h2>")
         for u in unknowns(r):
             p(f"<div class='card grey'><h3>{mark('grey', '?')}{e(u.title)}</h3><p>{e(u.detail)}</p></div>")
+    if not_applicable(r):
+        p(f"<h2 id='not-applicable' class='grey'>{mark('none', '–')}Not applicable "
+          f"<small>{len(not_applicable(r))}</small></h2>")
+        for n in not_applicable(r):
+            p(f"<div class='card none' id='finding-{e(n.id, quote=True)}'><h3>"
+              f"{mark('none', '–')}{e(n.title)} <code class='fid'>{e(n.id)}</code></h3>"
+              f"<p>{e(n.detail)}</p></div>")
 
     for ext in r.extensions.values():
         ext.render_html(r, HtmlContext(p, number, by_id))
@@ -718,6 +755,13 @@ def render_html(r: ScanResult, findings: list[Finding], sel: Selection | None = 
             label = "Source" if len(fx.sources) == 1 else "Sources"
             p(f"<p class='src'>{label}: {links}</p></div>")
 
+    if r.options:
+        p("<h2 id='options'>Run options</h2><table><tr><th>Option</th><th>Value</th>"
+          "<th>From</th></tr>")
+        for o in r.options:
+            p(f"<tr><td class='mono'>{e(o.name)}</td><td>{e(o.value)}</td>"
+              f"<td>{e(o.source)}</td></tr>")
+        p("</table>")
     p("<h2 id='details'>Details</h2>")
     if r.recomputed is not None:
         rc = r.recomputed
